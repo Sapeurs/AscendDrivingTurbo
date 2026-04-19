@@ -1,0 +1,11 @@
+FROM registry-cbu.huawei.com/atelier/pytorch_ascend:pytorch_2.5.1-cann_8.2.rc1-py_3.11-hce_2.0.2503-aarch64-snt9b-20250729103313-3a25129
+
+# 设置工作目录
+WORKDIR /root
+
+# 复制本地文件到容器中
+COPY ./models/dinov3/dinov3_inference.py /root/dinov3_inference.py
+
+RUN pip config set global.index-url http://mirrors.tools.huawei.com/pypi/simple/ \
+    && pip config set global.timeout 6000 \
+    && pip config set global.trusted-host mirrors.tools.huawei.com
