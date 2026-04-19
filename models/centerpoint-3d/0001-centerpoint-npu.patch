@@ -1,0 +1,1580 @@
+From 60f2214e670a767e67cd1a498469e90bf1bd1875 Mon Sep 17 00:00:00 2001
+From: h00878882 <hanyaotian@huawei.com>
+Date: Wed, 25 Mar 2026 15:40:12 +0800
+Subject: [PATCH] =?UTF-8?q?centerpoint=E4=BB=A3=E7=A0=81npu=E9=80=82?=
+ =?UTF-8?q?=E9=85=8D?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ ..._centerpoint_pp_02voxel_two_pfn_10sweep.py |   6 +-
+ ...erpoint_pp_02voxel_two_pfn_10sweep_demo.py |   9 +-
+ .../nusc_centerpoint_voxelnet_01voxel.py      |   6 +-
+ det3d/core/bbox/box_torch_ops.py              |   3 +-
+ det3d/ops/dcn/setup.py                        |   9 +-
+ det3d/ops/iou3d_nms/__init__.py               |   2 +-
+ det3d/ops/iou3d_nms/setup.py                  |  29 +-
+ det3d/ops/iou3d_nms/src/iou3d_cpu.cpp         |  75 +-
+ det3d/ops/iou3d_nms/src/iou3d_cpu.h           |   5 +-
+ det3d/ops/iou3d_nms/src/iou3d_nms.cpp         | 298 ++++----
+ det3d/ops/iou3d_nms/src/iou3d_nms.h           |  12 +-
+ det3d/ops/iou3d_nms/src/iou3d_nms_api.cpp     |   9 +-
+ det3d/ops/iou3d_nms/src/iou3d_nms_kernel.cu   | 689 ++++++++++--------
+ det3d/solver/fastai_optim.py                  |   6 +-
+ det3d/solver/optim.py                         |   5 +-
+ tools/dist_test.py                            |  19 +-
+ 16 files changed, 654 insertions(+), 528 deletions(-)
+
+diff --git a/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep.py b/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep.py
+index 1a89adf..02d781a 100644
+--- a/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep.py
++++ b/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep.py
+@@ -88,7 +88,7 @@ data_root = "data/nuScenes"
+ db_sampler = dict(
+     type="GT-AUG",
+     enable=False,
+-    db_info_path="data/nuScenes/dbinfos_train_10sweeps_withvelo.pkl",
++    db_info_path="data/nuscenes/dbinfos_train_10sweeps_withvelo.pkl",
+     sample_groups=[
+         dict(car=2),
+         dict(truck=3),
+@@ -159,8 +159,8 @@ test_pipeline = [
+     dict(type="Reformat"),
+ ]
+ 
+-train_anno = "data/nuScenes/infos_train_10sweeps_withvelo_filter_True.pkl"
+-val_anno = "data/nuScenes/infos_val_10sweeps_withvelo_filter_True.pkl"
++train_anno = "data/nuscenes/infos_train_10sweeps_withvelo_filter_True.pkl"
++val_anno = "data/nuscenes/infos_val_10sweeps_withvelo_filter_True.pkl"
+ test_anno = None
+ 
+ data = dict(
+diff --git a/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep_demo.py b/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep_demo.py
+index 9d03bf3..5b2d748 100644
+--- a/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep_demo.py
++++ b/configs/nusc/pp/nusc_centerpoint_pp_02voxel_two_pfn_10sweep_demo.py
+@@ -88,7 +88,7 @@ data_root = "data/nuScenes"
+ db_sampler = dict(
+     type="GT-AUG",
+     enable=False,
+-    db_info_path="data/nuScenes/dbinfos_train_10sweeps_withvelo.pkl",
++    db_info_path="data/nuscenes/dbinfos_train_10sweeps_withvelo.pkl",
+     sample_groups=[
+         dict(car=2),
+         dict(truck=3),
+@@ -159,8 +159,11 @@ test_pipeline = [
+     dict(type="Reformat"),
+ ]
+ 
+-train_anno = "demo/nuScenes/demo_infos.pkl"
+-val_anno = "demo/nuScenes/demo_infos.pkl"
++# train_anno = "demo/nuScenes/demo_infos.pkl"
++# val_anno = "demo/nuScenes/demo_infos.pkl"
++train_anno = "data/nuscenes/infos_train_10sweeps_withvelo_filter_True.pkl"
++val_anno = "data/nuscenes/infos_val_10sweeps_withvelo_filter_True.pkl"
++
+ test_anno = None
+ 
+ data = dict(
+diff --git a/configs/nusc/voxelnet/nusc_centerpoint_voxelnet_01voxel.py b/configs/nusc/voxelnet/nusc_centerpoint_voxelnet_01voxel.py
+index c3c499c..0171bb9 100644
+--- a/configs/nusc/voxelnet/nusc_centerpoint_voxelnet_01voxel.py
++++ b/configs/nusc/voxelnet/nusc_centerpoint_voxelnet_01voxel.py
+@@ -86,7 +86,7 @@ data_root = "data/nuScenes"
+ db_sampler = dict(
+     type="GT-AUG",
+     enable=False,
+-    db_info_path="data/nuScenes/dbinfos_train_10sweeps_withvelo.pkl",
++    db_info_path="data/nuscenes/dbinfos_train_10sweeps_withvelo.pkl",
+     sample_groups=[
+         dict(car=2),
+         dict(truck=3),
+@@ -157,8 +157,8 @@ test_pipeline = [
+     dict(type="Reformat"),
+ ]
+ 
+-train_anno = "data/nuScenes/infos_train_10sweeps_withvelo_filter_True.pkl"
+-val_anno = "data/nuScenes/infos_val_10sweeps_withvelo_filter_True.pkl"
++train_anno = "data/nuscenes/infos_train_10sweeps_withvelo_filter_True.pkl"
++val_anno = "data/nuscenes/infos_val_10sweeps_withvelo_filter_True.pkl"
+ test_anno = None
+ 
+ data = dict(
+diff --git a/det3d/core/bbox/box_torch_ops.py b/det3d/core/bbox/box_torch_ops.py
+index 18a3b12..6bad911 100644
+--- a/det3d/core/bbox/box_torch_ops.py
++++ b/det3d/core/bbox/box_torch_ops.py
+@@ -267,7 +267,8 @@ def rotate_nms_pcdet(boxes, scores, thresh, pre_maxsize=None, post_max_size=None
+     if len(boxes) == 0:
+         num_out =0
+     else:
+-        num_out = iou3d_nms_cuda.nms_gpu(boxes, keep, thresh)
++        # num_out = iou3d_nms_cuda.nms_gpu(boxes, keep, thresh)
++        num_out = iou3d_nms_cuda.nms_cpu(boxes.cpu(), keep, thresh)
+ 
+     selected = order[keep[:num_out].cuda()].contiguous()
+ 
+diff --git a/det3d/ops/dcn/setup.py b/det3d/ops/dcn/setup.py
+index 0f56393..bca77ea 100644
+--- a/det3d/ops/dcn/setup.py
++++ b/det3d/ops/dcn/setup.py
+@@ -1,12 +1,15 @@
+ from setuptools import setup
+-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
++from torch.utils.cpp_extension import BuildExtension, CppExtension
++import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
+ 
+ setup(
+     name='masked_conv',
+     ext_modules=[
+-        CUDAExtension('deform_conv_cuda', [
++        CppExtension('deform_conv_cuda', [
+             'src/deform_conv_cuda.cpp',
+-            'src/deform_conv_cuda_kernel.cu',
++            # 'src/deform_conv_cuda_kernel.cu',
+         ],
+         define_macros=[('WITH_CUDA', None)],
+         extra_compile_args={
+diff --git a/det3d/ops/iou3d_nms/__init__.py b/det3d/ops/iou3d_nms/__init__.py
+index c267f07..36daf4e 100644
+--- a/det3d/ops/iou3d_nms/__init__.py
++++ b/det3d/ops/iou3d_nms/__init__.py
+@@ -1 +1 @@
+-from det3d.ops.iou3d_nms import iou3d_nms_cuda, iou3d_nms_utils
++from det3d.ops.iou3d_nms import iou3d_nms_cuda  # noqa F401
+diff --git a/det3d/ops/iou3d_nms/setup.py b/det3d/ops/iou3d_nms/setup.py
+index 74b89a8..22ee0a8 100644
+--- a/det3d/ops/iou3d_nms/setup.py
++++ b/det3d/ops/iou3d_nms/setup.py
+@@ -1,16 +1,23 @@
+ from setuptools import setup
+-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
++from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CppExtension
++import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
+ 
+ setup(
+-    name='iou3d_nms',
++    name="iou3d_nms",
+     ext_modules=[
+-        CUDAExtension('iou3d_nms_cuda', [
+-            'src/iou3d_cpu.cpp',
+-            'src/iou3d_nms_api.cpp',
+-            'src/iou3d_nms.cpp',
+-            'src/iou3d_nms_kernel.cu',
+-        ],
+-        extra_compile_args={'cxx': ['-g', '-I /usr/local/cuda/include'],
+-                            'nvcc': ['-O2']})
++        CppExtension(
++            "iou3d_nms_cuda",
++            [
++                "src/iou3d_cpu.cpp",
++                "src/iou3d_nms_api.cpp",
++            ],
++            extra_compile_args={
++                "cxx": ["-g", "-I /usr/local/cuda/include"],
++                "nvcc": ["-O2"],
++            },
++        )
+     ],
+-    cmdclass={'build_ext': BuildExtension})
++    cmdclass={"build_ext": BuildExtension.with_options(no_python_abi_suffix=True)},
++)
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_cpu.cpp b/det3d/ops/iou3d_nms/src/iou3d_cpu.cpp
+index d528ad9..d2d3b71 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_cpu.cpp
++++ b/det3d/ops/iou3d_nms/src/iou3d_cpu.cpp
+@@ -9,23 +9,10 @@ All Rights Reserved 2020.
+ #include <torch/serialize/tensor.h>
+ #include <torch/extension.h>
+ #include <vector>
+-#include <cuda.h>
+-#include <cuda_runtime_api.h>
+ #include "iou3d_cpu.h"
++#include <iostream>
++#include <torch/torch.h>
+ 
+-#define CHECK_CUDA(x) do { \
+-  if (!x.type().is_cuda()) { \
+-    fprintf(stderr, "%s must be CUDA tensor at %s:%d\n", #x, __FILE__, __LINE__); \
+-    exit(-1); \
+-  } \
+-} while (0)
+-#define CHECK_CONTIGUOUS(x) do { \
+-  if (!x.is_contiguous()) { \
+-    fprintf(stderr, "%s must be contiguous tensor at %s:%d\n", #x, __FILE__, __LINE__); \
+-    exit(-1); \
+-  } \
+-} while (0)
+-#define CHECK_INPUT(x) CHECK_CUDA(x);CHECK_CONTIGUOUS(x)
+ 
+ inline float min(float a, float b){
+     return a > b ? b : a;
+@@ -38,20 +25,20 @@ inline float max(float a, float b){
+ const float EPS = 1e-8;
+ struct Point {
+     float x, y;
+-    __device__ Point() {}
+-    __device__ Point(double _x, double _y){
++    Point() {}
++    Point(double _x, double _y){
+         x = _x, y = _y;
+     }
+ 
+-    __device__ void set(float _x, float _y){
++    void set(float _x, float _y){
+         x = _x; y = _y;
+     }
+ 
+-    __device__ Point operator +(const Point &b)const{
++    Point operator +(const Point &b)const{
+         return Point(x + b.x, y + b.y);
+     }
+ 
+-    __device__ Point operator -(const Point &b)const{
++    Point operator -(const Point &b)const{
+         return Point(x - b.x, y - b.y);
+     }
+ };
+@@ -234,9 +221,6 @@ int boxes_iou_bev_cpu(at::Tensor boxes_a_tensor, at::Tensor boxes_b_tensor, at::
+     // params boxes_b_tensor: (M, 7) [x, y, z, dx, dy, dz, heading]
+     // params ans_iou_tensor: (N, M)
+ 
+-    CHECK_CONTIGUOUS(boxes_a_tensor);
+-    CHECK_CONTIGUOUS(boxes_b_tensor);
+-
+     int num_boxes_a = boxes_a_tensor.size(0);
+     int num_boxes_b = boxes_b_tensor.size(0);
+     const float *boxes_a = boxes_a_tensor.data<float>();
+@@ -250,3 +234,48 @@ int boxes_iou_bev_cpu(at::Tensor boxes_a_tensor, at::Tensor boxes_b_tensor, at::
+     }
+     return 1;
+ }
++
++int boxes_aligned_iou_bev_cpu(at::Tensor boxes_a_tensor, at::Tensor boxes_b_tensor, at::Tensor ans_iou_tensor){
++    // params boxes_a_tensor: (N, 7) [x, y, z, dx, dy, dz, heading]
++    // params boxes_b_tensor: (N, 7) [x, y, z, dx, dy, dz, heading]
++    // params ans_iou_tensor: (N, 1)
++
++    int num_boxes = boxes_a_tensor.size(0);
++    int num_boxes_b = boxes_b_tensor.size(0);
++    assert(num_boxes == num_boxes_b);
++    const float *boxes_a = boxes_a_tensor.data<float>();
++    const float *boxes_b = boxes_b_tensor.data<float>();
++    float *ans_iou = ans_iou_tensor.data<float>();
++
++    for (int i = 0; i < num_boxes; i++){
++        ans_iou[i] = iou_bev(boxes_a + i * 7, boxes_b + i * 7);
++    }
++    return 1;
++}
++
++int nms_cpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh) {
++    int boxes_num = boxes.size(0);
++    const float * boxes_data = boxes.data<float>();
++    long * keep_data = keep.data<long>();
++
++    int num_to_keep = 0;
++
++    std::vector<int> boxIndex;
++    for (int i = 0; i < boxes_num; i++) {
++        boxIndex.push_back(i);
++    }
++    while (boxIndex.size() > 0) {
++        int keep_box_index = boxIndex[0];
++        keep[num_to_keep++] = keep_box_index;
++        boxIndex.erase(boxIndex.begin());
++        for (auto it = boxIndex.begin(); it != boxIndex.end(); ) {
++            float iou_bev_v = iou_bev(boxes_data + keep_box_index * 7, boxes_data + (*it) * 7);
++            if (iou_bev_v > nms_overlap_thresh) {
++                it = boxIndex.erase(it);
++            } else {
++                it++;
++            }
++        }
++    }
++    return num_to_keep;
++}
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_cpu.h b/det3d/ops/iou3d_nms/src/iou3d_cpu.h
+index 8835ee7..1dbdb36 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_cpu.h
++++ b/det3d/ops/iou3d_nms/src/iou3d_cpu.h
+@@ -3,9 +3,8 @@
+ 
+ #include <torch/serialize/tensor.h>
+ #include <vector>
+-#include <cuda.h>
+-#include <cuda_runtime_api.h>
+ 
+ int boxes_iou_bev_cpu(at::Tensor boxes_a_tensor, at::Tensor boxes_b_tensor, at::Tensor ans_iou_tensor);
+-
++int boxes_aligned_iou_bev_cpu(at::Tensor boxes_a_tensor, at::Tensor boxes_b_tensor, at::Tensor ans_iou_tensor);
++int nms_cpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh);
+ #endif
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_nms.cpp b/det3d/ops/iou3d_nms/src/iou3d_nms.cpp
+index d41da8a..20a1e71 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_nms.cpp
++++ b/det3d/ops/iou3d_nms/src/iou3d_nms.cpp
+@@ -4,185 +4,205 @@ Written by Shaoshuai Shi
+ All Rights Reserved 2019-2020.
+ */
+ 
+-#include <torch/serialize/tensor.h>
+-#include <torch/extension.h>
+-#include <vector>
++#include "iou3d_nms.h"
++
+ #include <cuda.h>
+ #include <cuda_runtime_api.h>
+-#include "iou3d_nms.h"
+ 
+-#define CHECK_CUDA(x) do { \
+-  if (!x.type().is_cuda()) { \
+-    fprintf(stderr, "%s must be CUDA tensor at %s:%d\n", #x, __FILE__, __LINE__); \
+-    exit(-1); \
+-  } \
+-} while (0)
+-#define CHECK_CONTIGUOUS(x) do { \
+-  if (!x.is_contiguous()) { \
+-    fprintf(stderr, "%s must be contiguous tensor at %s:%d\n", #x, __FILE__, __LINE__); \
+-    exit(-1); \
+-  } \
+-} while (0)
+-#define CHECK_INPUT(x) CHECK_CUDA(x);CHECK_CONTIGUOUS(x)
+-
+-#define DIVUP(m,n) ((m) / (n) + ((m) % (n) > 0))
+-
+-#define CHECK_ERROR(ans) { gpuAssert((ans), __FILE__, __LINE__); }
+-inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=true)
+-{
+-   if (code != cudaSuccess)
+-   {
+-      fprintf(stderr,"GPUassert: %s %s %d\n", cudaGetErrorString(code), file, line);
+-      if (abort) exit(code);
+-   }
++#include <vector>
++
++#include "torch/extension.h"
++#include "torch/serialize/tensor.h"
++
++#define CHECK_CUDA(x)                                                    \
++  do {                                                                   \
++    if (!x.type().is_cuda()) {                                           \
++      fprintf(stderr, "%s must be CUDA tensor at %s:%d\n", #x, __FILE__, \
++              __LINE__);                                                 \
++      exit(-1);                                                          \
++    }                                                                    \
++  } while (0)
++#define CHECK_CONTIGUOUS(x)                                                    \
++  do {                                                                         \
++    if (!x.is_contiguous()) {                                                  \
++      fprintf(stderr, "%s must be contiguous tensor at %s:%d\n", #x, __FILE__, \
++              __LINE__);                                                       \
++      exit(-1);                                                                \
++    }                                                                          \
++  } while (0)
++#define CHECK_INPUT(x) \
++  CHECK_CUDA(x);       \
++  CHECK_CONTIGUOUS(x)
++
++#define DIVUP(m, n) ((m) / (n) + ((m) % (n) > 0))
++
++#define CHECK_ERROR(ans) \
++  { gpuAssert((ans), __FILE__, __LINE__); }
++inline void gpuAssert(cudaError_t code, const char* file, int line,
++                      bool abort = true) {
++  if (code != cudaSuccess) {
++    fprintf(stderr, "GPUassert: %s %s %d\n", cudaGetErrorString(code), file,
++            line);
++    if (abort) exit(code);
++  }
+ }
+ 
+ const int THREADS_PER_BLOCK_NMS = sizeof(unsigned long long) * 8;
+ 
+-
+-void boxesoverlapLauncher(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_overlap);
+-void boxesioubevLauncher(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_iou);
+-void nmsLauncher(const float *boxes, unsigned long long * mask, int boxes_num, float nms_overlap_thresh);
+-void nmsNormalLauncher(const float *boxes, unsigned long long * mask, int boxes_num, float nms_overlap_thresh);
+-
+-
+-int boxes_overlap_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b, at::Tensor ans_overlap){
+-    // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
+-    // params ans_overlap: (N, M)
+-
+-    CHECK_INPUT(boxes_a);
+-    CHECK_INPUT(boxes_b);
+-    CHECK_INPUT(ans_overlap);
+-
+-    int num_a = boxes_a.size(0);
+-    int num_b = boxes_b.size(0);
+-
+-    const float * boxes_a_data = boxes_a.data<float>();
+-    const float * boxes_b_data = boxes_b.data<float>();
+-    float * ans_overlap_data = ans_overlap.data<float>();
+-
+-    boxesoverlapLauncher(num_a, boxes_a_data, num_b, boxes_b_data, ans_overlap_data);
+-
+-    return 1;
++void boxesoverlapLauncher(const int num_a, const float* boxes_a,
++                          const int num_b, const float* boxes_b,
++                          float* ans_overlap);
++void boxesioubevLauncher(const int num_a, const float* boxes_a, const int num_b,
++                         const float* boxes_b, float* ans_iou);
++void nmsLauncher(const float* boxes, unsigned long long* mask, int boxes_num,
++                 float nms_overlap_thresh);
++void nmsNormalLauncher(const float* boxes, unsigned long long* mask,
++                       int boxes_num, float nms_overlap_thresh);
++
++int boxes_overlap_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b,
++                          at::Tensor ans_overlap) {
++  // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
++  // params ans_overlap: (N, M)
++
++  CHECK_INPUT(boxes_a);
++  CHECK_INPUT(boxes_b);
++  CHECK_INPUT(ans_overlap);
++
++  int num_a = boxes_a.size(0);
++  int num_b = boxes_b.size(0);
++
++  const float* boxes_a_data = boxes_a.data<float>();
++  const float* boxes_b_data = boxes_b.data<float>();
++  float* ans_overlap_data = ans_overlap.data<float>();
++
++  boxesoverlapLauncher(num_a, boxes_a_data, num_b, boxes_b_data,
++                       ans_overlap_data);
++
++  return 1;
+ }
+ 
+-int boxes_iou_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b, at::Tensor ans_iou){
+-    // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
+-    // params ans_overlap: (N, M)
+-    CHECK_INPUT(boxes_a);
+-    CHECK_INPUT(boxes_b);
+-    CHECK_INPUT(ans_iou);
++int boxes_iou_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b,
++                      at::Tensor ans_iou) {
++  // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
++  // params ans_overlap: (N, M)
++  CHECK_INPUT(boxes_a);
++  CHECK_INPUT(boxes_b);
++  CHECK_INPUT(ans_iou);
+ 
+-    int num_a = boxes_a.size(0);
+-    int num_b = boxes_b.size(0);
++  int num_a = boxes_a.size(0);
++  int num_b = boxes_b.size(0);
+ 
+-    const float * boxes_a_data = boxes_a.data<float>();
+-    const float * boxes_b_data = boxes_b.data<float>();
+-    float * ans_iou_data = ans_iou.data<float>();
++  const float* boxes_a_data = boxes_a.data<float>();
++  const float* boxes_b_data = boxes_b.data<float>();
++  float* ans_iou_data = ans_iou.data<float>();
+ 
+-    boxesioubevLauncher(num_a, boxes_a_data, num_b, boxes_b_data, ans_iou_data);
++  boxesioubevLauncher(num_a, boxes_a_data, num_b, boxes_b_data, ans_iou_data);
+ 
+-    return 1;
++  return 1;
+ }
+ 
+-int nms_gpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh){
+-    // params boxes: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params keep: (N)
+-    CHECK_INPUT(boxes);
+-    CHECK_CONTIGUOUS(keep);
++int nms_gpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh) {
++  // params boxes: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params keep: (N)
++  CHECK_INPUT(boxes);
++  CHECK_CONTIGUOUS(keep);
+ 
+-    int boxes_num = boxes.size(0);
+-    const float * boxes_data = boxes.data<float>();
+-    long * keep_data = keep.data<long>();
++  int boxes_num = boxes.size(0);
++  const float* boxes_data = boxes.data<float>();
++  long* keep_data = keep.data<long>();
+ 
+-    const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
++  const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
+ 
+-    unsigned long long *mask_data = NULL;
+-    CHECK_ERROR(cudaMalloc((void**)&mask_data, boxes_num * col_blocks * sizeof(unsigned long long)));
+-    nmsLauncher(boxes_data, mask_data, boxes_num, nms_overlap_thresh);
++  unsigned long long* mask_data = NULL;
++  CHECK_ERROR(cudaMalloc((void**)&mask_data,
++                         boxes_num * col_blocks * sizeof(unsigned long long)));
++  nmsLauncher(boxes_data, mask_data, boxes_num, nms_overlap_thresh);
+ 
+-    // unsigned long long mask_cpu[boxes_num * col_blocks];
+-    // unsigned long long *mask_cpu = new unsigned long long [boxes_num * col_blocks];
+-    std::vector<unsigned long long> mask_cpu(boxes_num * col_blocks);
++  // unsigned long long mask_cpu[boxes_num * col_blocks];
++  // unsigned long long *mask_cpu = new unsigned long long [boxes_num *
++  // col_blocks];
++  std::vector<unsigned long long> mask_cpu(boxes_num * col_blocks);
+ 
+-//    printf("boxes_num=%d, col_blocks=%d\n", boxes_num, col_blocks);
+-    CHECK_ERROR(cudaMemcpy(&mask_cpu[0], mask_data, boxes_num * col_blocks * sizeof(unsigned long long),
+-                           cudaMemcpyDeviceToHost));
++  //    printf("boxes_num=%d, col_blocks=%d\n", boxes_num, col_blocks);
++  CHECK_ERROR(cudaMemcpy(&mask_cpu[0], mask_data,
++                         boxes_num * col_blocks * sizeof(unsigned long long),
++                         cudaMemcpyDeviceToHost));
+ 
+-    cudaFree(mask_data);
++  cudaFree(mask_data);
+ 
+-    unsigned long long remv_cpu[col_blocks];
+-    memset(remv_cpu, 0, col_blocks * sizeof(unsigned long long));
++  unsigned long long remv_cpu[col_blocks];
++  memset(remv_cpu, 0, col_blocks * sizeof(unsigned long long));
+ 
+-    int num_to_keep = 0;
++  int num_to_keep = 0;
+ 
+-    for (int i = 0; i < boxes_num; i++){
+-        int nblock = i / THREADS_PER_BLOCK_NMS;
+-        int inblock = i % THREADS_PER_BLOCK_NMS;
++  for (int i = 0; i < boxes_num; i++) {
++    int nblock = i / THREADS_PER_BLOCK_NMS;
++    int inblock = i % THREADS_PER_BLOCK_NMS;
+ 
+-        if (!(remv_cpu[nblock] & (1ULL << inblock))){
+-            keep_data[num_to_keep++] = i;
+-            unsigned long long *p = &mask_cpu[0] + i * col_blocks;
+-            for (int j = nblock; j < col_blocks; j++){
+-                remv_cpu[j] |= p[j];
+-            }
+-        }
++    if (!(remv_cpu[nblock] & (1ULL << inblock))) {
++      keep_data[num_to_keep++] = i;
++      unsigned long long* p = &mask_cpu[0] + i * col_blocks;
++      for (int j = nblock; j < col_blocks; j++) {
++        remv_cpu[j] |= p[j];
++      }
+     }
+-    if ( cudaSuccess != cudaGetLastError() ) printf( "Error!\n" );
++  }
++  if (cudaSuccess != cudaGetLastError()) printf("Error!\n");
+ 
+-    return num_to_keep;
++  return num_to_keep;
+ }
+ 
++int nms_normal_gpu(at::Tensor boxes, at::Tensor keep,
++                   float nms_overlap_thresh) {
++  // params boxes: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params keep: (N)
+ 
+-int nms_normal_gpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh){
+-    // params boxes: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params keep: (N)
+-
+-    CHECK_INPUT(boxes);
+-    CHECK_CONTIGUOUS(keep);
++  CHECK_INPUT(boxes);
++  CHECK_CONTIGUOUS(keep);
+ 
+-    int boxes_num = boxes.size(0);
+-    const float * boxes_data = boxes.data<float>();
+-    long * keep_data = keep.data<long>();
++  int boxes_num = boxes.size(0);
++  const float* boxes_data = boxes.data<float>();
++  long* keep_data = keep.data<long>();
+ 
+-    const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
++  const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
+ 
+-    unsigned long long *mask_data = NULL;
+-    CHECK_ERROR(cudaMalloc((void**)&mask_data, boxes_num * col_blocks * sizeof(unsigned long long)));
+-    nmsNormalLauncher(boxes_data, mask_data, boxes_num, nms_overlap_thresh);
++  unsigned long long* mask_data = NULL;
++  CHECK_ERROR(cudaMalloc((void**)&mask_data,
++                         boxes_num * col_blocks * sizeof(unsigned long long)));
++  nmsNormalLauncher(boxes_data, mask_data, boxes_num, nms_overlap_thresh);
+ 
+-    // unsigned long long mask_cpu[boxes_num * col_blocks];
+-    // unsigned long long *mask_cpu = new unsigned long long [boxes_num * col_blocks];
+-    std::vector<unsigned long long> mask_cpu(boxes_num * col_blocks);
++  // unsigned long long mask_cpu[boxes_num * col_blocks];
++  // unsigned long long *mask_cpu = new unsigned long long [boxes_num *
++  // col_blocks];
++  std::vector<unsigned long long> mask_cpu(boxes_num * col_blocks);
+ 
+-//    printf("boxes_num=%d, col_blocks=%d\n", boxes_num, col_blocks);
+-    CHECK_ERROR(cudaMemcpy(&mask_cpu[0], mask_data, boxes_num * col_blocks * sizeof(unsigned long long),
+-                           cudaMemcpyDeviceToHost));
++  //    printf("boxes_num=%d, col_blocks=%d\n", boxes_num, col_blocks);
++  CHECK_ERROR(cudaMemcpy(&mask_cpu[0], mask_data,
++                         boxes_num * col_blocks * sizeof(unsigned long long),
++                         cudaMemcpyDeviceToHost));
+ 
+-    cudaFree(mask_data);
++  cudaFree(mask_data);
+ 
+-    unsigned long long remv_cpu[col_blocks];
+-    memset(remv_cpu, 0, col_blocks * sizeof(unsigned long long));
++  unsigned long long remv_cpu[col_blocks];
++  memset(remv_cpu, 0, col_blocks * sizeof(unsigned long long));
+ 
+-    int num_to_keep = 0;
++  int num_to_keep = 0;
+ 
+-    for (int i = 0; i < boxes_num; i++){
+-        int nblock = i / THREADS_PER_BLOCK_NMS;
+-        int inblock = i % THREADS_PER_BLOCK_NMS;
++  for (int i = 0; i < boxes_num; i++) {
++    int nblock = i / THREADS_PER_BLOCK_NMS;
++    int inblock = i % THREADS_PER_BLOCK_NMS;
+ 
+-        if (!(remv_cpu[nblock] & (1ULL << inblock))){
+-            keep_data[num_to_keep++] = i;
+-            unsigned long long *p = &mask_cpu[0] + i * col_blocks;
+-            for (int j = nblock; j < col_blocks; j++){
+-                remv_cpu[j] |= p[j];
+-            }
+-        }
++    if (!(remv_cpu[nblock] & (1ULL << inblock))) {
++      keep_data[num_to_keep++] = i;
++      unsigned long long* p = &mask_cpu[0] + i * col_blocks;
++      for (int j = nblock; j < col_blocks; j++) {
++        remv_cpu[j] |= p[j];
++      }
+     }
+-    if ( cudaSuccess != cudaGetLastError() ) printf( "Error!\n" );
++  }
++  if (cudaSuccess != cudaGetLastError()) printf("Error!\n");
+ 
+-    return num_to_keep;
++  return num_to_keep;
+ }
+-
+-
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_nms.h b/det3d/ops/iou3d_nms/src/iou3d_nms.h
+index aa7ae0e..d90af81 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_nms.h
++++ b/det3d/ops/iou3d_nms/src/iou3d_nms.h
+@@ -1,13 +1,17 @@
+ #ifndef IOU3D_NMS_H
+ #define IOU3D_NMS_H
+ 
+-#include <torch/serialize/tensor.h>
+-#include <vector>
+ #include <cuda.h>
+ #include <cuda_runtime_api.h>
+ 
+-int boxes_overlap_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b, at::Tensor ans_overlap);
+-int boxes_iou_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b, at::Tensor ans_iou);
++#include <vector>
++
++#include "torch/serialize/tensor.h"
++
++int boxes_overlap_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b,
++                          at::Tensor ans_overlap);
++int boxes_iou_bev_gpu(at::Tensor boxes_a, at::Tensor boxes_b,
++                      at::Tensor ans_iou);
+ int nms_gpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh);
+ int nms_normal_gpu(at::Tensor boxes, at::Tensor keep, float nms_overlap_thresh);
+ 
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_nms_api.cpp b/det3d/ops/iou3d_nms/src/iou3d_nms_api.cpp
+index 5a2d3a3..a0c416f 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_nms_api.cpp
++++ b/det3d/ops/iou3d_nms/src/iou3d_nms_api.cpp
+@@ -1,17 +1,12 @@
+ #include <torch/serialize/tensor.h>
+ #include <torch/extension.h>
+ #include <vector>
+-#include <cuda.h>
+-#include <cuda_runtime_api.h>
+ 
+ #include "iou3d_cpu.h"
+-#include "iou3d_nms.h"
+ 
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+-	m.def("boxes_overlap_bev_gpu", &boxes_overlap_bev_gpu, "oriented boxes overlap");
+-	m.def("boxes_iou_bev_gpu", &boxes_iou_bev_gpu, "oriented boxes iou");
+-	m.def("nms_gpu", &nms_gpu, "oriented nms gpu");
+-	m.def("nms_normal_gpu", &nms_normal_gpu, "nms gpu");
++	m.def("boxes_aligned_iou_bev_cpu", &boxes_aligned_iou_bev_cpu, "aligned oriented boxes iou");
+ 	m.def("boxes_iou_bev_cpu", &boxes_iou_bev_cpu, "oriented boxes iou");
++	m.def("nms_cpu", &nms_cpu, "nms cpu");
+ }
+diff --git a/det3d/ops/iou3d_nms/src/iou3d_nms_kernel.cu b/det3d/ops/iou3d_nms/src/iou3d_nms_kernel.cu
+index e5e305c..2f7d8f7 100644
+--- a/det3d/ops/iou3d_nms/src/iou3d_nms_kernel.cu
++++ b/det3d/ops/iou3d_nms/src/iou3d_nms_kernel.cu
+@@ -4,7 +4,6 @@ Written by Shaoshuai Shi
+ All Rights Reserved 2019-2020.
+ */
+ 
+-
+ #include <stdio.h>
+ #define THREADS_PER_BLOCK 16
+ #define DIVUP(m, n) ((m) / (n) + ((m) % (n) > 0))
+@@ -13,402 +12,456 @@ All Rights Reserved 2019-2020.
+ const int THREADS_PER_BLOCK_NMS = sizeof(unsigned long long) * 8;
+ const float EPS = 1e-8;
+ struct Point {
+-    float x, y;
+-    __device__ Point() {}
+-    __device__ Point(double _x, double _y){
+-        x = _x, y = _y;
+-    }
+-
+-    __device__ void set(float _x, float _y){
+-        x = _x; y = _y;
+-    }
+-
+-    __device__ Point operator +(const Point &b)const{
+-        return Point(x + b.x, y + b.y);
+-    }
+-
+-    __device__ Point operator -(const Point &b)const{
+-        return Point(x - b.x, y - b.y);
+-    }
++  float x, y;
++  __device__ Point() {}
++  __device__ Point(double _x, double _y) { x = _x, y = _y; }
++
++  __device__ void set(float _x, float _y) {
++    x = _x;
++    y = _y;
++  }
++
++  __device__ Point operator+(const Point& b) const {
++    return Point(x + b.x, y + b.y);
++  }
++
++  __device__ Point operator-(const Point& b) const {
++    return Point(x - b.x, y - b.y);
++  }
+ };
+ 
+-__device__ inline float cross(const Point &a, const Point &b){
+-    return a.x * b.y - a.y * b.x;
++__device__ inline float cross(const Point& a, const Point& b) {
++  return a.x * b.y - a.y * b.x;
+ }
+ 
+-__device__ inline float cross(const Point &p1, const Point &p2, const Point &p0){
+-    return (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
++__device__ inline float cross(const Point& p1, const Point& p2,
++                              const Point& p0) {
++  return (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+ }
+ 
+-__device__ int check_rect_cross(const Point &p1, const Point &p2, const Point &q1, const Point &q2){
+-    int ret = min(p1.x,p2.x) <= max(q1.x,q2.x)  &&
+-              min(q1.x,q2.x) <= max(p1.x,p2.x) &&
+-              min(p1.y,p2.y) <= max(q1.y,q2.y) &&
+-              min(q1.y,q2.y) <= max(p1.y,p2.y);
+-    return ret;
++__device__ int check_rect_cross(const Point& p1, const Point& p2,
++                                const Point& q1, const Point& q2) {
++  int ret = min(p1.x, p2.x) <= max(q1.x, q2.x) &&
++            min(q1.x, q2.x) <= max(p1.x, p2.x) &&
++            min(p1.y, p2.y) <= max(q1.y, q2.y) &&
++            min(q1.y, q2.y) <= max(p1.y, p2.y);
++  return ret;
+ }
+ 
+-__device__ inline int check_in_box2d(const float *box, const Point &p){
+-    //params: (7) [x, y, z, dx, dy, dz, heading]
+-    const float MARGIN = 1e-2;
++__device__ inline int check_in_box2d(const float* box, const Point& p) {
++  // params: (7) [x, y, z, dx, dy, dz, heading]
++  const float MARGIN = 1e-2;
+ 
+-    float center_x = box[0], center_y = box[1];
+-    float angle_cos = cos(-box[6]), angle_sin = sin(-box[6]);  // rotate the point in the opposite direction of box
+-    float rot_x = (p.x - center_x) * angle_cos + (p.y - center_y) * (-angle_sin);
+-    float rot_y = (p.x - center_x) * angle_sin + (p.y - center_y) * angle_cos;
++  float center_x = box[0], center_y = box[1];
++  float angle_cos = cos(-box[6]),
++        angle_sin =
++            sin(-box[6]);  // rotate the point in the opposite direction of box
++  float rot_x = (p.x - center_x) * angle_cos + (p.y - center_y) * (-angle_sin);
++  float rot_y = (p.x - center_x) * angle_sin + (p.y - center_y) * angle_cos;
+ 
+-    return (fabs(rot_x) < box[3] / 2 + MARGIN && fabs(rot_y) < box[4] / 2 + MARGIN);
++  return (fabs(rot_x) < box[3] / 2 + MARGIN &&
++          fabs(rot_y) < box[4] / 2 + MARGIN);
+ }
+ 
+-__device__ inline int intersection(const Point &p1, const Point &p0, const Point &q1, const Point &q0, Point &ans){
+-    // fast exclusion
+-    if (check_rect_cross(p0, p1, q0, q1) == 0) return 0;
++__device__ inline int intersection(const Point& p1, const Point& p0,
++                                   const Point& q1, const Point& q0,
++                                   Point& ans) {
++  // fast exclusion
++  if (check_rect_cross(p0, p1, q0, q1) == 0) return 0;
+ 
+-    // check cross standing
+-    float s1 = cross(q0, p1, p0);
+-    float s2 = cross(p1, q1, p0);
+-    float s3 = cross(p0, q1, q0);
+-    float s4 = cross(q1, p1, q0);
++  // check cross standing
++  float s1 = cross(q0, p1, p0);
++  float s2 = cross(p1, q1, p0);
++  float s3 = cross(p0, q1, q0);
++  float s4 = cross(q1, p1, q0);
+ 
+-    if (!(s1 * s2 > 0 && s3 * s4 > 0)) return 0;
++  if (!(s1 * s2 > 0 && s3 * s4 > 0)) return 0;
+ 
+-    // calculate intersection of two lines
+-    float s5 = cross(q1, p1, p0);
+-    if(fabs(s5 - s1) > EPS){
+-        ans.x = (s5 * q0.x - s1 * q1.x) / (s5 - s1);
+-        ans.y = (s5 * q0.y - s1 * q1.y) / (s5 - s1);
++  // calculate intersection of two lines
++  float s5 = cross(q1, p1, p0);
++  if (fabs(s5 - s1) > EPS) {
++    ans.x = (s5 * q0.x - s1 * q1.x) / (s5 - s1);
++    ans.y = (s5 * q0.y - s1 * q1.y) / (s5 - s1);
+ 
+-    }
+-    else{
+-        float a0 = p0.y - p1.y, b0 = p1.x - p0.x, c0 = p0.x * p1.y - p1.x * p0.y;
+-        float a1 = q0.y - q1.y, b1 = q1.x - q0.x, c1 = q0.x * q1.y - q1.x * q0.y;
+-        float D = a0 * b1 - a1 * b0;
++  } else {
++    float a0 = p0.y - p1.y, b0 = p1.x - p0.x, c0 = p0.x * p1.y - p1.x * p0.y;
++    float a1 = q0.y - q1.y, b1 = q1.x - q0.x, c1 = q0.x * q1.y - q1.x * q0.y;
++    float D = a0 * b1 - a1 * b0;
+ 
+-        ans.x = (b0 * c1 - b1 * c0) / D;
+-        ans.y = (a1 * c0 - a0 * c1) / D;
+-    }
++    ans.x = (b0 * c1 - b1 * c0) / D;
++    ans.y = (a1 * c0 - a0 * c1) / D;
++  }
+ 
+-    return 1;
++  return 1;
+ }
+ 
+-__device__ inline void rotate_around_center(const Point &center, const float angle_cos, const float angle_sin, Point &p){
+-    float new_x = (p.x - center.x) * angle_cos + (p.y - center.y) * (-angle_sin) + center.x;
+-    float new_y = (p.x - center.x) * angle_sin + (p.y - center.y) * angle_cos + center.y;
+-    p.set(new_x, new_y);
++__device__ inline void rotate_around_center(const Point& center,
++                                            const float angle_cos,
++                                            const float angle_sin, Point& p) {
++  float new_x =
++      (p.x - center.x) * angle_cos + (p.y - center.y) * (-angle_sin) + center.x;
++  float new_y =
++      (p.x - center.x) * angle_sin + (p.y - center.y) * angle_cos + center.y;
++  p.set(new_x, new_y);
+ }
+ 
+-__device__ inline int point_cmp(const Point &a, const Point &b, const Point &center){
+-    return atan2(a.y - center.y, a.x - center.x) > atan2(b.y - center.y, b.x - center.x);
++__device__ inline int point_cmp(const Point& a, const Point& b,
++                                const Point& center) {
++  return atan2(a.y - center.y, a.x - center.x) >
++         atan2(b.y - center.y, b.x - center.x);
+ }
+ 
+-__device__ inline float box_overlap(const float *box_a, const float *box_b){
+-    // params box_a: [x, y, z, dx, dy, dz, heading]
+-    // params box_b: [x, y, z, dx, dy, dz, heading]
++__device__ inline float box_overlap(const float* box_a, const float* box_b) {
++  // params box_a: [x, y, z, dx, dy, dz, heading]
++  // params box_b: [x, y, z, dx, dy, dz, heading]
+ 
+-    float a_angle = box_a[6], b_angle = box_b[6];
+-    float a_dx_half = box_a[3] / 2, b_dx_half = box_b[3] / 2, a_dy_half = box_a[4] / 2, b_dy_half = box_b[4] / 2;
+-    float a_x1 = box_a[0] - a_dx_half, a_y1 = box_a[1] - a_dy_half;
+-    float a_x2 = box_a[0] + a_dx_half, a_y2 = box_a[1] + a_dy_half;
+-    float b_x1 = box_b[0] - b_dx_half, b_y1 = box_b[1] - b_dy_half;
+-    float b_x2 = box_b[0] + b_dx_half, b_y2 = box_b[1] + b_dy_half;
++  float a_angle = box_a[6], b_angle = box_b[6];
++  float a_dx_half = box_a[3] / 2, b_dx_half = box_b[3] / 2,
++        a_dy_half = box_a[4] / 2, b_dy_half = box_b[4] / 2;
++  float a_x1 = box_a[0] - a_dx_half, a_y1 = box_a[1] - a_dy_half;
++  float a_x2 = box_a[0] + a_dx_half, a_y2 = box_a[1] + a_dy_half;
++  float b_x1 = box_b[0] - b_dx_half, b_y1 = box_b[1] - b_dy_half;
++  float b_x2 = box_b[0] + b_dx_half, b_y2 = box_b[1] + b_dy_half;
+ 
+-    Point center_a(box_a[0], box_a[1]);
+-    Point center_b(box_b[0], box_b[1]);
++  Point center_a(box_a[0], box_a[1]);
++  Point center_b(box_b[0], box_b[1]);
+ 
+ #ifdef DEBUG
+-    printf("a: (%.3f, %.3f, %.3f, %.3f, %.3f), b: (%.3f, %.3f, %.3f, %.3f, %.3f)\n", a_x1, a_y1, a_x2, a_y2, a_angle,
+-           b_x1, b_y1, b_x2, b_y2, b_angle);
+-    printf("center a: (%.3f, %.3f), b: (%.3f, %.3f)\n", center_a.x, center_a.y, center_b.x, center_b.y);
++  printf(
++      "a: (%.3f, %.3f, %.3f, %.3f, %.3f), b: (%.3f, %.3f, %.3f, %.3f, %.3f)\n",
++      a_x1, a_y1, a_x2, a_y2, a_angle, b_x1, b_y1, b_x2, b_y2, b_angle);
++  printf("center a: (%.3f, %.3f), b: (%.3f, %.3f)\n", center_a.x, center_a.y,
++         center_b.x, center_b.y);
+ #endif
+ 
+-    Point box_a_corners[5];
+-    box_a_corners[0].set(a_x1, a_y1);
+-    box_a_corners[1].set(a_x2, a_y1);
+-    box_a_corners[2].set(a_x2, a_y2);
+-    box_a_corners[3].set(a_x1, a_y2);
++  Point box_a_corners[5];
++  box_a_corners[0].set(a_x1, a_y1);
++  box_a_corners[1].set(a_x2, a_y1);
++  box_a_corners[2].set(a_x2, a_y2);
++  box_a_corners[3].set(a_x1, a_y2);
+ 
+-    Point box_b_corners[5];
+-    box_b_corners[0].set(b_x1, b_y1);
+-    box_b_corners[1].set(b_x2, b_y1);
+-    box_b_corners[2].set(b_x2, b_y2);
+-    box_b_corners[3].set(b_x1, b_y2);
++  Point box_b_corners[5];
++  box_b_corners[0].set(b_x1, b_y1);
++  box_b_corners[1].set(b_x2, b_y1);
++  box_b_corners[2].set(b_x2, b_y2);
++  box_b_corners[3].set(b_x1, b_y2);
+ 
+-    // get oriented corners
+-    float a_angle_cos = cos(a_angle), a_angle_sin = sin(a_angle);
+-    float b_angle_cos = cos(b_angle), b_angle_sin = sin(b_angle);
++  // get oriented corners
++  float a_angle_cos = cos(a_angle), a_angle_sin = sin(a_angle);
++  float b_angle_cos = cos(b_angle), b_angle_sin = sin(b_angle);
+ 
+-    for (int k = 0; k < 4; k++){
++  for (int k = 0; k < 4; k++) {
+ #ifdef DEBUG
+-        printf("before corner %d: a(%.3f, %.3f), b(%.3f, %.3f) \n", k, box_a_corners[k].x, box_a_corners[k].y, box_b_corners[k].x, box_b_corners[k].y);
++    printf("before corner %d: a(%.3f, %.3f), b(%.3f, %.3f) \n", k,
++           box_a_corners[k].x, box_a_corners[k].y, box_b_corners[k].x,
++           box_b_corners[k].y);
+ #endif
+-        rotate_around_center(center_a, a_angle_cos, a_angle_sin, box_a_corners[k]);
+-        rotate_around_center(center_b, b_angle_cos, b_angle_sin, box_b_corners[k]);
++    rotate_around_center(center_a, a_angle_cos, a_angle_sin, box_a_corners[k]);
++    rotate_around_center(center_b, b_angle_cos, b_angle_sin, box_b_corners[k]);
+ #ifdef DEBUG
+-        printf("corner %d: a(%.3f, %.3f), b(%.3f, %.3f) \n", k, box_a_corners[k].x, box_a_corners[k].y, box_b_corners[k].x, box_b_corners[k].y);
++    printf("corner %d: a(%.3f, %.3f), b(%.3f, %.3f) \n", k, box_a_corners[k].x,
++           box_a_corners[k].y, box_b_corners[k].x, box_b_corners[k].y);
+ #endif
+-    }
+-
+-    box_a_corners[4] = box_a_corners[0];
+-    box_b_corners[4] = box_b_corners[0];
+-
+-    // get intersection of lines
+-    Point cross_points[16];
+-    Point poly_center;
+-    int cnt = 0, flag = 0;
+-
+-    poly_center.set(0, 0);
+-    for (int i = 0; i < 4; i++){
+-        for (int j = 0; j < 4; j++){
+-            flag = intersection(box_a_corners[i + 1], box_a_corners[i], box_b_corners[j + 1], box_b_corners[j], cross_points[cnt]);
+-            if (flag){
+-                poly_center = poly_center + cross_points[cnt];
+-                cnt++;
++  }
++
++  box_a_corners[4] = box_a_corners[0];
++  box_b_corners[4] = box_b_corners[0];
++
++  // get intersection of lines
++  Point cross_points[16];
++  Point poly_center;
++  int cnt = 0, flag = 0;
++
++  poly_center.set(0, 0);
++  for (int i = 0; i < 4; i++) {
++    for (int j = 0; j < 4; j++) {
++      flag = intersection(box_a_corners[i + 1], box_a_corners[i],
++                          box_b_corners[j + 1], box_b_corners[j],
++                          cross_points[cnt]);
++      if (flag) {
++        poly_center = poly_center + cross_points[cnt];
++        cnt++;
+ #ifdef DEBUG
+-                printf("Cross points (%.3f, %.3f): a(%.3f, %.3f)->(%.3f, %.3f), b(%.3f, %.3f)->(%.3f, %.3f) \n",
+-                    cross_points[cnt - 1].x, cross_points[cnt - 1].y,
+-                    box_a_corners[i].x, box_a_corners[i].y, box_a_corners[i + 1].x, box_a_corners[i + 1].y,
+-                    box_b_corners[i].x, box_b_corners[i].y, box_b_corners[i + 1].x, box_b_corners[i + 1].y);
++        printf(
++            "Cross points (%.3f, %.3f): a(%.3f, %.3f)->(%.3f, %.3f), b(%.3f, "
++            "%.3f)->(%.3f, %.3f) \n",
++            cross_points[cnt - 1].x, cross_points[cnt - 1].y,
++            box_a_corners[i].x, box_a_corners[i].y, box_a_corners[i + 1].x,
++            box_a_corners[i + 1].y, box_b_corners[i].x, box_b_corners[i].y,
++            box_b_corners[i + 1].x, box_b_corners[i + 1].y);
+ #endif
+-            }
+-        }
++      }
+     }
+-
+-    // check corners
+-    for (int k = 0; k < 4; k++){
+-        if (check_in_box2d(box_a, box_b_corners[k])){
+-            poly_center = poly_center + box_b_corners[k];
+-            cross_points[cnt] = box_b_corners[k];
+-            cnt++;
++  }
++
++  // check corners
++  for (int k = 0; k < 4; k++) {
++    if (check_in_box2d(box_a, box_b_corners[k])) {
++      poly_center = poly_center + box_b_corners[k];
++      cross_points[cnt] = box_b_corners[k];
++      cnt++;
+ #ifdef DEBUG
+-                printf("b corners in a: corner_b(%.3f, %.3f)", cross_points[cnt - 1].x, cross_points[cnt - 1].y);
++      printf("b corners in a: corner_b(%.3f, %.3f)", cross_points[cnt - 1].x,
++             cross_points[cnt - 1].y);
+ #endif
+-        }
+-        if (check_in_box2d(box_b, box_a_corners[k])){
+-            poly_center = poly_center + box_a_corners[k];
+-            cross_points[cnt] = box_a_corners[k];
+-            cnt++;
++    }
++    if (check_in_box2d(box_b, box_a_corners[k])) {
++      poly_center = poly_center + box_a_corners[k];
++      cross_points[cnt] = box_a_corners[k];
++      cnt++;
+ #ifdef DEBUG
+-                printf("a corners in b: corner_a(%.3f, %.3f)", cross_points[cnt - 1].x, cross_points[cnt - 1].y);
++      printf("a corners in b: corner_a(%.3f, %.3f)", cross_points[cnt - 1].x,
++             cross_points[cnt - 1].y);
+ #endif
+-        }
+     }
+-
+-    poly_center.x /= cnt;
+-    poly_center.y /= cnt;
+-
+-    // sort the points of polygon
+-    Point temp;
+-    for (int j = 0; j < cnt - 1; j++){
+-        for (int i = 0; i < cnt - j - 1; i++){
+-            if (point_cmp(cross_points[i], cross_points[i + 1], poly_center)){
+-                temp = cross_points[i];
+-                cross_points[i] = cross_points[i + 1];
+-                cross_points[i + 1] = temp;
+-            }
+-        }
++  }
++
++  poly_center.x /= cnt;
++  poly_center.y /= cnt;
++
++  // sort the points of polygon
++  Point temp;
++  for (int j = 0; j < cnt - 1; j++) {
++    for (int i = 0; i < cnt - j - 1; i++) {
++      if (point_cmp(cross_points[i], cross_points[i + 1], poly_center)) {
++        temp = cross_points[i];
++        cross_points[i] = cross_points[i + 1];
++        cross_points[i + 1] = temp;
++      }
+     }
++  }
+ 
+ #ifdef DEBUG
+-    printf("cnt=%d\n", cnt);
+-    for (int i = 0; i < cnt; i++){
+-        printf("All cross point %d: (%.3f, %.3f)\n", i, cross_points[i].x, cross_points[i].y);
+-    }
++  printf("cnt=%d\n", cnt);
++  for (int i = 0; i < cnt; i++) {
++    printf("All cross point %d: (%.3f, %.3f)\n", i, cross_points[i].x,
++           cross_points[i].y);
++  }
+ #endif
+ 
+-    // get the overlap areas
+-    float area = 0;
+-    for (int k = 0; k < cnt - 1; k++){
+-        area += cross(cross_points[k] - cross_points[0], cross_points[k + 1] - cross_points[0]);
+-    }
++  // get the overlap areas
++  float area = 0;
++  for (int k = 0; k < cnt - 1; k++) {
++    area += cross(cross_points[k] - cross_points[0],
++                  cross_points[k + 1] - cross_points[0]);
++  }
+ 
+-    return fabs(area) / 2.0;
++  return fabs(area) / 2.0;
+ }
+ 
+-__device__ inline float iou_bev(const float *box_a, const float *box_b){
+-    // params box_a: [x, y, z, dx, dy, dz, heading]
+-    // params box_b: [x, y, z, dx, dy, dz, heading]
+-    float sa = box_a[3] * box_a[4];
+-    float sb = box_b[3] * box_b[4];
+-    float s_overlap = box_overlap(box_a, box_b);
+-    return s_overlap / fmaxf(sa + sb - s_overlap, EPS);
++__device__ inline float iou_bev(const float* box_a, const float* box_b) {
++  // params box_a: [x, y, z, dx, dy, dz, heading]
++  // params box_b: [x, y, z, dx, dy, dz, heading]
++  float sa = box_a[3] * box_a[4];
++  float sb = box_b[3] * box_b[4];
++  float s_overlap = box_overlap(box_a, box_b);
++  return s_overlap / fmaxf(sa + sb - s_overlap, EPS);
+ }
+ 
+-__global__ void boxes_overlap_kernel(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_overlap){
+-    // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
+-    const int a_idx = blockIdx.y * THREADS_PER_BLOCK + threadIdx.y;
+-    const int b_idx = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
+-
+-    if (a_idx >= num_a || b_idx >= num_b){
+-        return;
+-    }
+-    const float * cur_box_a = boxes_a + a_idx * 7;
+-    const float * cur_box_b = boxes_b + b_idx * 7;
+-    float s_overlap = box_overlap(cur_box_a, cur_box_b);
+-    ans_overlap[a_idx * num_b + b_idx] = s_overlap;
++__global__ void boxes_overlap_kernel(const int num_a, const float* boxes_a,
++                                     const int num_b, const float* boxes_b,
++                                     float* ans_overlap) {
++  // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
++  const int a_idx = blockIdx.y * THREADS_PER_BLOCK + threadIdx.y;
++  const int b_idx = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
++
++  if (a_idx >= num_a || b_idx >= num_b) {
++    return;
++  }
++  const float* cur_box_a = boxes_a + a_idx * 7;
++  const float* cur_box_b = boxes_b + b_idx * 7;
++  float s_overlap = box_overlap(cur_box_a, cur_box_b);
++  ans_overlap[a_idx * num_b + b_idx] = s_overlap;
+ }
+ 
+-__global__ void boxes_iou_bev_kernel(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_iou){
+-    // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
+-    // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
+-    const int a_idx = blockIdx.y * THREADS_PER_BLOCK + threadIdx.y;
+-    const int b_idx = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
+-
+-    if (a_idx >= num_a || b_idx >= num_b){
+-        return;
+-    }
+-
+-    const float * cur_box_a = boxes_a + a_idx * 7;
+-    const float * cur_box_b = boxes_b + b_idx * 7;
+-    float cur_iou_bev = iou_bev(cur_box_a, cur_box_b);
+-    ans_iou[a_idx * num_b + b_idx] = cur_iou_bev;
++__global__ void boxes_iou_bev_kernel(const int num_a, const float* boxes_a,
++                                     const int num_b, const float* boxes_b,
++                                     float* ans_iou) {
++  // params boxes_a: (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params boxes_b: (M, 7) [x, y, z, dx, dy, dz, heading]
++  const int a_idx = blockIdx.y * THREADS_PER_BLOCK + threadIdx.y;
++  const int b_idx = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
++
++  if (a_idx >= num_a || b_idx >= num_b) {
++    return;
++  }
++
++  const float* cur_box_a = boxes_a + a_idx * 7;
++  const float* cur_box_b = boxes_b + b_idx * 7;
++  float cur_iou_bev = iou_bev(cur_box_a, cur_box_b);
++  ans_iou[a_idx * num_b + b_idx] = cur_iou_bev;
+ }
+ 
+ __global__ void nms_kernel(const int boxes_num, const float nms_overlap_thresh,
+-                           const float *boxes, unsigned long long *mask){
+-    //params: boxes (N, 7) [x, y, z, dx, dy, dz, heading]
+-    //params: mask (N, N/THREADS_PER_BLOCK_NMS)
+-
+-    const int row_start = blockIdx.y;
+-    const int col_start = blockIdx.x;
+-
+-    // if (row_start > col_start) return;
+-
+-    const int row_size = fminf(boxes_num - row_start * THREADS_PER_BLOCK_NMS, THREADS_PER_BLOCK_NMS);
+-    const int col_size = fminf(boxes_num - col_start * THREADS_PER_BLOCK_NMS, THREADS_PER_BLOCK_NMS);
+-
+-    __shared__ float block_boxes[THREADS_PER_BLOCK_NMS * 7];
+-
+-    if (threadIdx.x < col_size) {
+-        block_boxes[threadIdx.x * 7 + 0] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 0];
+-        block_boxes[threadIdx.x * 7 + 1] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 1];
+-        block_boxes[threadIdx.x * 7 + 2] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 2];
+-        block_boxes[threadIdx.x * 7 + 3] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 3];
+-        block_boxes[threadIdx.x * 7 + 4] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 4];
+-        block_boxes[threadIdx.x * 7 + 5] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 5];
+-        block_boxes[threadIdx.x * 7 + 6] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 6];
++                           const float* boxes, unsigned long long* mask) {
++  // params: boxes (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params: mask (N, N/THREADS_PER_BLOCK_NMS)
++
++  const int row_start = blockIdx.y;
++  const int col_start = blockIdx.x;
++
++  // if (row_start > col_start) return;
++
++  const int row_size = fminf(boxes_num - row_start * THREADS_PER_BLOCK_NMS,
++                             THREADS_PER_BLOCK_NMS);
++  const int col_size = fminf(boxes_num - col_start * THREADS_PER_BLOCK_NMS,
++                             THREADS_PER_BLOCK_NMS);
++
++  __shared__ float block_boxes[THREADS_PER_BLOCK_NMS * 7];
++
++  if (threadIdx.x < col_size) {
++    block_boxes[threadIdx.x * 7 + 0] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 0];
++    block_boxes[threadIdx.x * 7 + 1] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 1];
++    block_boxes[threadIdx.x * 7 + 2] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 2];
++    block_boxes[threadIdx.x * 7 + 3] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 3];
++    block_boxes[threadIdx.x * 7 + 4] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 4];
++    block_boxes[threadIdx.x * 7 + 5] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 5];
++    block_boxes[threadIdx.x * 7 + 6] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 6];
++  }
++  __syncthreads();
++
++  if (threadIdx.x < row_size) {
++    const int cur_box_idx = THREADS_PER_BLOCK_NMS * row_start + threadIdx.x;
++    const float* cur_box = boxes + cur_box_idx * 7;
++
++    int i = 0;
++    unsigned long long t = 0;
++    int start = 0;
++    if (row_start == col_start) {
++      start = threadIdx.x + 1;
+     }
+-    __syncthreads();
+-
+-    if (threadIdx.x < row_size) {
+-        const int cur_box_idx = THREADS_PER_BLOCK_NMS * row_start + threadIdx.x;
+-        const float *cur_box = boxes + cur_box_idx * 7;
+-
+-        int i = 0;
+-        unsigned long long t = 0;
+-        int start = 0;
+-        if (row_start == col_start) {
+-          start = threadIdx.x + 1;
+-        }
+-        for (i = start; i < col_size; i++) {
+-            if (iou_bev(cur_box, block_boxes + i * 7) > nms_overlap_thresh){
+-                t |= 1ULL << i;
+-            }
+-        }
+-        const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
+-        mask[cur_box_idx * col_blocks + col_start] = t;
++    for (i = start; i < col_size; i++) {
++      if (iou_bev(cur_box, block_boxes + i * 7) > nms_overlap_thresh) {
++        t |= 1ULL << i;
++      }
+     }
++    const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
++    mask[cur_box_idx * col_blocks + col_start] = t;
++  }
+ }
+ 
+-
+-__device__ inline float iou_normal(float const * const a, float const * const b) {
+-    //params: a: [x, y, z, dx, dy, dz, heading]
+-    //params: b: [x, y, z, dx, dy, dz, heading]
+-
+-    float left = fmaxf(a[0] - a[3] / 2, b[0] - b[3] / 2), right = fminf(a[0] + a[3] / 2, b[0] + b[3] / 2);
+-    float top = fmaxf(a[1] - a[4] / 2, b[1] - b[4] / 2), bottom = fminf(a[1] + a[4] / 2, b[1] + b[4] / 2);
+-    float width = fmaxf(right - left, 0.f), height = fmaxf(bottom - top, 0.f);
+-    float interS = width * height;
+-    float Sa = a[3] * a[4];
+-    float Sb = b[3] * b[4];
+-    return interS / fmaxf(Sa + Sb - interS, EPS);
++__device__ inline float iou_normal(float const* const a, float const* const b) {
++  // params: a: [x, y, z, dx, dy, dz, heading]
++  // params: b: [x, y, z, dx, dy, dz, heading]
++
++  float left = fmaxf(a[0] - a[3] / 2, b[0] - b[3] / 2),
++        right = fminf(a[0] + a[3] / 2, b[0] + b[3] / 2);
++  float top = fmaxf(a[1] - a[4] / 2, b[1] - b[4] / 2),
++        bottom = fminf(a[1] + a[4] / 2, b[1] + b[4] / 2);
++  float width = fmaxf(right - left, 0.f), height = fmaxf(bottom - top, 0.f);
++  float interS = width * height;
++  float Sa = a[3] * a[4];
++  float Sb = b[3] * b[4];
++  return interS / fmaxf(Sa + Sb - interS, EPS);
+ }
+ 
+-
+-__global__ void nms_normal_kernel(const int boxes_num, const float nms_overlap_thresh,
+-                           const float *boxes, unsigned long long *mask){
+-    //params: boxes (N, 7) [x, y, z, dx, dy, dz, heading]
+-    //params: mask (N, N/THREADS_PER_BLOCK_NMS)
+-
+-    const int row_start = blockIdx.y;
+-    const int col_start = blockIdx.x;
+-
+-    // if (row_start > col_start) return;
+-
+-    const int row_size = fminf(boxes_num - row_start * THREADS_PER_BLOCK_NMS, THREADS_PER_BLOCK_NMS);
+-    const int col_size = fminf(boxes_num - col_start * THREADS_PER_BLOCK_NMS, THREADS_PER_BLOCK_NMS);
+-
+-    __shared__ float block_boxes[THREADS_PER_BLOCK_NMS * 7];
+-
+-    if (threadIdx.x < col_size) {
+-        block_boxes[threadIdx.x * 7 + 0] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 0];
+-        block_boxes[threadIdx.x * 7 + 1] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 1];
+-        block_boxes[threadIdx.x * 7 + 2] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 2];
+-        block_boxes[threadIdx.x * 7 + 3] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 3];
+-        block_boxes[threadIdx.x * 7 + 4] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 4];
+-        block_boxes[threadIdx.x * 7 + 5] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 5];
+-        block_boxes[threadIdx.x * 7 + 6] = boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 6];
++__global__ void nms_normal_kernel(const int boxes_num,
++                                  const float nms_overlap_thresh,
++                                  const float* boxes,
++                                  unsigned long long* mask) {
++  // params: boxes (N, 7) [x, y, z, dx, dy, dz, heading]
++  // params: mask (N, N/THREADS_PER_BLOCK_NMS)
++
++  const int row_start = blockIdx.y;
++  const int col_start = blockIdx.x;
++
++  // if (row_start > col_start) return;
++
++  const int row_size = fminf(boxes_num - row_start * THREADS_PER_BLOCK_NMS,
++                             THREADS_PER_BLOCK_NMS);
++  const int col_size = fminf(boxes_num - col_start * THREADS_PER_BLOCK_NMS,
++                             THREADS_PER_BLOCK_NMS);
++
++  __shared__ float block_boxes[THREADS_PER_BLOCK_NMS * 7];
++
++  if (threadIdx.x < col_size) {
++    block_boxes[threadIdx.x * 7 + 0] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 0];
++    block_boxes[threadIdx.x * 7 + 1] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 1];
++    block_boxes[threadIdx.x * 7 + 2] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 2];
++    block_boxes[threadIdx.x * 7 + 3] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 3];
++    block_boxes[threadIdx.x * 7 + 4] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 4];
++    block_boxes[threadIdx.x * 7 + 5] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 5];
++    block_boxes[threadIdx.x * 7 + 6] =
++        boxes[(THREADS_PER_BLOCK_NMS * col_start + threadIdx.x) * 7 + 6];
++  }
++  __syncthreads();
++
++  if (threadIdx.x < row_size) {
++    const int cur_box_idx = THREADS_PER_BLOCK_NMS * row_start + threadIdx.x;
++    const float* cur_box = boxes + cur_box_idx * 7;
++
++    int i = 0;
++    unsigned long long t = 0;
++    int start = 0;
++    if (row_start == col_start) {
++      start = threadIdx.x + 1;
+     }
+-    __syncthreads();
+-
+-    if (threadIdx.x < row_size) {
+-        const int cur_box_idx = THREADS_PER_BLOCK_NMS * row_start + threadIdx.x;
+-        const float *cur_box = boxes + cur_box_idx * 7;
+-
+-        int i = 0;
+-        unsigned long long t = 0;
+-        int start = 0;
+-        if (row_start == col_start) {
+-          start = threadIdx.x + 1;
+-        }
+-        for (i = start; i < col_size; i++) {
+-            if (iou_normal(cur_box, block_boxes + i * 7) > nms_overlap_thresh){
+-                t |= 1ULL << i;
+-            }
+-        }
+-        const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
+-        mask[cur_box_idx * col_blocks + col_start] = t;
++    for (i = start; i < col_size; i++) {
++      if (iou_normal(cur_box, block_boxes + i * 7) > nms_overlap_thresh) {
++        t |= 1ULL << i;
++      }
+     }
++    const int col_blocks = DIVUP(boxes_num, THREADS_PER_BLOCK_NMS);
++    mask[cur_box_idx * col_blocks + col_start] = t;
++  }
+ }
+ 
++void boxesoverlapLauncher(const int num_a, const float* boxes_a,
++                          const int num_b, const float* boxes_b,
++                          float* ans_overlap) {
++  dim3 blocks(
++      DIVUP(num_b, THREADS_PER_BLOCK),
++      DIVUP(num_a, THREADS_PER_BLOCK));  // blockIdx.x(col), blockIdx.y(row)
++  dim3 threads(THREADS_PER_BLOCK, THREADS_PER_BLOCK);
+ 
+-
+-
+-
+-void boxesoverlapLauncher(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_overlap){
+-
+-    dim3 blocks(DIVUP(num_b, THREADS_PER_BLOCK), DIVUP(num_a, THREADS_PER_BLOCK));  // blockIdx.x(col), blockIdx.y(row)
+-    dim3 threads(THREADS_PER_BLOCK, THREADS_PER_BLOCK);
+-
+-    boxes_overlap_kernel<<<blocks, threads>>>(num_a, boxes_a, num_b, boxes_b, ans_overlap);
++  boxes_overlap_kernel<<<blocks, threads>>>(num_a, boxes_a, num_b, boxes_b,
++                                            ans_overlap);
+ #ifdef DEBUG
+-    cudaDeviceSynchronize();  // for using printf in kernel function
++  cudaDeviceSynchronize();  // for using printf in kernel function
+ #endif
+ }
+ 
+-void boxesioubevLauncher(const int num_a, const float *boxes_a, const int num_b, const float *boxes_b, float *ans_iou){
+-
+-    dim3 blocks(DIVUP(num_b, THREADS_PER_BLOCK), DIVUP(num_a, THREADS_PER_BLOCK));  // blockIdx.x(col), blockIdx.y(row)
+-    dim3 threads(THREADS_PER_BLOCK, THREADS_PER_BLOCK);
++void boxesioubevLauncher(const int num_a, const float* boxes_a, const int num_b,
++                         const float* boxes_b, float* ans_iou) {
++  dim3 blocks(
++      DIVUP(num_b, THREADS_PER_BLOCK),
++      DIVUP(num_a, THREADS_PER_BLOCK));  // blockIdx.x(col), blockIdx.y(row)
++  dim3 threads(THREADS_PER_BLOCK, THREADS_PER_BLOCK);
+ 
+-    boxes_iou_bev_kernel<<<blocks, threads>>>(num_a, boxes_a, num_b, boxes_b, ans_iou);
++  boxes_iou_bev_kernel<<<blocks, threads>>>(num_a, boxes_a, num_b, boxes_b,
++                                            ans_iou);
+ #ifdef DEBUG
+-    cudaDeviceSynchronize();  // for using printf in kernel function
++  cudaDeviceSynchronize();  // for using printf in kernel function
+ #endif
+ }
+ 
+-
+-void nmsLauncher(const float *boxes, unsigned long long * mask, int boxes_num, float nms_overlap_thresh){
+-    dim3 blocks(DIVUP(boxes_num, THREADS_PER_BLOCK_NMS),
+-                DIVUP(boxes_num, THREADS_PER_BLOCK_NMS));
+-    dim3 threads(THREADS_PER_BLOCK_NMS);
+-    nms_kernel<<<blocks, threads>>>(boxes_num, nms_overlap_thresh, boxes, mask);
++void nmsLauncher(const float* boxes, unsigned long long* mask, int boxes_num,
++                 float nms_overlap_thresh) {
++  dim3 blocks(DIVUP(boxes_num, THREADS_PER_BLOCK_NMS),
++              DIVUP(boxes_num, THREADS_PER_BLOCK_NMS));
++  dim3 threads(THREADS_PER_BLOCK_NMS);
++  nms_kernel<<<blocks, threads>>>(boxes_num, nms_overlap_thresh, boxes, mask);
+ }
+ 
+-
+-void nmsNormalLauncher(const float *boxes, unsigned long long * mask, int boxes_num, float nms_overlap_thresh){
+-    dim3 blocks(DIVUP(boxes_num, THREADS_PER_BLOCK_NMS),
+-                DIVUP(boxes_num, THREADS_PER_BLOCK_NMS));
+-    dim3 threads(THREADS_PER_BLOCK_NMS);
+-    nms_normal_kernel<<<blocks, threads>>>(boxes_num, nms_overlap_thresh, boxes, mask);
+-}
++void nmsNormalLauncher(const float* boxes, unsigned long long* mask,
++                       int boxes_num, float nms_overlap_thresh) {
++  dim3 blocks(DIVUP(boxes_num, THREADS_PER_BLOCK_NMS),
++              DIVUP(boxes_num, THREADS_PER_BLOCK_NMS));
++  dim3 threads(THREADS_PER_BLOCK_NMS);
++  nms_normal_kernel<<<blocks, threads>>>(boxes_num, nms_overlap_thresh, boxes,
++                                         mask);
++}
+\ No newline at end of file
+diff --git a/det3d/solver/fastai_optim.py b/det3d/solver/fastai_optim.py
+index a543447..c125c5d 100644
+--- a/det3d/solver/fastai_optim.py
++++ b/det3d/solver/fastai_optim.py
+@@ -1,4 +1,8 @@
+-from collections import Iterable, defaultdict
++# from collections import Iterable, defaultdict
++from collections.abc import Iterable
++from collections import defaultdict
++
++
+ from copy import deepcopy
+ from itertools import chain
+ 
+diff --git a/det3d/solver/optim.py b/det3d/solver/optim.py
+index 224ada0..e669a95 100644
+--- a/det3d/solver/optim.py
++++ b/det3d/solver/optim.py
+@@ -1,4 +1,7 @@
+-from collections import Iterable, defaultdict
++# from collections import Iterable, defaultdict
++from collections.abc import Iterable
++from collections import defaultdict
++
+ from copy import deepcopy
+ from itertools import chain
+ 
+diff --git a/tools/dist_test.py b/tools/dist_test.py
+index 82c34be..d7b94fe 100644
+--- a/tools/dist_test.py
++++ b/tools/dist_test.py
+@@ -10,6 +10,9 @@ except:
+     print("No APEX!")
+ import numpy as np
+ import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
++
+ import yaml
+ from det3d import torchie
+ from det3d.datasets import build_dataloader, build_dataset
+@@ -120,7 +123,7 @@ def main():
+         shuffle=False,
+     )
+ 
+-    checkpoint = load_checkpoint(model, args.checkpoint, map_location="cpu")
++    # checkpoint = load_checkpoint(model, args.checkpoint, map_location="cpu")
+ 
+     # put model on gpus
+     if distributed:
+@@ -197,15 +200,17 @@ def main():
+         os.makedirs(args.work_dir)
+ 
+     save_pred(predictions, args.work_dir)
++    
++    # breakpoint()
+ 
+-    result_dict, _ = dataset.evaluation(copy.deepcopy(predictions), output_dir=args.work_dir, testset=args.testset)
++    # result_dict, _ = dataset.evaluation(copy.deepcopy(predictions), output_dir=args.work_dir, testset=args.testset)
+ 
+-    if result_dict is not None:
+-        for k, v in result_dict["results"].items():
+-            print(f"Evaluation {k}: {v}")
++    # if result_dict is not None:
++    #     for k, v in result_dict["results"].items():
++    #         print(f"Evaluation {k}: {v}")
+ 
+-    if args.txt_result:
+-        assert False, "No longer support kitti"
++    # if args.txt_result:
++    #     assert False, "No longer support kitti"
+ 
+ if __name__ == "__main__":
+     main()
+-- 
+2.33.0
+

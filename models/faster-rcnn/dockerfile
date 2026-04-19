@@ -1,0 +1,20 @@
+FROM registry-registry-cbu.huawei.com/atelier/pytorch_ascend:pytorch_2.5.1-cann_8.1.rc1-py_3.10-hce_2.0.2503-aarch64-snt9b-20250514161205-a9c5055
+
+# 设置工作目录
+WORKDIR /root
+ 
+# 复制本地文件到容器中
+COPY ./models/faster-rcnn/cpu_nms.py /root/cpu_nms.py
+COPY ./models/faster-rcnn/demo.py /root/demo.py
+COPY ./models/faster-rcnn/nms.py /root/nms.py
+COPY ./models/faster-rcnn/roi_align.py /root/roi_align.py
+
+RUN pip config set global.index-url http://mirrors.tools.huawei.com/pypi/simple/ \
+    && pip config set global.timeout 6000 \
+    && pip config set global.trusted-host mirrors.tools.huawei.com
+	
+RUN pip install imageio
+
+
+
+
