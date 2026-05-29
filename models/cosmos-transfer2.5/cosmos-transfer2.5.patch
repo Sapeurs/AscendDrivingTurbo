@@ -1,0 +1,1722 @@
+diff --git a/.gitignore b/.gitignore
+index 0fbf789..7ab452a 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -2,7 +2,7 @@
+ __pycache__/
+ *.py[cod]
+ *$py.class
+-
++profiling
+ # C extensions
+ *.so
+ 
+@@ -205,3 +205,6 @@ cython_debug/
+ !assets/**/*.png
+ !assets/**/*.jpg
+ !assets/**/*.mp4
++assets/*
++kernel_meta/*
++extra-info/*
+\ No newline at end of file
+diff --git a/cosmos_transfer2/__init__.py b/cosmos_transfer2/__init__.py
+index aa26684..df1b8ed 100644
+--- a/cosmos_transfer2/__init__.py
++++ b/cosmos_transfer2/__init__.py
+@@ -29,4 +29,4 @@ def _check_cuda_extra():
+         )
+ 
+ 
+-_check_cuda_extra()
++# _check_cuda_extra()
+diff --git a/cosmos_transfer2/_src/imaginaire/trainer.py b/cosmos_transfer2/_src/imaginaire/trainer.py
+index db7163c..6db1b24 100644
+--- a/cosmos_transfer2/_src/imaginaire/trainer.py
++++ b/cosmos_transfer2/_src/imaginaire/trainer.py
+@@ -19,6 +19,7 @@ import os
+ import signal
+ 
+ import torch
++import torch_npu
+ import torch.distributed as dist
+ import torch.utils.data
+ 
+@@ -41,6 +42,27 @@ from cosmos_transfer2._src.imaginaire.utils.checkpointer import Checkpointer
+ from cosmos_transfer2._src.imaginaire.utils.misc import StragglerDetectorV2
+ 
+ 
++prof = torch_npu.profiler.profile(
++    experimental_config = torch_npu.profiler._ExperimentalConfig(
++    aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
++    profiler_level=torch_npu.profiler.ProfilerLevel.Level2, l2_cache=False, data_simplification=False),
++    activities=[
++        torch_npu.profiler.ProfilerActivity.CPU,
++        torch_npu.profiler.ProfilerActivity.NPU
++    ],
++    profile_memory=True,
++    record_shapes=True,
++    with_stack=False,
++    # 更合理的调度器设置
++    schedule=torch_npu.profiler.schedule(
++        wait=3,
++        warmup=2,
++        active=2,
++        repeat=1
++    ),
++    on_trace_ready=torch_npu.profiler.tensorboard_trace_handler("./profiling")
++)
++
+ class ImaginaireTrainer:
+     """The base trainer class of Imaginaire.
+ 
+@@ -234,7 +256,7 @@ class ImaginaireTrainer:
+             model_ddp = model
+         else:
+             raise ValueError(f"Unknown distributed parallelism mode: {self.config.trainer.distributed_parallelism}")
+-
++        # prof.start()
+         log.info("Starting training...")
+         self.callbacks.on_train_start(model, iteration=iteration)
+         # Initial validation.
+@@ -309,10 +331,6 @@ class ImaginaireTrainer:
+                     # This iteration is successful; reset the timeout signal.
+                     signal.alarm(self.config.trainer.timeout_period)
+                     self.straggler_detector.generate_report(iteration)
+-                    if torch_profiler:
+-                        torch_profiler.step()
+-                    if memory_profiler:
+-                        memory_profiler.step()
+                 if _end_training:
+                     break
+         log.success("Done with training.")
+diff --git a/cosmos_transfer2/_src/imaginaire/utils/distributed.py b/cosmos_transfer2/_src/imaginaire/utils/distributed.py
+index 32ad2d2..41f4c12 100644
+--- a/cosmos_transfer2/_src/imaginaire/utils/distributed.py
++++ b/cosmos_transfer2/_src/imaginaire/utils/distributed.py
+@@ -46,14 +46,12 @@ def init() -> int | None:
+     if dist.is_initialized():
+         return torch.cuda.current_device()
+ 
+-    # Set GPU affinity.
+-    pynvml.nvmlInit()
+-    local_rank = int(os.getenv("LOCAL_RANK", 0))
++    # Set GPU affinity. Skip for NPU environment
+     try:
+-        device = Device(local_rank)
+-        os.sched_setaffinity(0, device.get_cpu_affinity())
+-    except pynvml.NVMLError as e:
+-        log.warning(f"Failed to set device affinity: {e}")
++        local_rank = int(os.getenv("LOCAL_RANK", 0))
++    except Exception as e:
++        log.warning(f"NVML init skipped (NPU environment?): {e}")
++        local_rank = int(os.getenv("LOCAL_RANK", 0))
+     # Set up NCCL communication.
+     os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "0"
+     os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+@@ -63,17 +61,11 @@ def init() -> int | None:
+         timeout_seconds = os.getenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", 1800)
+         # Convert the timeout to an integer (if it isn't already) and then to a timedelta
+         timeout_timedelta = timedelta(seconds=int(timeout_seconds))
+-        dist.init_process_group(backend="nccl", init_method="env://", timeout=timeout_timedelta)
++        dist.init_process_group(backend="hccl", init_method="env://", timeout=timeout_timedelta)
+         log.critical(
+             f"Initialized distributed training with local rank {local_rank} with timeout {timeout_seconds}",
+             rank0_only=False,
+         )
+-    # Increase the L2 fetch granularity for faster speed.
+-    _libcudart = ctypes.CDLL("libcudart.so")
+-    # Set device limit on the current device.
+-    p_value = ctypes.cast((ctypes.c_int * 1)(), ctypes.POINTER(ctypes.c_int))
+-    _libcudart.cudaDeviceSetLimit(ctypes.c_int(0x05), ctypes.c_int(128))
+-    _libcudart.cudaDeviceGetLimit(p_value, ctypes.c_int(0x05))
+     log.info(f"Training with {get_world_size()} GPUs.")
+ 
+ 
+diff --git a/cosmos_transfer2/_src/imaginaire/utils/fused_adam.py b/cosmos_transfer2/_src/imaginaire/utils/fused_adam.py
+index 5183c13..2a02646 100644
+--- a/cosmos_transfer2/_src/imaginaire/utils/fused_adam.py
++++ b/cosmos_transfer2/_src/imaginaire/utils/fused_adam.py
+@@ -14,8 +14,8 @@
+ # limitations under the License.
+ 
+ import torch
+-import transformer_engine as te
+-import transformer_engine_torch as tex
++# import transformer_engine as te
++# import transformer_engine_torch as tex
+ 
+ from cosmos_transfer2._src.imaginaire.utils import distributed, log
+ 
+diff --git a/cosmos_transfer2/_src/imaginaire/utils/graph.py b/cosmos_transfer2/_src/imaginaire/utils/graph.py
+index b210c84..0b8d541 100644
+--- a/cosmos_transfer2/_src/imaginaire/utils/graph.py
++++ b/cosmos_transfer2/_src/imaginaire/utils/graph.py
+@@ -21,8 +21,8 @@ import torch
+ from torch._C import _graph_pool_handle
+ from torch.utils._pytree import tree_flatten as _tree_flatten
+ from torch.utils._pytree import tree_unflatten as _tree_unflatten
+-from transformer_engine.pytorch.distributed import get_all_rng_states, graph_safe_rng_available
+-from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
++# from transformer_engine.pytorch.distributed import get_all_rng_states, graph_safe_rng_available
++# from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
+ 
+ from cosmos_transfer2._src.imaginaire.utils import log
+ 
+diff --git a/cosmos_transfer2/_src/interactive/networks/discriminator.py b/cosmos_transfer2/_src/interactive/networks/discriminator.py
+index b0d78fe..2c989d6 100644
+--- a/cosmos_transfer2/_src/interactive/networks/discriminator.py
++++ b/cosmos_transfer2/_src/interactive/networks/discriminator.py
+@@ -22,8 +22,10 @@ This version (V1) follows architecture from https://arxiv.org/pdf/2501.08316.
+ 
+ from typing import List, Optional
+ 
++import numbers
+ import torch
+ import torch.nn as nn
++import torch_npu
+ from torch.distributed import ProcessGroup
+ from torch.distributed._composable.fsdp import fully_shard
+ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper as ptd_checkpoint_wrapper
+@@ -35,21 +37,66 @@ from cosmos_transfer2._src.predict2.networks.selective_activation_checkpoint imp
+ )
+ 
+ 
+-class RMSNorm(torch.nn.Module):
+-    def __init__(self, dim: int, eps: float = 1e-5):
++class RMSNorm(nn.Module):
++    r"""
++    Args:
++        dim (`int`): Number of dimensions to use for `weights`. Only effective when `elementwise_affine` is True.
++        eps (`float`): Small value to use when calculating the reciprocal of the square-root.
++        elementwise_affine (`bool`, defaults to `True`):
++            Boolean flag to denote if affine transformation should be applied.
++        bias (`bool`, defaults to False): If also training the `bias` param.
++    """
++
++    def __init__(self, dim, eps: float = 1e-5, elementwise_affine: bool = True, bias: bool = False):
+         super().__init__()
++
+         self.eps = eps
+-        self.weight = nn.Parameter(torch.ones(dim))
++        self.elementwise_affine = elementwise_affine
+ 
+-    def reset_parameters(self):
+-        torch.nn.init.ones_(self.weight)
++        if isinstance(dim, numbers.Integral):
++            dim = (dim,)
+ 
+-    def _norm(self, x):
+-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
++        self.dim = torch.Size(dim)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        output = self._norm(x.float()).type_as(x)
+-        return output * self.weight
++        self.weight = None
++        self.bias = None
++
++        if elementwise_affine:
++            self.weight = nn.Parameter(torch.ones(dim))
++            if bias:
++                self.bias = nn.Parameter(torch.zeros(dim))
++
++    def reset_parameters(self):
++        # 初始化 weight 为全 1
++        nn.init.ones_(self.weight)
++
++    def forward(self, hidden_states):
++        if not torch.cuda.is_available():
++            import torch_npu
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++            hidden_states = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
++            if self.bias is not None:
++                hidden_states = hidden_states + self.bias
++        else:
++            input_dtype = hidden_states.dtype
++            variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
++            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++                hidden_states = hidden_states * self.weight
++                if self.bias is not None:
++                    hidden_states = hidden_states + self.bias
++            else:
++                hidden_states = hidden_states.to(input_dtype)
++
++        return hidden_states
+ 
+ 
+ class CrossAttention(nn.Module):
+diff --git a/cosmos_transfer2/_src/predict2/callbacks/device_monitor.py b/cosmos_transfer2/_src/predict2/callbacks/device_monitor.py
+index a4b1b48..5724947 100644
+--- a/cosmos_transfer2/_src/predict2/callbacks/device_monitor.py
++++ b/cosmos_transfer2/_src/predict2/callbacks/device_monitor.py
+@@ -120,7 +120,6 @@ class DeviceMonitor(EveryN):
+             log.info(f"{self.name} callback: local_dir: {self.local_dir}")
+ 
+         local_rank = int(os.getenv("LOCAL_RANK", 0))
+-        self.handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
+ 
+     def every_n_impl(
+         self,
+@@ -137,29 +136,13 @@ class DeviceMonitor(EveryN):
+ 
+         peak_gpu_mem_gb = torch.cuda.max_memory_allocated() / (1024**3)
+         peak_gpu_mem_reserved_gb = torch.cuda.max_memory_reserved() / (1024**3)
+-        temp = torch.cuda.temperature()
+-        try:
+-            power = torch.cuda.power_draw()
+-        except Exception as e:
+-            log.warning(f"Failed to get power draw with error {e}")
+-            power = 0
+         util = torch.cuda.utilization()
+-        clock = torch.cuda.clock_rate()
+-
+-        memory_info = pynvml.nvmlDeviceGetMemoryInfo(self.handle)
+-        nvml_used_gpu_mem_gb = memory_info.used / (1024**3)
+-        nvml_free_gpu_mem_gb = memory_info.free / (1024**3)
+ 
+         prof_data = {
+             "cpu_mem_gb": cpu_mem_gb,
+             "peak_gpu_mem_gb": peak_gpu_mem_gb,
+             "peak_gpu_mem_reserved_gb": peak_gpu_mem_reserved_gb,
+-            "nvml_used_gpu_mem_gb": nvml_used_gpu_mem_gb,
+-            "nvml_free_gpu_mem_gb": nvml_free_gpu_mem_gb,
+-            "temp": temp,
+-            "power": power,
+             "util": util,
+-            "clock": clock,
+         }
+ 
+         data_list = [prof_data] * self.world_size
+@@ -168,38 +151,4 @@ class DeviceMonitor(EveryN):
+             torch.distributed.all_gather_object(data_list, prof_data)
+             torch.distributed.barrier()
+ 
+-        df, summary_df = log_prof_data(data_list, iteration)
+-        if self.save_s3 and self.rank == 0:
+-            global_step = iteration // self.step_size
+-            should_run = global_step % self.upload_every_n == 0
+-            if should_run:
+-                df.to_csv(os.path.join(self.local_dir, f"prof_data_{iteration:09d}.csv"), index=False)
+-                summary_df.to_csv(os.path.join(self.local_dir, f"summary_{iteration:09d}.csv"), index=True)
+-                easy_io.copyfile_from_local(
+-                    os.path.join(self.local_dir, f"prof_data_{iteration:09d}.csv"),
+-                    os.path.join(self.s3_save_fp, f"prof_data_{iteration:09d}.csv"),
+-                )
+-                easy_io.copyfile_from_local(
+-                    os.path.join(self.local_dir, f"summary_{iteration:09d}.csv"),
+-                    os.path.join(self.s3_save_fp, f"summary_{iteration:09d}.csv"),
+-                )
+-        if self.rank == 0:
+-            log.info(f"{self.name} Stats:\n{summary_df.to_string()}")
+-            if self.log_memory_detail:
+-                memory_stats = torch.cuda.memory_stats()
+-                if wandb.run:
+-                    wandb_memory_info = {f"mem/{key}": memory_stats[key] for key in memory_stats.keys()}
+-                    try:
+-                        wandb.log(wandb_memory_info, step=iteration)
+-                    except Exception as e:
+-                        log.warning(f"Failed to log WandB memory info: {e}. Skipping memory info logging.")
+-                if self.save_s3:
+-                    global_step = iteration // self.step_size
+-                    should_run = global_step % self.upload_every_n == 0
+-                    if should_run:
+-                        easy_io.dump(
+-                            memory_stats,
+-                            os.path.join(self.s3_save_fp, f"memory_stats_{iteration:09d}.yaml"),
+-                        )
+-
+         torch.cuda.reset_peak_memory_stats()
+diff --git a/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera.py b/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera.py
+index 7f9fd50..160d640 100644
+--- a/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera.py
++++ b/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera.py
+@@ -21,10 +21,12 @@ from dataclasses import dataclass
+ from enum import Enum
+ from typing import List, Optional, Tuple, Union
+ 
++import numbers
+ import numpy as np
+ import torch
+ import torch.amp as amp
+-import transformer_engine as te
++import torch_npu
++# import transformer_engine as te
+ from einops import rearrange, repeat
+ from einops.layers.torch import Rearrange
+ from torch import nn
+@@ -40,10 +42,10 @@ except ImportError:
+ from packaging.version import Version
+ from torchvision import transforms
+ 
+-if Version(te.__version__) >= Version("2.8.0"):
+-    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+-else:
+-    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
++# if Version(te.__version__) >= Version("2.8.0"):
++#     from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
++# else:
++#     from transformer_engine.pytorch.attention import apply_rotary_pos_emb
+ 
+ from cosmos_transfer2._src.imaginaire.utils import log
+ from cosmos_transfer2._src.imaginaire.utils.context_parallel import split_inputs_cp
+@@ -53,6 +55,77 @@ from cosmos_transfer2._src.predict2.networks.a2a_cp import MinimalA2AAttnOp, Nat
+ from cosmos_transfer2._src.predict2.networks.model_weights_stats import WeightTrainingStat
+ from cosmos_transfer2._src.predict2.networks.selective_activation_checkpoint import SACConfig as _SACConfig
+ 
++def _rotate_half(x: torch.Tensor) -> torch.Tensor:
++    """
++    change sign so the last dimension becomes [-odd, +even]
++    """
++    x = x.view(x.shape[:-1] + torch.Size((2, x.shape[-1] // 2)))
++    x1, x2 = x.unbind(dim=-2)
++    return torch.cat((-x2, x1), dim=-1)
++from typing import Union
++def apply_rotary_pos_emb(
++    t: torch.Tensor,
++    freqs: torch.Tensor,
++    tensor_format: str = "sbhd",
++    fused: bool = False,
++    cu_seqlens: Union[torch.Tensor, None] = None,
++    cp_size: int = 1,
++    cp_rank: int = 0,
++) -> torch.Tensor:
++    """
++    Apply rotary positional embedding tensor to the input tensor.
++
++    Parameters
++    ----------
++    t: torch.Tensor
++        Input tensor of shape `[s, b, h, d]`, `[b, s, h, d]` or `[t, h, d]`, on which
++        rotary positional embedding will be applied.
++    freqs: torch.Tensor
++        Rotary positional embedding tensor of shape `[s2, 1, 1, d2]` and dtype 'float',
++        with `s2 >= s` and `d2 <= d`.
++    fused: bool, default = False
++        Whether to use a fused applying RoPE implementation.
++    tensor_format: {'sbhd', 'bshd', 'thd'}, default = 'sbhd'
++        is `bshd` if `t` is of shape `[bs, seq, ...]`, or `sbhd` if `t` is
++        of shape `[seq, bs, ...]`. 'thd' is only supported when `fused` is True.
++    cu_seqlens: torch.Tensor, default = None.
++        Cumulative sum of sequence lengths in a batch for `t`, with shape [b + 1] and
++        dtype torch.int32. Only valid when `tensor_format` is 'thd'.
++        Should be `cu_seqlens_padded` when cp_size > 1.
++    cp_size: int, default = 1.
++        Context parallel world size. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    cp_rank: int, default = 0.
++        Context parallel rank. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    """
++
++    assert tensor_format in ("sbhd", "bshd"), (
++        "Only formats `sbhd` or `bshd` are supported for input tensor `t` "
++        f"when fused is False, got {tensor_format}."
++    )
++
++    max_seq_len = freqs.shape[0]
++    cur_seq_len = t.shape[1] if tensor_format == "bshd" else t.shape[0]
++
++    # Only apply the rotary embeddings up to the sequence length of the running
++    # input.
++    assert (
++        cur_seq_len <= max_seq_len
++    ), f"Rotary Embeddings only supported up to {max_seq_len} sequence length!"
++    freqs = freqs[:cur_seq_len]
++    if tensor_format == "bshd":
++        freqs = freqs.transpose(0, 1)  # [seq, 1, 1, dim] -> [1, seq, 1, dim]
++    # cos/sin first then dtype conversion for better precision
++    cos_ = torch.cos(freqs).to(t.dtype)
++    sin_ = torch.sin(freqs).to(t.dtype)
++
++    rot_dim = freqs.shape[-1]
++    # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
++    t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
++
++    # first part is cosine component
++    # second part is sine component, need to change signs with _rotate_half method
++    t = (t * cos_) + (_rotate_half(t) * sin_)
++    return torch.cat((t, t_pass), dim=-1)
+ 
+ # selective activation checkpoint; only apply to the minimal v4 model. if there are change in the networks, some policy will not work as we expect.
+ def predict2_2B_720_context_fn():
+@@ -206,21 +279,66 @@ class SACConfig(_SACConfig):
+ VideoSize = namedtuple("VideoSize", ["T", "H", "W"])
+ 
+ 
+-class RMSNorm(torch.nn.Module):
+-    def __init__(self, dim: int, eps: float = 1e-5):
++class RMSNorm(nn.Module):
++    r"""
++    Args:
++        dim (`int`): Number of dimensions to use for `weights`. Only effective when `elementwise_affine` is True.
++        eps (`float`): Small value to use when calculating the reciprocal of the square-root.
++        elementwise_affine (`bool`, defaults to `True`):
++            Boolean flag to denote if affine transformation should be applied.
++        bias (`bool`, defaults to False): If also training the `bias` param.
++    """
++
++    def __init__(self, dim, eps: float, elementwise_affine: bool = True, bias: bool = False):
+         super().__init__()
++
+         self.eps = eps
+-        self.weight = nn.Parameter(torch.ones(dim))
++        self.elementwise_affine = elementwise_affine
+ 
+-    def reset_parameters(self):
+-        torch.nn.init.ones_(self.weight)
++        if isinstance(dim, numbers.Integral):
++            dim = (dim,)
++
++        self.dim = torch.Size(dim)
++
++        self.weight = None
++        self.bias = None
+ 
+-    def _norm(self, x):
+-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
++        if elementwise_affine:
++            self.weight = nn.Parameter(torch.ones(dim))
++            if bias:
++                self.bias = nn.Parameter(torch.zeros(dim))
++
++    def reset_parameters(self):
++        # 初始化 weight 为全 1
++        nn.init.ones_(self.weight)
++
++    def forward(self, hidden_states):
++        if not torch.cuda.is_available():
++            import torch_npu
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++            hidden_states = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
++            if self.bias is not None:
++                hidden_states = hidden_states + self.bias
++        else:
++            input_dtype = hidden_states.dtype
++            variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
++            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++                hidden_states = hidden_states * self.weight
++                if self.bias is not None:
++                    hidden_states = hidden_states + self.bias
++            else:
++                hidden_states = hidden_states.to(input_dtype)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        output = self._norm(x.float()).type_as(x)
+-        return output * self.weight
++        return hidden_states
+ 
+ 
+ # ---------------------- Feed Forward Network -----------------------
+@@ -328,7 +446,7 @@ class Attention(nn.Module):
+         head_dim=64,
+         dropout=0.0,
+         qkv_format: str = "bshd",
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         use_wan_fp32_strategy: bool = False,
+     ) -> None:
+         super().__init__()
+@@ -352,10 +470,10 @@ class Attention(nn.Module):
+         self.use_wan_fp32_strategy = use_wan_fp32_strategy
+ 
+         self.q_proj = nn.Linear(query_dim, inner_dim, bias=False)
+-        self.q_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.k_proj = nn.Linear(context_dim, inner_dim, bias=False)
+-        self.k_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.v_proj = nn.Linear(context_dim, inner_dim, bias=False)
+         self.v_norm = nn.Identity()
+@@ -459,7 +577,7 @@ class I2VCrossAttention(Attention):
+         inner_dim = self.head_dim * self.n_heads
+         self.k_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.v_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+-        self.k_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_img_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+     def init_weights(self) -> None:
+         super().init_weights()
+@@ -1028,7 +1146,7 @@ class Block(nn.Module):
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         cam_dim: int = 1536,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+     ):
+@@ -1328,7 +1446,7 @@ class CameraMiniTrainDIT(WeightTrainingStat):
+         num_blocks: int = 10,
+         num_heads: int = 16,
+         mlp_ratio: float = 4.0,
+-        atten_backend: str = "transformer_engine",
++        atten_backend: str = "torch",
+         # cross attention settings
+         crossattn_emb_channels: int = 1024,
+         use_crossattn_projection: bool = False,
+@@ -1423,7 +1541,7 @@ class CameraMiniTrainDIT(WeightTrainingStat):
+             use_wan_fp32_strategy=self.use_wan_fp32_strategy,
+         )
+ 
+-        self.t_embedding_norm = te.pytorch.RMSNorm(model_channels, eps=1e-6)
++        self.t_embedding_norm = RMSNorm(model_channels, eps=1e-6)
+         if extra_image_context_dim is not None:
+             self.img_context_proj = nn.Sequential(
+                 nn.Linear(
+diff --git a/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera_ar.py b/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera_ar.py
+index 7f6d646..6284746 100644
+--- a/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera_ar.py
++++ b/cosmos_transfer2/_src/predict2/camera/networks/dit_multiview_camera_ar.py
+@@ -21,10 +21,12 @@ from dataclasses import dataclass
+ from enum import Enum
+ from typing import List, Optional, Tuple, Union
+ 
++import numbers
+ import numpy as np
+ import torch
+ import torch.amp as amp
+-import transformer_engine as te
++import torch_npu
++# import transformer_engine as te
+ from einops import rearrange, repeat
+ from einops.layers.torch import Rearrange
+ from torch import nn
+@@ -40,10 +42,10 @@ except ImportError:
+ from packaging.version import Version
+ from torchvision import transforms
+ 
+-if Version(te.__version__) >= Version("2.8.0"):
+-    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+-else:
+-    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
++# if Version(te.__version__) >= Version("2.8.0"):
++#     from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
++# else:
++#     from transformer_engine.pytorch.attention import apply_rotary_pos_emb
+ 
+ 
+ from cosmos_transfer2._src.imaginaire.utils import log
+@@ -54,6 +56,77 @@ from cosmos_transfer2._src.predict2.networks.a2a_cp import MinimalA2AAttnOp, Nat
+ from cosmos_transfer2._src.predict2.networks.model_weights_stats import WeightTrainingStat
+ from cosmos_transfer2._src.predict2.networks.selective_activation_checkpoint import SACConfig as _SACConfig
+ 
++def _rotate_half(x: torch.Tensor) -> torch.Tensor:
++    """
++    change sign so the last dimension becomes [-odd, +even]
++    """
++    x = x.view(x.shape[:-1] + torch.Size((2, x.shape[-1] // 2)))
++    x1, x2 = x.unbind(dim=-2)
++    return torch.cat((-x2, x1), dim=-1)
++from typing import Union
++def apply_rotary_pos_emb(
++    t: torch.Tensor,
++    freqs: torch.Tensor,
++    tensor_format: str = "sbhd",
++    fused: bool = False,
++    cu_seqlens: Union[torch.Tensor, None] = None,
++    cp_size: int = 1,
++    cp_rank: int = 0,
++) -> torch.Tensor:
++    """
++    Apply rotary positional embedding tensor to the input tensor.
++
++    Parameters
++    ----------
++    t: torch.Tensor
++        Input tensor of shape `[s, b, h, d]`, `[b, s, h, d]` or `[t, h, d]`, on which
++        rotary positional embedding will be applied.
++    freqs: torch.Tensor
++        Rotary positional embedding tensor of shape `[s2, 1, 1, d2]` and dtype 'float',
++        with `s2 >= s` and `d2 <= d`.
++    fused: bool, default = False
++        Whether to use a fused applying RoPE implementation.
++    tensor_format: {'sbhd', 'bshd', 'thd'}, default = 'sbhd'
++        is `bshd` if `t` is of shape `[bs, seq, ...]`, or `sbhd` if `t` is
++        of shape `[seq, bs, ...]`. 'thd' is only supported when `fused` is True.
++    cu_seqlens: torch.Tensor, default = None.
++        Cumulative sum of sequence lengths in a batch for `t`, with shape [b + 1] and
++        dtype torch.int32. Only valid when `tensor_format` is 'thd'.
++        Should be `cu_seqlens_padded` when cp_size > 1.
++    cp_size: int, default = 1.
++        Context parallel world size. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    cp_rank: int, default = 0.
++        Context parallel rank. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    """
++
++    assert tensor_format in ("sbhd", "bshd"), (
++        "Only formats `sbhd` or `bshd` are supported for input tensor `t` "
++        f"when fused is False, got {tensor_format}."
++    )
++
++    max_seq_len = freqs.shape[0]
++    cur_seq_len = t.shape[1] if tensor_format == "bshd" else t.shape[0]
++
++    # Only apply the rotary embeddings up to the sequence length of the running
++    # input.
++    assert (
++        cur_seq_len <= max_seq_len
++    ), f"Rotary Embeddings only supported up to {max_seq_len} sequence length!"
++    freqs = freqs[:cur_seq_len]
++    if tensor_format == "bshd":
++        freqs = freqs.transpose(0, 1)  # [seq, 1, 1, dim] -> [1, seq, 1, dim]
++    # cos/sin first then dtype conversion for better precision
++    cos_ = torch.cos(freqs).to(t.dtype)
++    sin_ = torch.sin(freqs).to(t.dtype)
++
++    rot_dim = freqs.shape[-1]
++    # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
++    t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
++
++    # first part is cosine component
++    # second part is sine component, need to change signs with _rotate_half method
++    t = (t * cos_) + (_rotate_half(t) * sin_)
++    return torch.cat((t, t_pass), dim=-1)
+ 
+ # selective activation checkpoint; only apply to the minimal v4 model. if there are change in the networks, some policy will not work as we expect.
+ def predict2_2B_720_context_fn():
+@@ -207,21 +280,66 @@ class SACConfig(_SACConfig):
+ VideoSize = namedtuple("VideoSize", ["T", "H", "W"])
+ 
+ 
+-class RMSNorm(torch.nn.Module):
+-    def __init__(self, dim: int, eps: float = 1e-5):
++class RMSNorm(nn.Module):
++    r"""
++    Args:
++        dim (`int`): Number of dimensions to use for `weights`. Only effective when `elementwise_affine` is True.
++        eps (`float`): Small value to use when calculating the reciprocal of the square-root.
++        elementwise_affine (`bool`, defaults to `True`):
++            Boolean flag to denote if affine transformation should be applied.
++        bias (`bool`, defaults to False): If also training the `bias` param.
++    """
++
++    def __init__(self, dim, eps: float, elementwise_affine: bool = True, bias: bool = False):
+         super().__init__()
++
+         self.eps = eps
+-        self.weight = nn.Parameter(torch.ones(dim))
++        self.elementwise_affine = elementwise_affine
+ 
+-    def reset_parameters(self):
+-        torch.nn.init.ones_(self.weight)
++        if isinstance(dim, numbers.Integral):
++            dim = (dim,)
++
++        self.dim = torch.Size(dim)
++
++        self.weight = None
++        self.bias = None
+ 
+-    def _norm(self, x):
+-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
++        if elementwise_affine:
++            self.weight = nn.Parameter(torch.ones(dim))
++            if bias:
++                self.bias = nn.Parameter(torch.zeros(dim))
++
++    def reset_parameters(self):
++        # 初始化 weight 为全 1
++        nn.init.ones_(self.weight)
++
++    def forward(self, hidden_states):
++        if not torch.cuda.is_available():
++            import torch_npu
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++            hidden_states = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
++            if self.bias is not None:
++                hidden_states = hidden_states + self.bias
++        else:
++            input_dtype = hidden_states.dtype
++            variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
++            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++                hidden_states = hidden_states * self.weight
++                if self.bias is not None:
++                    hidden_states = hidden_states + self.bias
++            else:
++                hidden_states = hidden_states.to(input_dtype)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        output = self._norm(x.float()).type_as(x)
+-        return output * self.weight
++        return hidden_states
+ 
+ 
+ # ---------------------- Feed Forward Network -----------------------
+@@ -329,7 +447,7 @@ class Attention(nn.Module):
+         head_dim=64,
+         dropout=0.0,
+         qkv_format: str = "bshd",
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         use_wan_fp32_strategy: bool = False,
+     ) -> None:
+         super().__init__()
+@@ -353,10 +471,10 @@ class Attention(nn.Module):
+         self.use_wan_fp32_strategy = use_wan_fp32_strategy
+ 
+         self.q_proj = nn.Linear(query_dim, inner_dim, bias=False)
+-        self.q_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.k_proj = nn.Linear(context_dim, inner_dim, bias=False)
+-        self.k_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.v_proj = nn.Linear(context_dim, inner_dim, bias=False)
+         self.v_norm = nn.Identity()
+@@ -460,7 +578,7 @@ class I2VCrossAttention(Attention):
+         inner_dim = self.head_dim * self.n_heads
+         self.k_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.v_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+-        self.k_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_img_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+     def init_weights(self) -> None:
+         super().init_weights()
+@@ -1029,7 +1147,7 @@ class Block(nn.Module):
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         cam_dim: int = 1536,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+     ):
+@@ -1329,7 +1447,7 @@ class CameraARMiniTrainDIT(WeightTrainingStat):
+         num_blocks: int = 10,
+         num_heads: int = 16,
+         mlp_ratio: float = 4.0,
+-        atten_backend: str = "transformer_engine",
++        atten_backend: str = "torch",
+         # cross attention settings
+         crossattn_emb_channels: int = 1024,
+         use_crossattn_projection: bool = False,
+@@ -1424,7 +1542,7 @@ class CameraARMiniTrainDIT(WeightTrainingStat):
+             use_wan_fp32_strategy=self.use_wan_fp32_strategy,
+         )
+ 
+-        self.t_embedding_norm = te.pytorch.RMSNorm(model_channels, eps=1e-6)
++        self.t_embedding_norm = RMSNorm(model_channels, eps=1e-6)
+         if extra_image_context_dim is not None:
+             self.img_context_proj = nn.Sequential(
+                 nn.Linear(
+diff --git a/cosmos_transfer2/_src/predict2/models/text2world_model_rectified_flow.py b/cosmos_transfer2/_src/predict2/models/text2world_model_rectified_flow.py
+index 37fa057..8d065f4 100644
+--- a/cosmos_transfer2/_src/predict2/models/text2world_model_rectified_flow.py
++++ b/cosmos_transfer2/_src/predict2/models/text2world_model_rectified_flow.py
+@@ -326,7 +326,9 @@ class Text2WorldModelRectifiedFlow(ImaginaireModel):
+             self.net_ema.to(dtype=torch.float32)
+         if hasattr(self.tokenizer, "reset_dtype"):
+             self.tokenizer.reset_dtype()
+-        self.net = self.net.to(memory_format=memory_format, **self.tensor_kwargs)
++        # Skip .to() on NPU platform when using FSDP/DTensor to avoid mixed tensor error
++        if not hasattr(torch, 'npu'):
++            self.net = self.net.to(memory_format=memory_format, **self.tensor_kwargs)
+ 
+         if hasattr(self.config, "use_torch_compile") and self.config.use_torch_compile:  # compatible with old config
+             if torch.__version__ < "2.3":
+diff --git a/cosmos_transfer2/_src/predict2/networks/minimal_v4_dit.py b/cosmos_transfer2/_src/predict2/networks/minimal_v4_dit.py
+index b46176a..f91fe4a 100644
+--- a/cosmos_transfer2/_src/predict2/networks/minimal_v4_dit.py
++++ b/cosmos_transfer2/_src/predict2/networks/minimal_v4_dit.py
+@@ -20,6 +20,7 @@ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from enum import Enum
+ from typing import List, Optional, Tuple, Union
++import torch.distributed as dist
+ 
+ from cosmos_transfer2._src.predict2.utils.kv_cache import AttentionOpWithKVCache, KVCacheConfig
+ 
+@@ -30,10 +31,12 @@ try:
+ except ImportError:
+     USE_MEGATRON = False
+ 
++import numbers
+ import numpy as np
+ import torch
+ import torch.amp as amp
+-import transformer_engine as te
++import torch_npu
++# import transformer_engine as te
+ from einops import rearrange, repeat
+ from einops.layers.torch import Rearrange
+ from torch import nn
+@@ -48,10 +51,10 @@ except ImportError:
+ 
+ from torchvision import transforms
+ 
+-try:
+-    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+-except ImportError:
+-    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
++# try:
++#     from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
++# except ImportError:
++#     from transformer_engine.pytorch.attention import apply_rotary_pos_emb
+ from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+ 
+ from cosmos_transfer2._src.imaginaire.attention import attention
+@@ -63,6 +66,79 @@ from cosmos_transfer2._src.predict2.networks.a2a_cp import MinimalA2AAttnOp, Nat
+ from cosmos_transfer2._src.predict2.networks.model_weights_stats import WeightTrainingStat
+ from cosmos_transfer2._src.predict2.networks.selective_activation_checkpoint import SACConfig as _SACConfig
+ 
++_seq_chunk_ids_cache_for_reordering_before_attn = {}
++
++def _rotate_half(x: torch.Tensor) -> torch.Tensor:
++    """
++    change sign so the last dimension becomes [-odd, +even]
++    """
++    x = x.view(x.shape[:-1] + torch.Size((2, x.shape[-1] // 2)))
++    x1, x2 = x.unbind(dim=-2)
++    return torch.cat((-x2, x1), dim=-1)
++from typing import Union
++def apply_rotary_pos_emb(
++    t: torch.Tensor,
++    freqs: torch.Tensor,
++    tensor_format: str = "sbhd",
++    fused: bool = False,
++    cu_seqlens: Union[torch.Tensor, None] = None,
++    cp_size: int = 1,
++    cp_rank: int = 0,
++) -> torch.Tensor:
++    """
++    Apply rotary positional embedding tensor to the input tensor.
++
++    Parameters
++    ----------
++    t: torch.Tensor
++        Input tensor of shape `[s, b, h, d]`, `[b, s, h, d]` or `[t, h, d]`, on which
++        rotary positional embedding will be applied.
++    freqs: torch.Tensor
++        Rotary positional embedding tensor of shape `[s2, 1, 1, d2]` and dtype 'float',
++        with `s2 >= s` and `d2 <= d`.
++    fused: bool, default = False
++        Whether to use a fused applying RoPE implementation.
++    tensor_format: {'sbhd', 'bshd', 'thd'}, default = 'sbhd'
++        is `bshd` if `t` is of shape `[bs, seq, ...]`, or `sbhd` if `t` is
++        of shape `[seq, bs, ...]`. 'thd' is only supported when `fused` is True.
++    cu_seqlens: torch.Tensor, default = None.
++        Cumulative sum of sequence lengths in a batch for `t`, with shape [b + 1] and
++        dtype torch.int32. Only valid when `tensor_format` is 'thd'.
++        Should be `cu_seqlens_padded` when cp_size > 1.
++    cp_size: int, default = 1.
++        Context parallel world size. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    cp_rank: int, default = 0.
++        Context parallel rank. Only valid when `tensor_format` is 'thd' and `fused` is True.
++    """
++
++    assert tensor_format in ("sbhd", "bshd"), (
++        "Only formats `sbhd` or `bshd` are supported for input tensor `t` "
++        f"when fused is False, got {tensor_format}."
++    )
++
++    max_seq_len = freqs.shape[0]
++    cur_seq_len = t.shape[1] if tensor_format == "bshd" else t.shape[0]
++
++    # Only apply the rotary embeddings up to the sequence length of the running
++    # input.
++    assert (
++        cur_seq_len <= max_seq_len
++    ), f"Rotary Embeddings only supported up to {max_seq_len} sequence length!"
++    freqs = freqs[:cur_seq_len]
++    if tensor_format == "bshd":
++        freqs = freqs.transpose(0, 1)  # [seq, 1, 1, dim] -> [1, seq, 1, dim]
++    # cos/sin first then dtype conversion for better precision
++    cos_ = torch.cos(freqs).to(t.dtype)
++    sin_ = torch.sin(freqs).to(t.dtype)
++
++    rot_dim = freqs.shape[-1]
++    # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
++    t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
++
++    # first part is cosine component
++    # second part is sine component, need to change signs with _rotate_half method
++    t = (t * cos_) + (_rotate_half(t) * sin_)
++    return torch.cat((t, t_pass), dim=-1)
+ 
+ # selective activation checkpoint; only apply to the minimal v4 model. if there are change in the networks, some policy will not work as we expect.
+ def predict2_2B_720_context_fn():
+@@ -216,21 +292,66 @@ class SACConfig(_SACConfig):
+ VideoSize = namedtuple("VideoSize", ["T", "H", "W"])
+ 
+ 
+-class RMSNorm(torch.nn.Module):
+-    def __init__(self, dim: int, eps: float = 1e-5):
++class RMSNorm(nn.Module):
++    r"""
++    Args:
++        dim (`int`): Number of dimensions to use for `weights`. Only effective when `elementwise_affine` is True.
++        eps (`float`): Small value to use when calculating the reciprocal of the square-root.
++        elementwise_affine (`bool`, defaults to `True`):
++            Boolean flag to denote if affine transformation should be applied.
++        bias (`bool`, defaults to False): If also training the `bias` param.
++    """
++
++    def __init__(self, dim, eps: float, elementwise_affine: bool = True, bias: bool = False):
+         super().__init__()
++
+         self.eps = eps
+-        self.weight = nn.Parameter(torch.ones(dim))
++        self.elementwise_affine = elementwise_affine
+ 
+-    def reset_parameters(self):
+-        torch.nn.init.ones_(self.weight)
++        if isinstance(dim, numbers.Integral):
++            dim = (dim,)
++
++        self.dim = torch.Size(dim)
++
++        self.weight = None
++        self.bias = None
++
++        if elementwise_affine:
++            self.weight = nn.Parameter(torch.ones(dim))
++            if bias:
++                self.bias = nn.Parameter(torch.zeros(dim))
+ 
+-    def _norm(self, x):
+-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
++    def reset_parameters(self):
++        # 初始化 weight 为全 1
++        nn.init.ones_(self.weight)
++
++    def forward(self, hidden_states):
++        if not torch.cuda.is_available():
++            import torch_npu
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++            hidden_states = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
++            if self.bias is not None:
++                hidden_states = hidden_states + self.bias
++        else:
++            input_dtype = hidden_states.dtype
++            variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
++            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++                hidden_states = hidden_states * self.weight
++                if self.bias is not None:
++                    hidden_states = hidden_states + self.bias
++            else:
++                hidden_states = hidden_states.to(input_dtype)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        output = self._norm(x.float()).type_as(x)
+-        return output * self.weight
++        return hidden_states
+ 
+ 
+ # ---------------------- Feed Forward Network -----------------------
+@@ -279,6 +400,11 @@ def torch_attention_op(
+     q_B_H_S_D = rearrange(q_B_S_H_D, "b s h d -> b h s d")
+     k_B_H_S_D = rearrange(k_B_S_H_D, "b s h d -> b h s d")
+     v_B_H_S_D = rearrange(v_B_S_H_D, "b s h d -> b h s d")
++    # Ensure all inputs have the same dtype (NPU fix)
++    target_dtype = q_B_H_S_D.dtype
++    q_B_H_S_D = q_B_H_S_D.to(dtype=target_dtype)
++    k_B_H_S_D = k_B_H_S_D.to(dtype=target_dtype)
++    v_B_H_S_D = v_B_H_S_D.to(dtype=target_dtype)
+     result_B_H_S_D = torch.nn.functional.scaled_dot_product_attention(
+         q_B_H_S_D, k_B_H_S_D, v_B_H_S_D, attn_mask=attn_mask
+     )
+@@ -384,6 +510,21 @@ def i4_attention_op(
+     else:
+         return out_B_S_H_D
+ 
++def get_seq_chunk_ids_for_reordering_before_attn(cp_size, device):
++    """
++    Context parallelism assigns two discontiguous sequence chunks to each GPU for load balancing.
++    To make sure tokens are ordered correctly for compute, we need to reorder sequence chunks to
++    be contigupus before attention compute. This function is to compute sequence chunk ids for
++    reordering.
++    """
++    global _seq_chunk_ids_cache_for_reordering_before_attn
++    if (cp_size, device) not in _seq_chunk_ids_cache_for_reordering_before_attn:
++        chunk_ids = torch.empty(2 * cp_size, dtype=torch.int32, device=device)
++        for rank in range(cp_size):
++            chunk_ids[rank] = 2 * rank
++            chunk_ids[rank + cp_size] = 2 * cp_size - 2 * rank - 1
++        _seq_chunk_ids_cache_for_reordering_before_attn[(cp_size, device)] = chunk_ids
++    return _seq_chunk_ids_cache_for_reordering_before_attn[(cp_size, device)]
+ 
+ class Attention(nn.Module):
+     """
+@@ -425,7 +566,7 @@ class Attention(nn.Module):
+         head_dim=64,
+         dropout=0.0,
+         qkv_format: str = "bshd",
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         use_wan_fp32_strategy: bool = False,
+     ) -> None:
+         super().__init__()
+@@ -451,17 +592,19 @@ class Attention(nn.Module):
+         self.use_wan_fp32_strategy = use_wan_fp32_strategy
+ 
+         self.q_proj = nn.Linear(query_dim, inner_dim, bias=False)
+-        self.q_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        # self.q_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.k_proj = nn.Linear(context_dim, inner_dim, bias=False)
+-        self.k_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        # self.k_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.v_proj = nn.Linear(context_dim, inner_dim, bias=False)
+         self.v_norm = nn.Identity()
+ 
+         self.output_proj = nn.Linear(inner_dim, query_dim, bias=False)
+         self.output_dropout = nn.Dropout(dropout) if dropout > 1e-4 else nn.Identity()
+-
++        # self.backend = 'torch'
+         if self.backend == "transformer_engine":
+             from transformer_engine.pytorch.attention import DotProductAttention
+ 
+@@ -585,7 +728,7 @@ class I2VCrossAttention(Attention):
+         inner_dim = self.head_dim * self.n_heads
+         self.k_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.v_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+-        self.k_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_img_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+     def init_weights(self) -> None:
+         super().init_weights()
+@@ -1159,7 +1302,7 @@ class Block(nn.Module):
+         mlp_ratio: float = 4.0,
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+     ):
+@@ -1458,7 +1601,7 @@ class MiniTrainDIT(WeightTrainingStat):
+         num_blocks: int = 10,
+         num_heads: int = 16,
+         mlp_ratio: float = 4.0,
+-        atten_backend: str = "transformer_engine",
++        atten_backend: str = "torch",
+         # cross attention settings
+         crossattn_emb_channels: int = 1024,
+         use_crossattn_projection: bool = False,
+@@ -1553,7 +1696,7 @@ class MiniTrainDIT(WeightTrainingStat):
+             use_wan_fp32_strategy=self.use_wan_fp32_strategy,
+         )
+ 
+-        self.t_embedding_norm = te.pytorch.RMSNorm(model_channels, eps=1e-6)
++        self.t_embedding_norm = RMSNorm(model_channels, eps=1e-6)
+         if extra_image_context_dim is not None:
+             self.img_context_proj = nn.Sequential(
+                 nn.Linear(
+diff --git a/cosmos_transfer2/_src/predict2/networks/wan2pt1.py b/cosmos_transfer2/_src/predict2/networks/wan2pt1.py
+index 0809d32..55caa68 100644
+--- a/cosmos_transfer2/_src/predict2/networks/wan2pt1.py
++++ b/cosmos_transfer2/_src/predict2/networks/wan2pt1.py
+@@ -37,7 +37,7 @@ from torch.distributed._composable.fsdp import fully_shard
+ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper as ptd_checkpoint_wrapper
+ from torch.nn.modules.module import _IncompatibleKeys
+ from torchvision import transforms
+-from transformer_engine.pytorch.attention import DotProductAttention
++# from transformer_engine.pytorch.attention import DotProductAttention
+ 
+ from cosmos_transfer2._src.imaginaire.utils import log
+ from cosmos_transfer2._src.imaginaire.utils.context_parallel import split_inputs_cp
+@@ -499,7 +499,7 @@ class WanAttentionBlock(nn.Module):
+         cross_attn_norm=False,
+         eps=1e-6,
+         cp_comm_type="p2p",
+-        attention_backend: str = "transformer_engine",
++        attention_backend: str = "torch",
+     ):
+         super().__init__()
+         self.dim = dim
+@@ -668,7 +668,7 @@ class WanModel(WeightTrainingStat):
+         concat_padding_mask: bool = False,
+         sac_config: SACConfig = SACConfig(),
+         cp_comm_type: str = "p2p",
+-        attention_backend: str = "transformer_engine",
++        attention_backend: str = "torch",
+     ):
+         r"""
+         Initialize the diffusion model backbone.
+diff --git a/cosmos_transfer2/_src/predict2/utils/fused_adam_dtensor.py b/cosmos_transfer2/_src/predict2/utils/fused_adam_dtensor.py
+index 10cecc4..c81889b 100644
+--- a/cosmos_transfer2/_src/predict2/utils/fused_adam_dtensor.py
++++ b/cosmos_transfer2/_src/predict2/utils/fused_adam_dtensor.py
+@@ -14,8 +14,8 @@
+ # limitations under the License.
+ 
+ import torch
+-import transformer_engine as te
+-import transformer_engine_torch as tex
++# import transformer_engine as te
++# import transformer_engine_torch as tex
+ 
+ from cosmos_transfer2._src.imaginaire.utils import distributed, log
+ from cosmos_transfer2._src.imaginaire.utils.misc import get_local_tensor_if_DTensor
+diff --git a/cosmos_transfer2/_src/predict2_multiview/models/multiview_vid2vid_model_rectified_flow.py b/cosmos_transfer2/_src/predict2_multiview/models/multiview_vid2vid_model_rectified_flow.py
+index cb4381d..73a0efc 100644
+--- a/cosmos_transfer2/_src/predict2_multiview/models/multiview_vid2vid_model_rectified_flow.py
++++ b/cosmos_transfer2/_src/predict2_multiview/models/multiview_vid2vid_model_rectified_flow.py
+@@ -75,8 +75,8 @@ class MultiviewVid2VidModelRectifiedFlow(Video2WorldModelRectifiedFlow):
+         # let n_views 2 also cp-encoded
+         if n_views > 1 and n_views <= cp_size:
+             return self.encode_cp(state)
+-        state = rearrange(state, "B C (V T) H W -> (B V) C T H W", V=n_views)
+-        encoded_state = super().encode(state)
++            state = rearrange(state, "B C (V T) H W -> (B V) C T H W", V=n_views)
++            encoded_state = super().encode(state)
+         encoded_state = rearrange(encoded_state, "(B V) C T H W -> B C (V T) H W", V=n_views)
+         return encoded_state
+ 
+diff --git a/cosmos_transfer2/_src/predict2_multiview/networks/multiview_cross_dit.py b/cosmos_transfer2/_src/predict2_multiview/networks/multiview_cross_dit.py
+index 3f25fb3..325b9cd 100644
+--- a/cosmos_transfer2/_src/predict2_multiview/networks/multiview_cross_dit.py
++++ b/cosmos_transfer2/_src/predict2_multiview/networks/multiview_cross_dit.py
+@@ -249,7 +249,7 @@ class MultiViewCrossBlock(Block):
+         adaln_lora_dim: int = 256,
+         cross_view_attn_map: Dict[int, List[int]] = None,
+         state_t: int = None,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+         enable_cross_view_attn: bool = False,
+diff --git a/cosmos_transfer2/_src/predict2_multiview/networks/multiview_dit.py b/cosmos_transfer2/_src/predict2_multiview/networks/multiview_dit.py
+index ee56509..fa4fa7e 100644
+--- a/cosmos_transfer2/_src/predict2_multiview/networks/multiview_dit.py
++++ b/cosmos_transfer2/_src/predict2_multiview/networks/multiview_dit.py
+@@ -69,7 +69,7 @@ class MultiViewBlock(Block):
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         state_t: int = None,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+     ):
+diff --git a/cosmos_transfer2/_src/reason1/networks/qwen2_5_vl.py b/cosmos_transfer2/_src/reason1/networks/qwen2_5_vl.py
+index 27e9cb9..c7c0c14 100644
+--- a/cosmos_transfer2/_src/reason1/networks/qwen2_5_vl.py
++++ b/cosmos_transfer2/_src/reason1/networks/qwen2_5_vl.py
+@@ -59,14 +59,15 @@ else:
+     apply_rotary_emb = None
+ 
+ 
+-if is_flash_attn_2_available():
+-    from transformers.modeling_flash_attention_utils import _flash_attention_forward
+-else:
+-    print("flash_attn_2 not available")
+-    flash_attn_varlen_func = None
+-
+-assert is_flash_attn_2_available(), "flash_attn_2 not available. run pip install flash_attn"
+-
++# if is_flash_attn_2_available():
++#     from transformers.modeling_flash_attention_utils import _flash_attention_forward
++# else:
++#     print("flash_attn_2 not available")
++#     flash_attn_varlen_func = None
++from transformers.modeling_flash_attention_utils import _flash_attention_forward
++
++# assert is_flash_attn_2_available(), "flash_attn_2 not available. run pip install flash_attn"
++# print(f'-----------------is_flash_attn_2_available: {is_flash_attn_2_available()}')
+ logger = logging.get_logger(__name__)
+ 
+ _CONFIG_FOR_DOC = "Qwen2_5_VLConfig"
+@@ -255,7 +256,8 @@ def apply_rotary_pos_emb_flashatt(tensor: torch.Tensor, freqs: torch.Tensor) ->
+     tensor_ = tensor.float()
+     cos = freqs.cos().float()
+     sin = freqs.sin().float()
+-    output = apply_rotary_emb(tensor_, cos, sin).type_as(tensor)
++    # output = apply_rotary_emb(tensor_, cos, sin).type_as(tensor)
++    output = torch_npu.npu_rotary_mul(tensor_, cos, sin).type_as(tensor)
+     return output
+ 
+ 
+@@ -278,9 +280,22 @@ class Qwen2_5_VLVisionFlashAttention2(nn.Module):
+         k = apply_rotary_pos_emb_flashatt(k.unsqueeze(0), rotary_pos_emb).squeeze(0)
+ 
+         max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+-        attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen).reshape(
+-            seq_length, -1
+-        )
++        # attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen).reshape(
++        #     seq_length, -1
++        # )
++        # 替换成NPU
++        head_num = q.shape[1]
++        attn_output = torch_npu.npu_fusion_attention(
++             q, k, v, head_num,
++             pse=None,
++             atten_mask=None,
++             scale=1.0 / math.sqrt(q.shape[-1]),
++             keep_prob=1,
++             input_layout="TND",
++             actual_seq_qlen=tuple(cu_seqlens[1:].cpu().numpy().tolist()),
++             actual_seq_kvlen=tuple(cu_seqlens[1:].cpu().numpy().tolist()))[0]
++
++        attn_output = attn_output.reshape(seq_length, -1)
+         attn_output = self.proj(attn_output)
+         return attn_output
+ 
+@@ -840,7 +855,9 @@ class Qwen2_5_VLFlashAttention2(Qwen2_5_VLAttention):
+ 
+         # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignement, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
+         # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
+-        self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
++        
++        # self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
++        self._flash_attn_uses_top_left_mask = False
+ 
+     def forward(
+         self,
+diff --git a/cosmos_transfer2/_src/reason1/networks/qwen2_vl.py b/cosmos_transfer2/_src/reason1/networks/qwen2_vl.py
+index 3101fda..7ccc087 100644
+--- a/cosmos_transfer2/_src/reason1/networks/qwen2_vl.py
++++ b/cosmos_transfer2/_src/reason1/networks/qwen2_vl.py
+@@ -410,9 +410,20 @@ class VisionFlashAttention2(nn.Module):
+         q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+ 
+         max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+-        attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen).reshape(
+-            seq_length, -1
+-        )
++        # attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen).reshape(
++        #     seq_length, -1
++        # )
++        # 替换成NPU
++        head_num = q.shape[1]
++        attn_output = torch_npu.npu_fusion_attention(
++             q, k, v, head_num,
++             pse=None,
++             atten_mask=None,
++             scale=1.0 / math.sqrt(q.shape[-1]),
++             keep_prob=1,
++             input_layout="TND",
++             actual_seq_qlen=tuple(cu_seqlens[1:].cpu().numpy().tolist()),
++             actual_seq_kvlen=tuple(cu_seqlens[1:].cpu().numpy().tolist()))[0]
+         attn_output = self.proj(attn_output)
+         return attn_output
+ 
+diff --git a/cosmos_transfer2/_src/reason1/utils/fused_adam.py b/cosmos_transfer2/_src/reason1/utils/fused_adam.py
+index 2ab5dce..93c3551 100644
+--- a/cosmos_transfer2/_src/reason1/utils/fused_adam.py
++++ b/cosmos_transfer2/_src/reason1/utils/fused_adam.py
+@@ -14,8 +14,9 @@
+ # limitations under the License.
+ 
+ import torch
+-import transformer_engine as te
+-import transformer_engine_torch as tex
++from torch_npu.contrib import transfer_to_npu
++# import transformer_engine as te
++# import transformer_engine_torch as tex
+ from torch.distributed._functional_collectives import AsyncCollectiveTensor
+ from torch.distributed._tensor.api import DTensor
+ 
+diff --git a/cosmos_transfer2/_src/transfer2/networks/minimal_v4_lvg_dit_control_vace.py b/cosmos_transfer2/_src/transfer2/networks/minimal_v4_lvg_dit_control_vace.py
+index 63f3254..d62e58e 100644
+--- a/cosmos_transfer2/_src/transfer2/networks/minimal_v4_lvg_dit_control_vace.py
++++ b/cosmos_transfer2/_src/transfer2/networks/minimal_v4_lvg_dit_control_vace.py
+@@ -16,11 +16,13 @@
+ import math
+ from typing import Any, List, Literal, Optional, Tuple, Union
+ 
++import numbers
+ import megatron.core.parallel_state as parallel_state
+ import torch
+ import torch.amp as amp
+ import torch.nn as nn
+-import transformer_engine as te
++import torch_npu
++# import transformer_engine as te
+ from einops import rearrange
+ from torch.distributed import ProcessGroup, get_process_group_ranks
+ from torchvision import transforms
+@@ -51,8 +53,8 @@ class I2VCrossAttentionFull(Attention):
+         self.k_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.v_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.q_img = nn.Linear(self._query_dim, inner_dim, bias=False)  # NEW: separate query for image attention
+-        self.q_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)  # NEW: dedicated normalization for q_img
+-        self.k_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.q_img_norm = RMSNorm(self.head_dim, eps=1e-6)  # NEW: dedicated normalization for q_img
++        self.k_img_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+     def init_weights(self) -> None:
+         super().init_weights()
+@@ -142,7 +144,7 @@ class Block(BaseBlock):
+         mlp_ratio: float = 4.0,
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         share_q_in_i2v_cross_attn: bool = False,
+         use_wan_fp32_strategy: bool = False,
+@@ -192,7 +194,7 @@ class ControlAwareDiTBlock(Block):
+         mlp_ratio: float = 4.0,
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         block_id: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+@@ -255,7 +257,7 @@ class ControlEncoderDiTBlock(Block):
+         mlp_ratio: float = 4.0,
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         block_id: int = 0,
+         hint_dim: Optional[int] = None,
+@@ -319,6 +321,67 @@ class ControlEncoderDiTBlock(Block):
+             c = super().forward(c, **kwargs)
+             return self.post_forward(c, all_c)
+ 
++class RMSNorm(nn.Module):
++    r"""
++    Args:
++        dim (`int`): Number of dimensions to use for `weights`. Only effective when `elementwise_affine` is True.
++        eps (`float`): Small value to use when calculating the reciprocal of the square-root.
++        elementwise_affine (`bool`, defaults to `True`):
++            Boolean flag to denote if affine transformation should be applied.
++        bias (`bool`, defaults to False): If also training the `bias` param.
++    """
++
++    def __init__(self, dim, eps: float, elementwise_affine: bool = True, bias: bool = False):
++        super().__init__()
++
++        self.eps = eps
++        self.elementwise_affine = elementwise_affine
++
++        if isinstance(dim, numbers.Integral):
++            dim = (dim,)
++
++        self.dim = torch.Size(dim)
++
++        self.weight = None
++        self.bias = None
++
++        if elementwise_affine:
++            self.weight = nn.Parameter(torch.ones(dim))
++            if bias:
++                self.bias = nn.Parameter(torch.zeros(dim))
++
++    def reset_parameters(self):
++        # 初始化 weight 为全 1
++        nn.init.ones_(self.weight)
++
++    def forward(self, hidden_states):
++        if not torch.cuda.is_available():
++            import torch_npu
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++            hidden_states = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
++            if self.bias is not None:
++                hidden_states = hidden_states + self.bias
++        else:
++            input_dtype = hidden_states.dtype
++            variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
++            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
++
++            if self.weight is not None:
++                # convert into half-precision if necessary
++                if self.weight.dtype in [torch.float16, torch.bfloat16]:
++                    hidden_states = hidden_states.to(self.weight.dtype)
++                hidden_states = hidden_states * self.weight
++                if self.bias is not None:
++                    hidden_states = hidden_states + self.bias
++            else:
++                hidden_states = hidden_states.to(input_dtype)
++
++        return hidden_states
++
+ 
+ # Modified BaseMiniTrainDIT class by adding reference image parameter
+ class MiniTrainDITImageContext(BaseMiniTrainDIT):
+@@ -354,7 +417,7 @@ class MiniTrainDITImageContext(BaseMiniTrainDIT):
+         num_blocks: int = 10,
+         num_heads: int = 16,
+         mlp_ratio: float = 4.0,
+-        atten_backend: str = "transformer_engine",
++        atten_backend: str = "torch",
+         # cross attention settings
+         crossattn_emb_channels: int = 1024,
+         use_crossattn_projection: bool = False,
+@@ -459,7 +522,7 @@ class MiniTrainDITImageContext(BaseMiniTrainDIT):
+             use_wan_fp32_strategy=use_wan_fp32_strategy,
+         )
+ 
+-        self.t_embedding_norm = te.pytorch.RMSNorm(model_channels, eps=1e-6)
++        self.t_embedding_norm = RMSNorm(model_channels, eps=1e-6)
+ 
+         # Create image context projection with deep support
+         if extra_image_context_dim is not None:
+@@ -639,7 +702,7 @@ class MinimalV4LVGControlVaceDiT(MiniTrainDITImageContext):
+                 Timesteps(self.model_channels),
+                 TimestepEmbedding(self.model_channels, self.model_channels, use_adaln_lora=self.use_adaln_lora),
+             )
+-            self.t_embedding_norm_for_control_branch = te.pytorch.RMSNorm(self.model_channels, eps=1e-6)
++            self.t_embedding_norm_for_control_branch = RMSNorm(self.model_channels, eps=1e-6)
+ 
+         self.build_patch_embed_vace()
+ 
+diff --git a/cosmos_transfer2/_src/transfer2_multiview/networks/multiview_dit_control.py b/cosmos_transfer2/_src/transfer2_multiview/networks/multiview_dit_control.py
+index 1ea80f7..c2932ac 100644
+--- a/cosmos_transfer2/_src/transfer2_multiview/networks/multiview_dit_control.py
++++ b/cosmos_transfer2/_src/transfer2_multiview/networks/multiview_dit_control.py
+@@ -31,7 +31,11 @@ import torch.nn as nn
+ from einops import rearrange
+ from torch import amp
+ from torch.distributed import ProcessGroup, get_process_group_ranks
+-from torch.distributed._composable.fsdp import fully_shard
++from torch.distributed.fsdp import (
++    fully_shard,
++    MixedPrecisionPolicy,
++)
++
+ from torchvision import transforms
+ 
+ from cosmos_transfer2._src.imaginaire.utils import log
+@@ -52,6 +56,13 @@ from cosmos_transfer2._src.transfer2.networks.minimal_v4_lvg_dit_control_vace im
+ )
+ 
+ 
++# 混合精度
++mp_policy = MixedPrecisionPolicy(
++    param_dtype=torch.bfloat16,   # 权重和计算用 BF16，省一半显存
++    reduce_dtype=torch.float32,   # 梯度归约保持 FP32，稳精度
++    output_dtype=torch.bfloat16,  # 前向输出也用 BF16
++)
++
+ class MultiViewControlAwareDiTBlock(ControlAwareDiTBlock):
+     """
+     A transformer block that takes n_cameras as input. This block
+@@ -66,7 +77,7 @@ class MultiViewControlAwareDiTBlock(ControlAwareDiTBlock):
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         state_t: int = None,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         block_id: Optional[int] = None,
+         use_wan_fp32_strategy: bool = False,
+@@ -113,7 +124,7 @@ class MultiViewControlEncoderDiTBlock(ControlEncoderDiTBlock):
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         state_t: int = None,
+-        backend: str = "transformer_engine",
++        backend: str = "torch",
+         image_context_dim: Optional[int] = None,
+         block_id: Optional[int] = None,
+         hint_dim: Optional[int] = None,
+@@ -224,7 +235,6 @@ def blocks_replace_selfattn_op_with_sparse_attn_op(
+                 stream=torch.cuda.Stream(),
+             )
+ 
+-
+ class MultiViewControlDiT(MinimalV4LVGControlVaceDiT):
+     def __init__(
+         self,
+@@ -285,7 +295,6 @@ class MultiViewControlDiT(MinimalV4LVGControlVaceDiT):
+             use_wan_fp32_strategy=use_wan_fp32_strategy,
+             **kwargs,
+         )
+-
+         del self.blocks
+         self.blocks = nn.ModuleList(
+             [
+@@ -377,15 +386,15 @@ class MultiViewControlDiT(MinimalV4LVGControlVaceDiT):
+     def fully_shard(self, mesh):
+         for i, block in enumerate(self.blocks):
+             reshard_after_forward = i < len(self.blocks) - 1
+-            fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
++            fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward, mp_policy=mp_policy)
+ 
+-        fully_shard(self.final_layer, mesh=mesh, reshard_after_forward=True)
++        fully_shard(self.final_layer, mesh=mesh, reshard_after_forward=True, mp_policy=mp_policy)
+         if self.extra_per_block_abs_pos_emb:
+             for extra_pos_embedder in self.extra_pos_embedders_options.values():
+                 fully_shard(extra_pos_embedder, mesh=mesh, reshard_after_forward=True)
+-        fully_shard(self.t_embedder, mesh=mesh, reshard_after_forward=False)
++        fully_shard(self.t_embedder, mesh=mesh, reshard_after_forward=False, mp_policy=mp_policy)
+         if self.extra_image_context_dim is not None:
+-            fully_shard(self.img_context_proj, mesh=mesh, reshard_after_forward=False)
++            fully_shard(self.img_context_proj, mesh=mesh, reshard_after_forward=False, mp_policy=mp_policy)
+ 
+     def enable_context_parallel(self, process_group: Optional[ProcessGroup] = None, cp_comm_type: str = "p2p"):
+         if self._is_context_parallel_enabled:
+diff --git a/examples/inference.py b/examples/inference.py
+index b5e4e4c..fd0df28 100644
+--- a/examples/inference.py
++++ b/examples/inference.py
+@@ -15,7 +15,7 @@
+ 
+ from pathlib import Path
+ from typing import Annotated, Union
+-
++from torch_npu.contrib import transfer_to_npu
+ import pydantic
+ import tyro
+ from cosmos_oss.init import cleanup_environment, init_environment, init_output_dir
+diff --git a/packages/cosmos-oss/cosmos_oss/__init__.py b/packages/cosmos-oss/cosmos_oss/__init__.py
+index aa26684..df1b8ed 100644
+--- a/packages/cosmos-oss/cosmos_oss/__init__.py
++++ b/packages/cosmos-oss/cosmos_oss/__init__.py
+@@ -29,4 +29,4 @@ def _check_cuda_extra():
+         )
+ 
+ 
+-_check_cuda_extra()
++# _check_cuda_extra()
+diff --git a/packages/cosmos-oss/cosmos_oss/checkpoints.py b/packages/cosmos-oss/cosmos_oss/checkpoints.py
+index 5038cbf..1362007 100644
+--- a/packages/cosmos-oss/cosmos_oss/checkpoints.py
++++ b/packages/cosmos-oss/cosmos_oss/checkpoints.py
+@@ -50,7 +50,7 @@ def register_checkpoints():
+             ),
+             hf=CheckpointFileHf(
+                 repository="nvidia/Cosmos-Predict2.5-2B",
+-                revision="6787e176dce74a101d922174a95dba29fa5f0c55",
++                revision="f176dc95b4a70f53ce01c4b302851595e7322b00",
+                 filename="tokenizer.pth",
+             ),
+         ),
+diff --git a/scripts/train.py b/scripts/train.py
+index 5389338..7cff603 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -12,8 +12,40 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import torch
++from torch_npu.contrib import transfer_to_npu
++import torch_npu
++torch_npu.npu.set_compile_mode(jit_compile=False)
++torch_npu.npu.config.allow_internal_format = False
++torch.npu.config.allow_internal_format  = False
++torch.npu.conv.allow_hf32 = False
++torch.npu.matmul.allow_hf32 = False
++torch.npu.set_per_process_memory_fraction(0.9)
++
++import gc
++gc.set_threshold(70, 10, 1000)
++
++
++def seed_all(seed=1234, is_gpu=True):
++    import random
++    import numpy as np
++    import torch
++    import os
++
++    random.seed(seed)
++    os.environ['PYTHONHASHSEED'] = str(seed)
++    os.environ['HF_HUB_OFFLINE'] = '1'
++    np.random.seed(seed)
++    torch.manual_seed(seed)
++
++    if is_gpu:
++        torch.cuda.manual_seed_all(seed)
++        torch.cuda.manual_seed(seed)
++    else:
++        torch_npu.npu.manual_seed_all(seed)
++        torch_npu.npu.manual_seed(seed)
+ 
+ if __name__ == "__main__":
+     from cosmos_oss.scripts.train import main
+-
++    seed_all(1024, is_gpu=False)
+     main()
+diff --git a/start_train.sh b/start_train.sh
+new file mode 100755
+index 0000000..9716eff
+--- /dev/null
++++ b/start_train.sh
+@@ -0,0 +1,46 @@
++#开启taskque
++export TASK_QUEUE_ENABLE=2
++#开启粗粒度绑核
++export CPU_AFFINITY_CONF=2
++#HCCL白名单开关,1-关闭/0-开启
++export HCCL_WHITELIST_DISABLE=1
++
++# HCCL确定性计算
++export HCCL_DETERMINISTIC=true
++# Matmul确定性计算
++export CLOSE_MATMUL_K_SHIFT=1
++# 开启内存池扩展段功能
++# export HCCL_BUFFSIZE=50
++export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
++export TORCH_COMPILE_DISABLE=1
++export IMAGINAIRE_OUTPUT_ROOT="$(pwd)/outputs/train"
++
++# 打印详细日志(一般不建议开)
++# export ASCEND_GLOBAL_LOG_LEVEL=0
++# export ASCEND_SLOG_PRINT_TO_STDOUT=1
++
++export MULTI_STREAM_MEMORY_REUSE=2
++export ASCEND_ENABLE_FUSED_ATTENTION=1
++export ASCEND_ENABLE_FUSED_MATMUL=1
++export ASCEND_ENABLE_COMPILE_CACHE=1
++export HF_HUB_OFFLINE=1
++export PTCOPY_ENABLE=1
++# 设置缓存的 aclnn 算子数量
++export ACLNN_CACHE_LIMIT=100000
++# 开启combined标志，优化非连续两个算子组合类场景
++export COMBINED_ENABLE=1
++# 设置host cache的容量，缓存host侧数据
++export HOST_CACHE_CAPACITY=100
++# export HCCL_BUFFSIZE=512
++export HCCL_BUFFSIZE=50
++
++
++torchrun --nproc_per_node=8 -m scripts.train \
++    --config=cosmos_transfer2/_src/transfer2_multiview/configs/vid2vid_transfer/config.py \
++    -- experiment=transfer2_auto_multiview_post_train_example \
++    dataloader_train.dataset.dataset_dir=/home_host/world_model/cosmos-transfer2.5/assets/multiview_hdmap_posttrain_dataset        'dataloader_train.sampler.dataset=${dataloader_train.dataset}' \
++    optimizer=adamw \
++    dataloader_train.num_workers=8 \
++    model_parallel.context_parallel_size=8 \
++    model.config.net.use_wan_fp32_strategy=false \
++    job.wandb_mode=disabled
+\ No newline at end of file
