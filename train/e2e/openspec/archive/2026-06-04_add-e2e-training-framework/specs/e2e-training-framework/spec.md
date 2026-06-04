@@ -1,0 +1,157 @@
+# E2E 训练框架规格说明
+
+## ADDED Requirements
+
+### Requirement: 分层配置目录结构
+框架 MUST 提供分层配置目录结构，包含 `feat/`（特征生成）、`head/`（任务头）、`task/`（任务组合）、`dataloader/`（数据加载器）和 `e2e/`（最终训练总配置）。`e2e/` 目录下每个训练配置一个子目录，包含 `model.py`（模型配置）和 `entry.py`（训练入口配置）。配置文件 MUST 支持通过 `_base_` 进行继承以及组件的自由组合。**框架 MUST 不再提供根级别的 `configs/model.py`，所有模型配置必须放在 `configs/e2e/<训练配置>/model.py` 中。**
+
+#### Scenario: 组合多模态特征提取配置
+- **WHEN** 用户在 `feat/` 目录下创建配置，组合 `common/image_backbone.py`、`bev/bev_encoder.py` 和 `lidar/lidar_backbone.py`
+- **THEN** 框架 MUST 正确合并所有特征提取模块配置并构建多模态特征提取网络
+
+#### Scenario: 覆盖特定配置段
+- **WHEN** 用户在配置段上设置 `_delete_=True`
+- **THEN** 框架 MUST 用新配置替换整个继承段
+
+### Requirement: 特征生成配置 (feat)
+`configs/feat/` 目录 MUST 包含 `common/`（Image Backbone）、`bev/`（BEV 特征提取）、`pv/`（PV 特征提取）、`lidar/`（LiDAR 特征提取）子目录，分别管理不同模态的特征提取器配置。该目录专门用于特征生成相关配置。
+
+#### Scenario: 加载 BEV 特征提取配置
+- **WHEN** 配置引用 `feat/bev/bevformer_encoder.py`
+- **THEN** 框架 MUST 构建包含图像 Backbone 和 BEV 编码器的特征提取模块
+
+### Requirement: 任务头配置 (head)
+`configs/head/` 目录 MUST 包含 `bev/`、`pv/`、`lidar/`、`map/`、`pnc/` 子目录，分别管理对应类型的任务头配置。`bev/` 下包含 `mo_head`, `map_head`, `pnc_head`, `simulation_score_head`, `occ_head`；`pv/` 下包含 `cyc2d_head`；`lidar/` 下包含 `lidar_land_head`；`map/` 下包含地图相关任务头配置；`pnc/` 下包含规控相关任务头配置。该目录专门用于各种任务头配置。
+
+#### Scenario: 组合 BEV 多任务头
+- **WHEN** Task 配置引用 `head/bev/mo_head.py` 和 `head/bev/map_head.py`
+- **THEN** 框架 MUST 构建包含运动预测和地图分割头的 BEV 任务模块
+
+### Requirement: Task 级别配置 (task)
+`configs/task/` 目录 MUST 包含 `bev/`、`pv/`、`lidar/` 子目录，每个目录定义完整的 Task 配置。`bev/mo_task.py` 必须由 `image_backbone`、`bev` 特征提取、`mo_head`、`map_head`、`pnc_head`、`simulation_score_head` 组成。`bev/occ_task.py` 必须由 `image_backbone`、`bev` 特征提取、`occ_head` 组成。该目录专门用于将各种任务头组成一个端到端任务。
+
+#### Scenario: 加载 mo_task 配置
+- **WHEN** 用户引用 `task/bev/mo_task.py`
+- **THEN** 框架 MUST 构建包含指定特征提取器和任务头的完整 Task 模型配置
+
+### Requirement: 最终训练总配置 (e2e)
+`configs/e2e/` 目录 MUST 包含多个训练配置子目录，每个子目录代表一种完整的训练配置。每个子目录 MUST 包含 `model.py`（定义最终训练模型）和 `entry.py`（传给 MMEngine 的训练入口配置）。`entry.py` MUST 定义 `train_dataloader` 为 `任务名: DataLoader配置` 的字典格式。该目录专门用于配置本次训练的多个任务。**`model.py` 替代了原有的根目录 `configs/model.py`，实现配置的内聚性。**
+
+#### Scenario: 加载训练入口配置
+- **WHEN** 用户运行 `python tools/train.py project/configs/e2e/mo_occ_train/entry.py`
+- **THEN** 框架 MUST 加载 `entry.py` 作为 MMEngine Runner 的配置，并引用同目录下的 `model.py` 构建模型
+
+#### Scenario: 多任务 DataLoader 配置
+- **WHEN** `entry.py` 定义 `train_dataloader=dict(mo_task=..., occ_task=...)`
+- **THEN** 框架 MUST 为每个任务构建独立的 DataLoader 并封装到 `MultiTaskDataLoader` 中
+
+### Requirement: 多任务 DataLoader (MultiTaskDataLoader)
+框架 MUST 提供 `MultiTaskDataLoader` 类，封装多个任务的独立 DataLoader。该类 MUST 提供接口按任务名获取数据，支持迭代器管理，自动处理不同任务 DataLoader 的循环采样。
+
+#### Scenario: 构建多任务 DataLoader
+- **WHEN** 重写 `build_dataloader` 函数接收到任务名:DataLoader配置 字典
+- **THEN** 函数 MUST 返回 `MultiTaskDataLoader` 实例，内部为每个任务构建独立 DataLoader
+
+#### Scenario: 从多任务 DataLoader 获取数据
+- **WHEN** 调用 `multi_task_dataloader.get_task_data('mo_task')`
+- **THEN** MUST 返回 `mo_task` 对应 DataLoader 的下一个批次数据，自动处理迭代器重置
+
+### Requirement: 重写 EpochBasedTrainLoop.run_epoch
+框架 MUST 重写 MMEngine 的 `EpochBasedTrainLoop.run_epoch` 方法，使其支持从 `MultiTaskDataLoader` 依次读取每个任务的数据，并将任务名和数据一起传给 Model 进行训练。所有任务执行完毕后统一进行优化器参数更新。
+
+#### Scenario: 执行多任务训练 epoch
+- **WHEN** `run_epoch` 执行一次 epoch
+- **THEN** MUST 依次从 `MultiTaskDataLoader` 获取每个任务的数据，调用 `model.train_step(data, task_name)` 执行前向/反向传播，所有任务执行完后调用 `optimizer.step()`
+
+#### Scenario: 独立数据加载器同步
+- **WHEN** 不同任务的 DataLoader 批次大小或长度不同
+- **THEN** `MultiTaskDataLoader` MUST 正确处理各 DataLoader 的迭代节奏，支持无限循环采样
+
+### Requirement: 单任务前向传播的 E2EBaseModel
+`E2EBaseModel` 的 `forward()` 和 `loss()` 方法 MUST 每次只处理一个任务。方法 MUST 接收 `task_name` 参数，仅对该任务对应的 TaskModel 执行前向传播和损失计算。多任务的轮流调度由 `run_epoch` 负责。
+
+#### Scenario: 单任务损失计算
+- **WHEN** 调用 `model.loss(inputs, data_samples, task_name='mo_task')`
+- **THEN** 模型 MUST 仅对 `mo_task` 执行前向传播并返回该任务的损失字典
+
+#### Scenario: 单任务预测
+- **WHEN** 调用 `model.predict(inputs, data_samples, task_name='mo_task')`
+- **THEN** 模型 MUST 仅对 `mo_task` 执行前向传播并返回该任务的预测结果
+
+### Requirement: 最高层模型总配置 (model.py)
+`configs/e2e/<训练配置>/model.py` MUST 定义 `E2EBaseModel` 实例，支持从 `task/` 目录中自由组合单个或多个 Task 进行训练。配置 MUST 支持定义 Task 之间的共享模块。**该文件替代了原有的 `configs/model.py`，使每种训练配置的模型定义独立且完整。**
+
+#### Scenario: 组合多 Task 训练
+- **WHEN** `model.py` 指定 `tasks=[dict(type='MoTask', ...), dict(type='OccTask', ...)]` 并定义共享模块
+- **THEN** 框架 MUST 构建包含多个 Task 的 `E2EBaseModel`，共享模块只实例化一次
+
+### Requirement: 多 Task 模块共享机制
+`E2EBaseModel` MUST 支持不同 Task 之间共享底层模块（如 Image Backbone、BEV Encoder）。配置 MUST 允许指定哪些模块是共享的，共享模块在多个 Task 间复用，只进行一次前向传播计算。
+
+#### Scenario: 配置共享 Image Backbone
+- **WHEN** `model.py` 配置 `shared_modules=dict(image_backbone=...)` 且多个 Task 引用该共享模块
+- **THEN** 框架 MUST 只实例化一个 Image Backbone 实例，所有 Task 共享同一实例
+
+#### Scenario: 共享模块前向传播
+- **WHEN** 多个 Task 共享同一个 BEV Encoder
+- **THEN** 框架 MUST 只执行一次 BEV Encoder 的前向传播，将结果缓存并分发给所有使用该模块的 Task
+
+#### Scenario: 共享模块梯度更新
+- **WHEN** 多个 Task 使用共享模块并各自计算损失
+- **THEN** 框架 MUST 累积所有 Task 对共享模块的梯度，统一进行一次参数更新
+
+### Requirement: 使用 MMEngine Runner 的训练入口点
+`tools/train.py` 入口点 MUST 使用 MMEngine 的 `Runner.from_cfg()` API 进行标准训练，并通过 `RUNNERS.build()` 支持自定义 Runner 以实现扩展训练行为。单节点和多节点训练脚本 MUST 提供分布式启动命令。
+
+#### Scenario: 运行标准训练
+- **WHEN** 用户运行 `python tools/train.py project/configs/e2e/mo_occ_train/entry.py --work-dir ./output`
+- **THEN** 框架 MUST 加载配置，通过 `Runner.from_cfg()` 构建 Runner，并开始多 Task 训练
+
+#### Scenario: 运行分布式训练
+- **WHEN** 用户使用 `bash tools/dist_train.sh project/configs/e2e/mo_occ_train/entry.py 4` 运行训练
+- **THEN** 框架 MUST 初始化分布式训练并在进程间进行同步
+
+### Requirement: 支持三模式前向传播的自定义模型
+所有模型 MUST 继承自 `mmengine.model.BaseModel` 并实现支持三种模式的 `forward()` 方法：'tensor' 用于原始输出，'predict' 用于推理，'loss' 用于训练。
+
+#### Scenario: 训练模式
+- **WHEN** Runner 调用 `model.train_step(data, optim_wrapper)`
+- **THEN** 模型 MUST 执行 `forward(..., mode='loss')` 并返回损失字典
+
+#### Scenario: 验证模式
+- **WHEN** Runner 调用 `model.val_step(data)`
+- **THEN** 模型 MUST 执行 `forward(..., mode='predict')` 并返回预测结果
+
+### Requirement: 自定义训练钩子
+框架 MUST 支持自定义钩子，可以在各个训练阶段（epoch 前/后、iter 前/后、验证前/后）拦截训练流程。
+
+#### Scenario: 注册自定义钩子
+- **WHEN** 配置包含 `custom_hooks=[dict(type='MyHook', param=value)]`
+- **THEN** 钩子 MUST 被注册并在适当的训练阶段执行
+
+### Requirement: 代码组织规范
+所有核心代码实现 MUST 放在 `project/mmdet3d_plugin/` 目录下，按功能分为 `dataset/`、`engine/`、`models/`、`loss/` 四个子目录。`models/` 下 MUST 包含 `backbones/`、`necks/`、`dense_heads/`、`layers/`、`detectors/` 子目录。`engine/` 下 MUST 包含 `dataloader/`、`runner/` 子目录。**`E2EDataSample` 数据结构属于 dataset 功能范围，必须放在 `dataset/` 目录下。**
+
+#### Scenario: 查找模型实现
+- **WHEN** 开发者需要查找 Backbone 实现
+- **THEN** 代码 MUST 位于 `project/mmdet3d_plugin/models/backbones/` 目录下
+
+### Requirement: 标准文档字符串
+所有类 MUST 添加标准的文档字符串说明，包含类的功能描述、参数说明、使用示例。
+
+#### Scenario: 查看类文档
+- **WHEN** 开发者查看任意类的定义
+- **THEN** 该类 MUST 包含完整的 docstring，说明类的功能、参数和使用方法
+
+## MODIFIED Requirements
+
+### Requirement: 数据预处理器
+数据预处理器 MUST 处理批处理、归一化以及针对相机图像、点云和其他传感器数据的模态特定预处理。
+
+#### Scenario: 预处理多模态批次
+- **WHEN** 批次同时包含图像和点云
+- **THEN** 预处理器 MUST 对图像进行归一化并对点云进行体素化/堆叠
+
+## REMOVED Requirements
+
+N/A - 这是一个新框架，没有需要移除的先前需求。
