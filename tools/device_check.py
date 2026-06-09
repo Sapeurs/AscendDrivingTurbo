@@ -26,7 +26,7 @@ def cuda_available_check():
         #Step2: Run nvidia-smi to verify actual hardware exists
         try:
             result = subprocess.run(
-                ['nvdia-smi', '--query-gpu=name', '--format=csv,noheader,nounits'],
+                ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader,nounits'],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=True,
@@ -61,7 +61,7 @@ def npu_available_check():
             return _NPU_AVAILABLE
         
         #Check for device nodes
-        if any(fname.startwith('davinci') for fname in os.listdir('/dev')):
+        if any(fname.startswith('davinci') for fname in os.listdir('/dev')):
             _NPU_AVAILABLE = True
             return _NPU_AVAILABLE
         
@@ -93,8 +93,8 @@ def init_device_check():
     is_gpu = is_cuda_available()
 
     if (is_npu is None) or (is_gpu is None):
-        raise "npu and gpu device check faild"
+        raise RuntimeError("npu and gpu device check failed")
     if (not is_gpu) and (not is_npu):
-        raise "this device is not on npu and not on gpu, please check you device"
+        raise RuntimeError("this device is not on npu and not on gpu, please check your device")
     print("NPU Available:", is_npu_available())
     print("CUDA Available:",is_cuda_available())
