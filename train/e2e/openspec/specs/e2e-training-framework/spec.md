@@ -182,11 +182,15 @@
 - **THEN** 层 MUST 计算采样偏移、生成注意力权重（softmax）、执行 bilinear grid_sample、按头和尺度进行加权融合，并输出投影后的结果
 
 ### Requirement: FPN 特征金字塔网络
-框架 MUST 提供 `FPN` 实现，支持多尺度特征融合。
+框架 MUST 提供 `FPN` 实现，支持多尺度特征融合，基于论文 "Feature Pyramid Networks for Object Detection" (CVPR 2017)。
 
 #### Scenario: 自顶向下特征融合
 - **WHEN** 输入多尺度特征列表 `[feat_c2, feat_c3, feat_c4, feat_c5]`
-- **THEN** FPN MUST 执行 lateral connections、自顶向下插值融合、FPN conv，并输出指定数量的多尺度特征图
+- **THEN** FPN MUST 执行 lateral connections（1x1 卷积统一通道数）、自顶向下插值融合、FPN conv（3x3 卷积消除混叠），并输出指定数量的多尺度特征图
+
+#### Scenario: 额外层级生成
+- **WHEN** 配置 `num_outs > num_ins`（例如 num_outs=5, num_ins=4）
+- **THEN** FPN MUST 通过 3x3 stride-2 卷积在 P5 基础上生成 P6（而非 max pooling）
 
 ### Requirement: 任务头损失函数
 框架 MUST 为每个任务头实现真实的损失函数，而非占位符。
