@@ -1,0 +1,67 @@
+--- pl_orig/lightning_fabric/utilities/distributed.py	2026-05-27 14:32:44.000000000 +0800
++++ pl_mod/lightning_fabric/utilities/distributed.py	2026-07-01 15:58:03.927816568 +0800
+@@ -198,16 +198,17 @@
+     group = torch.distributed.group.WORLD if group is None else group
+ 
+     op: Optional[ReduceOp]
+-    if isinstance(reduce_op, str):
+-        reduce_op = "avg" if reduce_op == "mean" else reduce_op
+-        if reduce_op.lower() == "avg" and torch.distributed.get_backend(group) == "gloo":
+-            # The GLOO backend does not support the `ReduceOp.AVG` operation
+-            op = ReduceOp.SUM  # type: ignore[assignment]
+-            divide_by_world_size = True
+-        else:
+-            op = getattr(ReduceOp, reduce_op.upper())
+-    else:
+-        op = reduce_op
++    # if isinstance(reduce_op, str):
++    #     reduce_op = "avg" if reduce_op == "mean" else reduce_op
++    #     if reduce_op.lower() == "avg" and torch.distributed.get_backend(group) == "gloo":
++    #         # The GLOO backend does not support the `ReduceOp.AVG` operation
++    #         op = ReduceOp.SUM  # type: ignore[assignment]
++    #         divide_by_world_size = True
++    #     else:
++    #         op = getattr(ReduceOp, reduce_op.upper())
++    # else:
++    #     op = reduce_op
++    op=ReduceOp.SUM
+ 
+     # Sync all processes before reduction
+     torch.distributed.barrier(group=group)
+--- pl_orig/lightning_fabric/accelerators/cuda.py	2026-05-27 14:32:44.000000000 +0800
++++ pl_mod/lightning_fabric/accelerators/cuda.py	2026-07-01 15:58:03.927816568 +0800
+@@ -163,8 +163,8 @@
+ 
+ @lru_cache(1)  # show the warning only ever once
+ def _check_cuda_matmul_precision(device: torch.device) -> None:
+-    if not torch.cuda.is_available() or not _is_ampere_or_later(device):
+-        return
++    # if not torch.cuda.is_available() or not _is_ampere_or_later(device):
++    #     return
+     # check that the user hasn't changed the precision already, this works for both `allow_tf32 = True` and
+     # `set_float32_matmul_precision`
+     if torch.get_float32_matmul_precision() == "highest":  # default
+--- pl_orig/pytorch_lightning/accelerators/cuda.py	2026-05-27 14:32:44.000000000 +0800
++++ pl_mod/pytorch_lightning/accelerators/cuda.py	2026-07-01 15:58:03.927816568 +0800
+@@ -41,9 +41,9 @@
+             MisconfigurationException:
+                 If the selected device is not GPU.
+         """
+-        if device.type != "cuda":
+-            raise MisconfigurationException(f"Device should be GPU, got {device} instead")
+-        _check_cuda_matmul_precision(device)
++        # if device.type != "cuda":
++        #     raise MisconfigurationException(f"Device should be GPU, got {device} instead")
++        # _check_cuda_matmul_precision(device)
+         torch.cuda.set_device(device)
+ 
+     @override
+@@ -91,7 +91,7 @@
+     @override
+     def get_parallel_devices(devices: list[int]) -> list[torch.device]:
+         """Gets parallel devices for the Accelerator."""
+-        return [torch.device("cuda", i) for i in devices]
++        return [torch.device("npu", i) for i in devices]
+ 
+     @staticmethod
+     @override
