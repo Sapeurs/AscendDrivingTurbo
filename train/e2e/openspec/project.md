@@ -40,8 +40,8 @@ e2e/
 │       │   ├── dataloader/     # 自定义 DataLoader (MultiTaskDataLoader)
 │       │   └── runner/         # 自定义 Runner 和 Loop (重写 run_epoch)
 │       ├── models/             # 模型实现
-│       │   ├── backbones/      # Backbone 网络（ResNet, BEVFormerEncoder, PVEncoder, VoxelNet, HNet）
-│       │   ├── necks/          # Neck 网络（FPN）
+│       │   ├── backbones/      # Backbone 网络（ResNet, BEVFormerEncoder, PVEncoder, VoxelNet, HNet, EfficientNetV2）
+│       │   ├── necks/          # Neck 网络（FPN, BiFPN）
 │       │   ├── dense_heads/    # 任务头（MotionHead, MapHead, PNCHead, OccHead, Cyc2DHead, LiDARLandHead）
 │       │   ├── layers/         # 基础网络层
 │       │   └── detectors/      # 检测器/总模型 (E2EBaseModel 单任务前向)
