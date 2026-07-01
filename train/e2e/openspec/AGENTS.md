@@ -15,7 +15,7 @@
   - `dataset/`: 数据集和数据加载器（包含 `e2e_dataset.py` 和 `e2e_data_sample.py`）
   - `engine/`: 训练引擎（dataloader、runner、hooks、loops）
   - `models/`: 模型实现（backbones、necks、dense_heads、layers、detectors）
-    - `backbones/`: ResNet, BEVFormerEncoder, PVEncoder, VoxelNet, HnetBackbone
+    - `backbones/`: ResNet, BEVFormerEncoder, PVEncoder, VoxelNet, HNet
     - `necks/`: FPN
     - `dense_heads/`: MotionHead, MapHead, PNCHead, SimulationScoreHead, OccHead, Cyc2DHead, LiDARLandHead
   - `loss/`: 损失函数实现

@@ -7,7 +7,7 @@
     - BEVFormerEncoder: BEV 编码器，用于将图像特征转换为 BEV 特征
     - PVEncoder: PV 编码器，用于透视视图特征编码
     - VoxelNet: 体素网络，用于 LiDAR 点云特征提取
-    - HNet: HNet 特征提取骨干网络
+    - HNet: 地平线高效 backbone（Hybrid Efficient Network），专为征程 6 芯片设计
 """
 from typing import List, Optional, Tuple
 import torch

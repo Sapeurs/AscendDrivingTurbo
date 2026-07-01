@@ -144,7 +144,7 @@
 - **THEN** 该类 MUST 包含完整的 docstring，说明类的功能、参数和使用方法
 
 ### Requirement: Backbone 网络实现
-框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder、VoxelNet 和 HnetBackbone。
+框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder、VoxelNet 和 HNet。
 
 #### Scenario: ResNet 多尺度特征提取
 - **WHEN** 使用 `ResNet(depth=50, num_stages=4, out_indices=(0,1,2,3))`
@@ -162,9 +162,17 @@
 - **WHEN** 使用 `VoxelNet(in_channels=4, out_channels=256)`
 - **THEN** 框架 MUST 构建包含 VFE（PointNet 风格 MLP + max pooling）、伪图像散射和 2D backbone 的 LiDAR 特征提取网络
 
-#### Scenario: HnetBackbone 高效特征提取
-- **WHEN** 使用 `HnetBackbone(in_channels=3, out_channels=64, num_stages=4)`
-- **THEN** 框架 MUST 构建专为自动驾驶设计的高效特征提取器，支持多尺度特征输出和可选的瓶颈结构
+#### Scenario: HNet TinyM 变体
+- **WHEN** 使用 `HNet(variant='TinyM')`
+- **THEN** 框架 MUST 构建地平线征程 6M 芯片优化的纯 CNN backbone，包含 4 个 stage，通道配置 [64, 128, 192, 384]，使用 GroupDWCB/AltDWCB/DWCB block 和 S2DDown 下采样
+
+#### Scenario: HNet TinyE 变体
+- **WHEN** 使用 `HNet(variant='TinyE')`
+- **THEN** 框架 MUST 构建地平线征程 6E 芯片优化的纯 CNN backbone，包含 4 个 stage，通道配置 [48, 96, 192, 384]
+
+#### Scenario: HNet 自定义配置
+- **WHEN** 使用 `HNet(custom_config={...})` 提供自定义 depth、block_cls、width 等配置
+- **THEN** 框架 MUST 根据自定义配置灵活构建 HNet 网络结构
 
 ### Requirement: 多尺度可变形注意力层
 框架 MUST 提供 `MultiScaleDeformableAttention` 层实现，支持多尺度特征图上的可变形注意力机制。
