@@ -144,7 +144,7 @@
 - **THEN** 该类 MUST 包含完整的 docstring，说明类的功能、参数和使用方法
 
 ### Requirement: Backbone 网络实现
-框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder 和 VoxelNet。
+框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder、VoxelNet 和 HnetBackbone。
 
 #### Scenario: ResNet 多尺度特征提取
 - **WHEN** 使用 `ResNet(depth=50, num_stages=4, out_indices=(0,1,2,3))`
@@ -161,6 +161,10 @@
 #### Scenario: VoxelNet 体素特征提取
 - **WHEN** 使用 `VoxelNet(in_channels=4, out_channels=256)`
 - **THEN** 框架 MUST 构建包含 VFE（PointNet 风格 MLP + max pooling）、伪图像散射和 2D backbone 的 LiDAR 特征提取网络
+
+#### Scenario: HnetBackbone 高效特征提取
+- **WHEN** 使用 `HnetBackbone(in_channels=3, out_channels=64, num_stages=4)`
+- **THEN** 框架 MUST 构建专为自动驾驶设计的高效特征提取器，支持多尺度特征输出和可选的瓶颈结构
 
 ### Requirement: 多尺度可变形注意力层
 框架 MUST 提供 `MultiScaleDeformableAttention` 层实现，支持多尺度特征图上的可变形注意力机制。
