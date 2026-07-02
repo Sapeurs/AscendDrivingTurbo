@@ -144,7 +144,7 @@
 - **THEN** 该类 MUST 包含完整的 docstring，说明类的功能、参数和使用方法
 
 ### Requirement: Backbone 网络实现
-框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder 和 VoxelNet。
+框架 MUST 提供完整的 Backbone 网络实现，包括 ResNet、BEVFormerEncoder、PVEncoder、VoxelNet、HNet 和 EfficientNetV2。
 
 #### Scenario: ResNet 多尺度特征提取
 - **WHEN** 使用 `ResNet(depth=50, num_stages=4, out_indices=(0,1,2,3))`
@@ -162,6 +162,26 @@
 - **WHEN** 使用 `VoxelNet(in_channels=4, out_channels=256)`
 - **THEN** 框架 MUST 构建包含 VFE（PointNet 风格 MLP + max pooling）、伪图像散射和 2D backbone 的 LiDAR 特征提取网络
 
+#### Scenario: HNet TinyM 变体
+- **WHEN** 使用 `HNet(variant='TinyM')`
+- **THEN** 框架 MUST 构建地平线征程 6M 芯片优化的纯 CNN backbone，包含 4 个 stage，通道配置 [64, 128, 192, 384]，使用 GroupDWCB/AltDWCB/DWCB block 和 S2DDown 下采样
+
+#### Scenario: HNet TinyE 变体
+- **WHEN** 使用 `HNet(variant='TinyE')`
+- **THEN** 框架 MUST 构建地平线征程 6E 芯片优化的纯 CNN backbone，包含 4 个 stage，通道配置 [48, 96, 192, 384]
+
+#### Scenario: HNet 自定义配置
+- **WHEN** 使用 `HNet(custom_config={...})` 提供自定义 depth、block_cls、width 等配置
+- **THEN** 框架 MUST 根据自定义配置灵活构建 HNet 网络结构
+
+#### Scenario: EfficientNetV2-S 高效特征提取
+- **WHEN** 使用 `EfficientNetV2(variant='s')`
+- **THEN** 框架 MUST 构建包含 Fused-MBConv 和 MBConv 模块的高效 backbone，22M 参数，使用 Stochastic Depth 正则化
+
+#### Scenario: EfficientNetV2 多尺度输出
+- **WHEN** 使用 `EfficientNetV2(variant='s', out_indices=(2, 3, 4, 5))`
+- **THEN** 框架 MUST 输出 4 个尺度的特征图，通道数分别为 [64, 128, 160, 256]
+
 ### Requirement: 多尺度可变形注意力层
 框架 MUST 提供 `MultiScaleDeformableAttention` 层实现，支持多尺度特征图上的可变形注意力机制。
 
@@ -170,11 +190,30 @@
 - **THEN** 层 MUST 计算采样偏移、生成注意力权重（softmax）、执行 bilinear grid_sample、按头和尺度进行加权融合，并输出投影后的结果
 
 ### Requirement: FPN 特征金字塔网络
-框架 MUST 提供 `FPN` 实现，支持多尺度特征融合。
+框架 MUST 提供 `FPN` 实现，支持多尺度特征融合，基于论文 "Feature Pyramid Networks for Object Detection" (CVPR 2017)。
 
 #### Scenario: 自顶向下特征融合
 - **WHEN** 输入多尺度特征列表 `[feat_c2, feat_c3, feat_c4, feat_c5]`
-- **THEN** FPN MUST 执行 lateral connections、自顶向下插值融合、FPN conv，并输出指定数量的多尺度特征图
+- **THEN** FPN MUST 执行 lateral connections（1x1 卷积统一通道数）、自顶向下插值融合、FPN conv（3x3 卷积消除混叠），并输出指定数量的多尺度特征图
+
+#### Scenario: 额外层级生成
+- **WHEN** 配置 `num_outs > num_ins`（例如 num_outs=5, num_ins=4）
+- **THEN** FPN MUST 通过 3x3 stride-2 卷积在 P5 基础上生成 P6（而非 max pooling）
+
+### Requirement: BiFPN 双向特征金字塔网络
+框架 MUST 提供 `BiFPN` 实现，支持高效双向多尺度特征融合，基于论文 "EfficientDet: Scalable and Efficient Object Detection" (CVPR 2020)。
+
+#### Scenario: 双向特征融合
+- **WHEN** 输入多尺度特征列表 `[P3, P4, P5, P6, P7]`
+- **THEN** BiFPN MUST 执行自顶向下路径融合（上采样 + 加权融合）和自底向上路径融合（下采样 + 加权融合）
+
+#### Scenario: 加权特征融合
+- **WHEN** BiFPN 节点融合多个输入特征
+- **THEN** MUST 使用可学习权重进行加权求和，通过 ReLU 确保权重非负，并使用 ε=0.0001 归一化
+
+#### Scenario: 多层 BiFPN 堆叠
+- **WHEN** 配置 `num_bifpn_layers=3`
+- **THEN** 框架 MUST 堆叠 3 层 BiFPN，每层执行完整的双向特征融合
 
 ### Requirement: 任务头损失函数
 框架 MUST 为每个任务头实现真实的损失函数，而非占位符。
