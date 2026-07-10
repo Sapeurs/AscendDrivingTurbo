@@ -1,0 +1,775 @@
+diff --git a/diffsynth/diffusion/__init__.py b/diffsynth/diffusion/__init__.py
+index 0a4a087..0ad9d7d 100644
+--- a/diffsynth/diffusion/__init__.py
++++ b/diffsynth/diffusion/__init__.py
+@@ -1,6 +1,6 @@
+ from .flow_match import FlowMatchScheduler
+ from .training_module import DiffusionTrainingModule
+-from .logger import ModelLogger
++from .logger import ModelLogger, get_state_dict_converter
+ from .runner import launch_training_task, launch_data_process_task
+ from .parsers import *
+ from .loss import *
+diff --git a/diffsynth/diffusion/logger.py b/diffsynth/diffusion/logger.py
+index ff51e2c..bb45b5c 100644
+--- a/diffsynth/diffusion/logger.py
++++ b/diffsynth/diffusion/logger.py
+@@ -1,7 +1,53 @@
+ import os, torch
+ from accelerate import Accelerator
++from accelerate.utils import DistributedType
+ 
+ 
++def get_state_dict_converter(convert_state_dict_type: str = None):
++    """
++    根据训练类型返回对应的 state_dict 转换函数
++    Args:
++        train_type: 'lora' 或 'sft'
++    Returns:
++        转换函数
++    """
++    if convert_state_dict_type == 'lora':
++        def lora_converter(state_dict):
++            renamed_dict = {}
++            for old_name, tensor_data in state_dict.items():
++                temp_name = old_name.replace("default.", "")
++                new_name = f"diffusion_model.{temp_name}"
++                renamed_dict[new_name] = tensor_data
++            return renamed_dict
++        return lora_converter
++    elif convert_state_dict_type == 'sft':
++        def sft_converter(state_dict):
++            renamed_dict = {}
++            for old_name, tensor_data in state_dict.items():
++                new_name = old_name
++                new_name = new_name.replace("head.modulation", "scale_shift_table")
++                new_name = new_name.replace("head.head", "proj_out")
++                new_name = new_name.replace("text_embedding.0", "condition_embedder.text_embedder.linear_1")
++                new_name = new_name.replace("text_embedding.2", "condition_embedder.text_embedder.linear_2")
++                new_name = new_name.replace("time_embedding.0", "condition_embedder.time_embedder.linear_1")
++                new_name = new_name.replace("time_embedding.2", "condition_embedder.time_embedder.linear_2")
++                new_name = new_name.replace("time_projection.1", "condition_embedder.time_proj")
++                new_name = new_name.replace("self_attn", "attn1")
++                new_name = new_name.replace("cross_attn", "attn2")
++                new_name = new_name.replace(".ffn.0", ".ffn.net.0.proj")
++                new_name = new_name.replace(".ffn.2", ".ffn.net.2")
++                new_name = new_name.replace(".modulation", ".scale_shift_table")
++                new_name = new_name.replace(".norm3", ".norm2")
++                new_name = new_name.replace(".q", ".to_q")
++                new_name = new_name.replace(".k", ".to_k")
++                new_name = new_name.replace(".v", ".to_v")
++                new_name = new_name.replace(".o", ".to_out.0")
++                renamed_dict[new_name] = tensor_data
++            return renamed_dict
++        return sft_converter
++    else:
++        return lambda x: x
++
+ class ModelLogger:
+     def __init__(self, output_path, remove_prefix_in_ckpt=None, state_dict_converter=lambda x:x):
+         self.output_path = output_path
+@@ -9,34 +55,30 @@ class ModelLogger:
+         self.state_dict_converter = state_dict_converter
+         self.num_steps = 0
+ 
+-
+-    def on_step_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None):
++    def on_step_end(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id, save_steps=None):
+         self.num_steps += 1
+         if save_steps is not None and self.num_steps % save_steps == 0:
+-            self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+-
++            self.save_model(accelerator, model, epoch_id, f"step-{self.num_steps}-epoch-{epoch_id}.safetensors")
+ 
+     def on_epoch_end(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id):
+-        accelerator.wait_for_everyone()
+-        if accelerator.is_main_process:
+-            state_dict = accelerator.get_state_dict(model)
+-            state_dict = accelerator.unwrap_model(model).export_trainable_state_dict(state_dict, remove_prefix=self.remove_prefix_in_ckpt)
+-            state_dict = self.state_dict_converter(state_dict)
+-            os.makedirs(self.output_path, exist_ok=True)
+-            path = os.path.join(self.output_path, f"epoch-{epoch_id}.safetensors")
+-            accelerator.save(state_dict, path, safe_serialization=True)
++        self.save_model(accelerator, model, epoch_id, f"step-{self.num_steps}-epoch-{epoch_id}.safetensors")
+ 
+-
+-    def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None):
++    def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id, save_steps=None):
+         if save_steps is not None and self.num_steps % save_steps != 0:
+-            self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+-
++            self.save_model(accelerator, model, epoch_id, f"step-{self.num_steps}-epoch-{epoch_id}.safetensors")
+ 
+-    def save_model(self, accelerator: Accelerator, model: torch.nn.Module, file_name):
++    def save_model(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id, file_name):
+         accelerator.wait_for_everyone()
+-        if accelerator.is_main_process:
++        accelerator.save_state(output_dir=os.path.join(self.output_path, f"resume-step-{self.num_steps}-epoch-{epoch_id}"), safe_serialization=True)
++        if accelerator.state.distributed_type == DistributedType.FSDP:
+             state_dict = accelerator.get_state_dict(model)
+-            state_dict = accelerator.unwrap_model(model).export_trainable_state_dict(state_dict, remove_prefix=self.remove_prefix_in_ckpt)
++        else:
++            if accelerator.is_main_process:
++                state_dict = accelerator.get_state_dict(model)
++
++        if accelerator.is_main_process:
++            is_fsdp = accelerator.state.distributed_type == DistributedType.FSDP
++            state_dict = accelerator.unwrap_model(model).export_trainable_state_dict(state_dict, is_fsdp, remove_prefix=self.remove_prefix_in_ckpt)
+             state_dict = self.state_dict_converter(state_dict)
+             os.makedirs(self.output_path, exist_ok=True)
+             path = os.path.join(self.output_path, file_name)
+diff --git a/diffsynth/diffusion/loss.py b/diffsynth/diffusion/loss.py
+index ae44bb6..4e60956 100644
+--- a/diffsynth/diffusion/loss.py
++++ b/diffsynth/diffusion/loss.py
+@@ -1,8 +1,9 @@
+ from .base_pipeline import BasePipeline
+ import torch
++import torch.distributed as dist
+ 
+ 
+-def FlowMatchSFTLoss(pipe: BasePipeline, **inputs):
++def FlowMatchSFTLoss(pipe: BasePipeline, use_usp, **inputs):
+     max_timestep_boundary = int(inputs.get("max_timestep_boundary", 1) * len(pipe.scheduler.timesteps))
+     min_timestep_boundary = int(inputs.get("min_timestep_boundary", 0) * len(pipe.scheduler.timesteps))
+ 
+@@ -10,6 +11,14 @@ def FlowMatchSFTLoss(pipe: BasePipeline, **inputs):
+     timestep = pipe.scheduler.timesteps[timestep_id].to(dtype=pipe.torch_dtype, device=pipe.device)
+     
+     noise = torch.randn_like(inputs["input_latents"])
++
++    if use_usp:
++        from ..pipelines.wan_video import Parallel_mgr
++        rank = dist.get_rank()
++        sp_group_master_rank = rank - Parallel_mgr.sp_rank
++        dist.broadcast(timestep, src=sp_group_master_rank, group=Parallel_mgr.sp_group)
++        dist.broadcast(noise, src=sp_group_master_rank, group=Parallel_mgr.sp_group)   
++
+     inputs["latents"] = pipe.scheduler.add_noise(inputs["input_latents"], noise, timestep)
+     training_target = pipe.scheduler.training_target(inputs["input_latents"], noise, timestep)
+     
+diff --git a/diffsynth/diffusion/parsers.py b/diffsynth/diffusion/parsers.py
+index b8c6c6a..128c2dc 100644
+--- a/diffsynth/diffusion/parsers.py
++++ b/diffsynth/diffusion/parsers.py
+@@ -28,6 +28,9 @@ def add_model_config(parser: argparse.ArgumentParser):
+     parser.add_argument("--extra_inputs", default=None, help="Additional model inputs, comma-separated.")
+     parser.add_argument("--fp8_models", default=None, help="Models with FP8 precision, comma-separated.")
+     parser.add_argument("--offload_models", default=None, help="Models with offload, comma-separated. Only used in splited training.")
++    parser.add_argument("--use_usp", default=False, action="store_true", help="Whether to use Ulysses sequence parallel.")
++    parser.add_argument("--sp_size", type=int, default=8, help="Sequence parallel size for unified sequence parallel (USP), sp_size = ulysses_size * ring_degree")
++    parser.add_argument("--ulysses_size", type=int, default=8, help="Ulysses attention parallel size in USP, must be a divisor of sp_size")
+     return parser
+ 
+ def add_training_config(parser: argparse.ArgumentParser):
+@@ -37,12 +40,15 @@ def add_training_config(parser: argparse.ArgumentParser):
+     parser.add_argument("--find_unused_parameters", default=False, action="store_true", help="Whether to find unused parameters in DDP.")
+     parser.add_argument("--weight_decay", type=float, default=0.01, help="Weight decay.")
+     parser.add_argument("--task", type=str, default="sft", required=False, help="Task type.")
++    parser.add_argument("--resume", default=False, action="store_true", help="Whether to resume training from the latest checkpoint (requires checkpoint files to exist)")
++    parser.add_argument("--resume_checkpoint_path", type=str, default="./models", help="Resume checkpoint files path.")
+     return parser
+ 
+ def add_output_config(parser: argparse.ArgumentParser):
+     parser.add_argument("--output_path", type=str, default="./models", help="Output save path.")
+     parser.add_argument("--remove_prefix_in_ckpt", type=str, default="pipe.dit.", help="Remove prefix in ckpt.")
+     parser.add_argument("--save_steps", type=int, default=None, help="Number of checkpoint saving invervals. If None, checkpoints will be saved every epoch.")
++    parser.add_argument("--convert_state_dict", default=False, action="store_true", help="Whether to convert training state_dict to diffusers frame.")
+     return parser
+ 
+ def add_lora_config(parser: argparse.ArgumentParser):
+diff --git a/diffsynth/diffusion/runner.py b/diffsynth/diffusion/runner.py
+index 63cd856..95832fc 100644
+--- a/diffsynth/diffusion/runner.py
++++ b/diffsynth/diffusion/runner.py
+@@ -1,8 +1,12 @@
+ import os, torch
+ from tqdm import tqdm
++from datetime import datetime
++import logging
+ from accelerate import Accelerator
+ from .training_module import DiffusionTrainingModule
+ from .logger import ModelLogger
++from accelerate.utils import DistributedType
++from torch.utils.data import DistributedSampler
+ 
+ 
+ def launch_training_task(
+@@ -24,27 +28,56 @@ def launch_training_task(
+         save_steps = args.save_steps
+         num_epochs = args.num_epochs
+     
+-    optimizer = torch.optim.AdamW(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
++    # logging
++    log_dir = os.path.join(os.getcwd(), 'logs') 
++    os.makedirs(log_dir, exist_ok=True) 
++    rank = accelerator.process_index
++    log_file = os.path.join(log_dir, f'training_log_{datetime.now().strftime("%Y%m%d_%H%M%S")}_rank{rank}.log') 
++    logging.basicConfig(filename=log_file, level=logging.INFO, format='%(asctime)s - %(levelname)s - rank{rank} - %(message)s', filemode='w', force=True)
++
++    model.to(accelerator.device)
++    if accelerator.state.distributed_type == DistributedType.FSDP:
++        model = accelerator.prepare(model)
++        optimizer = torch.optim.AdamW(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
++    else:
++        optimizer = torch.optim.AdamW(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
++        model = accelerator.prepare(model)
+     scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer)
+-    dataloader = torch.utils.data.DataLoader(dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=num_workers)
+-    
+-    model, optimizer, dataloader, scheduler = accelerator.prepare(model, optimizer, dataloader, scheduler)
+-    
+-    for epoch_id in range(num_epochs):
+-        for data in tqdm(dataloader):
++
++    if args.use_usp:
++        from ..pipelines.wan_video import Parallel_mgr
++        sampler = DistributedSampler(dataset, num_replicas=Parallel_mgr.dp_group.size(), rank=Parallel_mgr.dp_group.rank(), shuffle=False)
++        dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, sampler=sampler, collate_fn=lambda x: x[0], num_workers=num_workers)
++        optimizer, scheduler = accelerator.prepare(optimizer, scheduler)
++    else:
++        dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, collate_fn=lambda x: x[0], num_workers=num_workers)
++        dataloader, optimizer, scheduler = accelerator.prepare(dataloader, optimizer, scheduler)
++
++    if args.resume:
++        resume_checkpoint_path = args.resume_checkpoint_path
++        accelerator.load_state(args.resume_checkpoint_path)
++        start_epoch = int(resume_checkpoint_path.split("-")[-1])
++        model_logger.num_steps = int(resume_checkpoint_path.split("-")[-3])
++    else:
++        start_epoch = 0
++
++    for epoch_id in range(start_epoch, num_epochs):
++        if args.use_usp: sampler.set_epoch(epoch_id)
++        for i, data in enumerate(tqdm(dataloader)):
+             with accelerator.accumulate(model):
+                 optimizer.zero_grad()
+                 if dataset.load_from_cache:
+                     loss = model({}, inputs=data)
+                 else:
+                     loss = model(data)
++                logging.info(f'Epoch {epoch_id}, Step {i} Rank{rank} - loss:{loss:.8f}')
+                 accelerator.backward(loss)
+                 optimizer.step()
+-                model_logger.on_step_end(accelerator, model, save_steps)
++                model_logger.on_step_end(accelerator, model, epoch_id, save_steps)
+                 scheduler.step()
+         if save_steps is None:
+             model_logger.on_epoch_end(accelerator, model, epoch_id)
+-    model_logger.on_training_end(accelerator, model, save_steps)
++    model_logger.on_training_end(accelerator, model, epoch_id, save_steps)
+ 
+ 
+ def launch_data_process_task(
+@@ -68,4 +101,6 @@ def launch_data_process_task(
+                 os.makedirs(folder, exist_ok=True)
+                 save_path = os.path.join(model_logger.output_path, str(accelerator.process_index), f"{data_id}.pth")
+                 data = model(data)
++                data[0].pop("input_video")
++                data[0].pop("noise")
+                 torch.save(data, save_path)
+diff --git a/diffsynth/diffusion/training_module.py b/diffsynth/diffusion/training_module.py
+index b658866..cc59392 100644
+--- a/diffsynth/diffusion/training_module.py
++++ b/diffsynth/diffusion/training_module.py
+@@ -2,7 +2,25 @@ import torch, json, os
+ from ..core import ModelConfig, load_state_dict
+ from ..utils.controlnet import ControlNetInput
+ from peft import LoraConfig, inject_adapter_in_model
++import re
+ 
++block_pattern = re.compile(r"(blocks\.\d+)\.")
++final_pattern = re.compile(r"(.*)(?<!\.module)\.(bias|weight)$")
++
++def convert_param_names(name):
++    if name.startswith("patch_embedding."):
++        converted_name = name.replace("patch_embedding.", "patch_embedding.module.")
++    elif name.startswith("head."):
++        converted_name = re.sub(r"^head\.", r"head.module.", name, count=1)
++    elif block_pattern.match(name):
++        converted_name = block_pattern.sub(r"\1.module.", name)
++    else:
++        converted_name = name
++
++    if 'norm' in converted_name and final_pattern.match(converted_name):
++        converted_name = final_pattern.sub(r"\1.module.\2", converted_name)
++
++    return converted_name
+ 
+ class DiffusionTrainingModule(torch.nn.Module):
+     def __init__(self):
+@@ -20,9 +38,12 @@ class DiffusionTrainingModule(torch.nn.Module):
+         return trainable_modules
+     
+     
+-    def trainable_param_names(self):
++    def trainable_param_names(self, is_fsdp=False):
+         trainable_param_names = list(filter(lambda named_param: named_param[1].requires_grad, self.named_parameters()))
+-        trainable_param_names = set([named_param[0] for named_param in trainable_param_names])
++        if is_fsdp:
++            trainable_param_names = set([named_param[0].replace('._fsdp_wrapped_module','').replace('._checkpoint_wrapped_module','') for named_param in trainable_param_names])
++        else:
++            trainable_param_names = set([named_param[0] for named_param in trainable_param_names])
+         return trainable_param_names
+     
+     
+@@ -51,14 +72,16 @@ class DiffusionTrainingModule(torch.nn.Module):
+         return new_state_dict
+ 
+ 
+-    def export_trainable_state_dict(self, state_dict, remove_prefix=None):
+-        trainable_param_names = self.trainable_param_names()
++    def export_trainable_state_dict(self, state_dict, is_fsdp, remove_prefix=None):
++        trainable_param_names = self.trainable_param_names(is_fsdp)
+         state_dict = {name: param for name, param in state_dict.items() if name in trainable_param_names}
+         if remove_prefix is not None:
+             state_dict_ = {}
+             for name, param in state_dict.items():
+                 if name.startswith(remove_prefix):
+                     name = name[len(remove_prefix):]
++                if is_fsdp:
++                    name = convert_param_names(name)
+                 state_dict_[name] = param
+             state_dict = state_dict_
+         return state_dict
+diff --git a/diffsynth/models/wan_video_dit.py b/diffsynth/models/wan_video_dit.py
+index 7386223..c1fca98 100644
+--- a/diffsynth/models/wan_video_dit.py
++++ b/diffsynth/models/wan_video_dit.py
+@@ -6,6 +6,12 @@ from typing import Tuple, Optional
+ from einops import rearrange
+ from .wan_video_camera_controller import SimpleAdapter
+ 
++try:
++    import torch_npu
++    NPU_AVAILABLE = True
++except ModuleNotFoundError:
++    NPU_AVAILABLE = False
++
+ try:
+     import flash_attn_interface
+     FLASH_ATTN_3_AVAILABLE = True
+@@ -26,7 +32,16 @@ except ModuleNotFoundError:
+     
+     
+ def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, compatibility_mode=False):
+-    if compatibility_mode:
++    if NPU_AVAILABLE:
++        q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
++        k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
++        v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
++        x = torch_npu.npu_fusion_attention(
++            q, k, v, head_num=num_heads, input_layout="BNSD",
++            scale=q.shape[-1] ** -0.5,
++        )[0]
++        x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
++    elif compatibility_mode:
+         q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
+         k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
+         v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
+@@ -93,7 +108,6 @@ def rope_apply(x, freqs, num_heads):
+     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+     x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+         x.shape[0], x.shape[1], x.shape[2], -1, 2))
+-    freqs = freqs.to(torch.complex64) if freqs.device == "npu" else freqs
+     x_out = torch.view_as_real(x_out * freqs).flatten(2)
+     return x_out.to(x.dtype)
+ 
+@@ -108,8 +122,7 @@ class RMSNorm(nn.Module):
+         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+ 
+     def forward(self, x):
+-        dtype = x.dtype
+-        return self.norm(x.float()).to(dtype) * self.weight
++        return torch_npu.npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
+ 
+ 
+ class AttentionModule(nn.Module):
+diff --git a/diffsynth/pipelines/wan_video.py b/diffsynth/pipelines/wan_video.py
+index edd6dff..3f29abf 100644
+--- a/diffsynth/pipelines/wan_video.py
++++ b/diffsynth/pipelines/wan_video.py
+@@ -1,4 +1,5 @@
+ import torch, types
++import os
+ import numpy as np
+ from PIL import Image
+ from einops import repeat
+@@ -10,6 +11,7 @@ from tqdm import tqdm
+ from typing import Optional
+ from typing_extensions import Literal
+ from transformers import Wav2Vec2Processor
++import torch.distributed as dist
+ 
+ from ..core.device.npu_compatible_device import get_device_type
+ from ..diffusion import FlowMatchScheduler
+@@ -28,6 +30,10 @@ from ..models.wan_video_mot import MotWanModel
+ from ..models.wav2vec import WanS2VAudioEncoder
+ from ..models.longcat_video_dit import LongCatVideoTransformer3DModel
+ 
++# from x_base.sequence_parallelism import ParallelManager, PadManager, gather_sequence, split_sequence
++from ascendx_video.base import ParallelManager, get_pad, set_pad, split_sequence, gather_sequence
++
++Parallel_mgr: Optional[ParallelManager] = None
+ 
+ class WanVideoPipeline(BasePipeline):
+ 
+@@ -82,8 +88,19 @@ class WanVideoPipeline(BasePipeline):
+         self.model_fn = model_fn_wan_video
+ 
+ 
+-    def enable_usp(self):
+-        from ..utils.xfuser import get_sequence_parallel_world_size, usp_attn_forward, usp_dit_forward
++    def enable_usp(self, sp_size, ulysses_size):
++        from ..utils.xfuser import usp_attn_forward, usp_dit_forward
++
++        # update cfg parallel
++        cp_size = 1
++        dp_size = dist.get_world_size() // sp_size
++        ring_degree = sp_size // ulysses_size
++
++        if sp_size != ring_degree * ulysses_size:
++            raise ValueError(f"sequence_parallel_size is not equal to ring_degree * ulysses_size, {sp_size} != {ring_degree} * {ulysses_size}")
++        
++        global Parallel_mgr
++        Parallel_mgr = ParallelManager(dp_size, cp_size, sp_size, ulysses_size, ring_degree)
+ 
+         for block in self.dit.blocks:
+             block.self_attn.forward = types.MethodType(usp_attn_forward, block.self_attn)
+@@ -92,8 +109,6 @@ class WanVideoPipeline(BasePipeline):
+             for block in self.dit2.blocks:
+                 block.self_attn.forward = types.MethodType(usp_attn_forward, block.self_attn)
+             self.dit2.forward = types.MethodType(usp_dit_forward, self.dit2)
+-        self.sp_size = get_sequence_parallel_world_size()
+-        self.use_unified_sequence_parallel = True
+ 
+ 
+     @staticmethod
+@@ -105,6 +120,8 @@ class WanVideoPipeline(BasePipeline):
+         audio_processor_config: ModelConfig = None,
+         redirect_common_files: bool = True,
+         use_usp: bool = False,
++        sp_size=8,
++        ulysses_size=8,
+         vram_limit: float = None,
+     ):
+         # Redirect model path
+@@ -124,12 +141,13 @@ class WanVideoPipeline(BasePipeline):
+                     model_config.origin_file_pattern = redirect_dict[model_config.origin_file_pattern][1]
+         
+         if use_usp:
+-            from ..utils.xfuser import initialize_usp
+-            initialize_usp(device)
+-            import torch.distributed as dist
+-            from ..core.device.npu_compatible_device import get_device_name
+-            if dist.is_available() and dist.is_initialized():
+-                device = get_device_name()
++            rank = int(os.getenv('RANK', 0))
++            local_rank = int(os.getenv('LOCAL_RANK', 0))
++            world_size = int(os.getenv('WORLD_SIZE', 1))
++            dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
++            torch.cuda.set_device(local_rank)
++            device = f"npu:{local_rank}"
++
+         # Initialize pipeline
+         pipe = WanVideoPipeline(device=device, torch_dtype=torch_dtype)
+         model_pool = pipe.download_and_load_models(model_configs, vram_limit)
+@@ -167,8 +185,7 @@ class WanVideoPipeline(BasePipeline):
+             pipe.audio_processor = Wav2Vec2Processor.from_pretrained(audio_processor_config.path)
+         
+         # Unified Sequence Parallel
+-        if use_usp: pipe.enable_usp()
+-        
++        if use_usp: pipe.enable_usp(sp_size=sp_size, ulysses_size=ulysses_size)
+         # VRAM Management
+         pipe.vram_management_enabled = pipe.check_vram_management_state()
+         return pipe
+@@ -1213,11 +1230,8 @@ def model_fn_wan_video(
+             use_unified_sequence_parallel=use_unified_sequence_parallel,
+         )
+ 
+-    if use_unified_sequence_parallel:
+-        import torch.distributed as dist
+-        from xfuser.core.distributed import (get_sequence_parallel_rank,
+-                                            get_sequence_parallel_world_size,
+-                                            get_sp_group)
++    # if Parallel_mgr and dist.is_initialized() and dist.get_world_size() > 1:
++    #     pad_manager = PadManager()
+ 
+     # Timestep
+     if dit.seperated_timestep and fuse_vae_embedding_in_latents:
+@@ -1226,10 +1240,9 @@ def model_fn_wan_video(
+             torch.ones((latents.shape[2] - 1, latents.shape[3] * latents.shape[4] // 4), dtype=latents.dtype, device=latents.device) * timestep
+         ]).flatten()
+         t = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, timestep).unsqueeze(0))
+-        if use_unified_sequence_parallel and dist.is_initialized() and dist.get_world_size() > 1:
+-            t_chunks = torch.chunk(t, get_sequence_parallel_world_size(), dim=1)
+-            t_chunks = [torch.nn.functional.pad(chunk, (0, 0, 0, t_chunks[0].shape[1]-chunk.shape[1]), value=0) for chunk in t_chunks]
+-            t = t_chunks[get_sequence_parallel_rank()]
++        if Parallel_mgr and dist.is_initialized() and dist.get_world_size() > 1:
++            set_pad("t_pad", t.shape[1], Parallel_mgr.sp_group)
++            t = split_sequence(t, Parallel_mgr.sp_group, dim=1, pad=get_pad("t_pad"))
+         t_mod = dit.time_projection(t).unflatten(2, (6, dit.dim))
+     else:
+         t = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, timestep))
+@@ -1274,9 +1287,9 @@ def model_fn_wan_video(
+         f += 1
+     
+     freqs = torch.cat([
+-        dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+-        dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+-        dit.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
++        dit.freqs[0][:f].view(f, 1, 1, -1).to(torch.complex64).expand(f, h, w, -1),
++        dit.freqs[1][:h].view(1, h, 1, -1).to(torch.complex64).expand(f, h, w, -1),
++        dit.freqs[2][:w].view(1, 1, w, -1).to(torch.complex64).expand(f, h, w, -1)
+     ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
+ 
+     # VAP 
+@@ -1312,12 +1325,9 @@ def model_fn_wan_video(
+         )
+     
+     # blocks
+-    if use_unified_sequence_parallel:
+-        if dist.is_initialized() and dist.get_world_size() > 1:
+-            chunks = torch.chunk(x, get_sequence_parallel_world_size(), dim=1)
+-            pad_shape = chunks[0].shape[1] - chunks[-1].shape[1]
+-            chunks = [torch.nn.functional.pad(chunk, (0, 0, 0, chunks[0].shape[1]-chunk.shape[1]), value=0) for chunk in chunks]
+-            x = chunks[get_sequence_parallel_rank()]
++    if Parallel_mgr and dist.is_initialized() and dist.get_world_size() > 1:
++        set_pad("pad", x.shape[1], Parallel_mgr.sp_group)
++        x = split_sequence(x, Parallel_mgr.sp_group, dim=1, pad=get_pad("pad"))
+     if tea_cache_update:
+         x = tea_cache.update(x)
+     else:
+@@ -1369,9 +1379,8 @@ def model_fn_wan_video(
+             # VACE
+             if vace_context is not None and block_id in vace.vace_layers_mapping:
+                 current_vace_hint = vace_hints[vace.vace_layers_mapping[block_id]]
+-                if use_unified_sequence_parallel and dist.is_initialized() and dist.get_world_size() > 1:
+-                    current_vace_hint = torch.chunk(current_vace_hint, get_sequence_parallel_world_size(), dim=1)[get_sequence_parallel_rank()]
+-                    current_vace_hint = torch.nn.functional.pad(current_vace_hint, (0, 0, 0, chunks[0].shape[1] - current_vace_hint.shape[1]), value=0)
++                if Parallel_mgr and dist.is_initialized() and dist.get_world_size() > 1:
++                    current_vace_hint = split_sequence(current_vace_hint, Parallel_mgr.sp_group, dim=1, pad=get_pad("pad"))
+                 x = x + current_vace_hint * vace_scale
+             
+             # Animate
+@@ -1381,10 +1390,8 @@ def model_fn_wan_video(
+             tea_cache.store(x)
+             
+     x = dit.head(x, t)
+-    if use_unified_sequence_parallel:
+-        if dist.is_initialized() and dist.get_world_size() > 1:
+-            x = get_sp_group().all_gather(x, dim=1)
+-            x = x[:, :-pad_shape] if pad_shape > 0 else x
++    if Parallel_mgr and dist.is_initialized() and dist.get_world_size() > 1:
++        x = gather_sequence(x, Parallel_mgr.sp_group, dim=1, pad=get_pad("pad"))
+     # Remove reference latents
+     if reference_latents is not None:
+         x = x[:, reference_latents.shape[1]:]
+diff --git a/diffsynth/utils/xfuser/__init__.py b/diffsynth/utils/xfuser/__init__.py
+index 13dd178..19c4d2a 100644
+--- a/diffsynth/utils/xfuser/__init__.py
++++ b/diffsynth/utils/xfuser/__init__.py
+@@ -1 +1 @@
+-from .xdit_context_parallel import usp_attn_forward, usp_dit_forward, get_sequence_parallel_world_size, initialize_usp
++from .xdit_context_parallel import usp_attn_forward, usp_dit_forward, initialize_usp
+diff --git a/diffsynth/utils/xfuser/xdit_context_parallel.py b/diffsynth/utils/xfuser/xdit_context_parallel.py
+index 21dc3b3..2fb6de9 100644
+--- a/diffsynth/utils/xfuser/xdit_context_parallel.py
++++ b/diffsynth/utils/xfuser/xdit_context_parallel.py
+@@ -1,10 +1,6 @@
+ import torch
+ from typing import Optional
+ from einops import rearrange
+-from xfuser.core.distributed import (get_sequence_parallel_rank,
+-                                     get_sequence_parallel_world_size,
+-                                     get_sp_group)
+-from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+ from ...core.device import parse_nccl_backend, parse_device_type
+ 
+ 
+@@ -34,23 +30,25 @@ def pad_freqs(original_tensor, target_len):
+         pad_size,
+         s1,
+         s2,
+-        dtype=original_tensor.dtype,
++        dtype=torch.float16,
+         device=original_tensor.device)
++    padding_tensor = padding_tensor.to(original_tensor.dtype)
+     padded_tensor = torch.cat([original_tensor, padding_tensor], dim=0)
+     return padded_tensor
+     
+ def rope_apply(x, freqs, num_heads):
++    from ...pipelines.wan_video import Parallel_mgr
++
+     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+     s_per_rank = x.shape[1]
+ 
+     x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+         x.shape[0], x.shape[1], x.shape[2], -1, 2))
+ 
+-    sp_size = get_sequence_parallel_world_size()
+-    sp_rank = get_sequence_parallel_rank()
++    sp_size = Parallel_mgr.sp_size
++    sp_rank = Parallel_mgr.sp_rank
+     freqs = pad_freqs(freqs, s_per_rank * sp_size)
+     freqs_rank = freqs[(sp_rank * s_per_rank):((sp_rank + 1) * s_per_rank), :, :]
+-    freqs_rank = freqs_rank.to(torch.complex64) if freqs_rank.device == "npu" else freqs_rank
+     x_out = torch.view_as_real(x_out * freqs_rank).flatten(2)
+     return x_out.to(x.dtype)
+ 
+@@ -129,18 +127,24 @@ def usp_attn_forward(self, x, freqs):
+ 
+     q = rope_apply(q, freqs, self.num_heads)
+     k = rope_apply(k, freqs, self.num_heads)
++
++    # =========yunchang==========
+     q = rearrange(q, "b s (n d) -> b s n d", n=self.num_heads)
+     k = rearrange(k, "b s (n d) -> b s n d", n=self.num_heads)
+     v = rearrange(v, "b s (n d) -> b s n d", n=self.num_heads)
+ 
+-    x = xFuserLongContextAttention()(
+-        None,
+-        query=q,
+-        key=k,
+-        value=v,
++    from yunchang import LongContextAttention
++    from yunchang.kernels import AttnType
++    x = LongContextAttention(attn_type = AttnType.NPU)(
++        q,
++        k,
++        v,
++        dropout_p = 0.0,
++        return_attn_probs=False,
++        softmax_scale = (q.shape[-1]) ** -0.5,
++        layout="BSND"
+     )
+-    x = x.flatten(2)
+ 
+-    del q, k, v
+-    getattr(torch, parse_device_type(x.device)).empty_cache()
+-    return self.o(x)
+\ No newline at end of file
++    x = x.flatten(2)
++    x = self.o(x)
++    return x
+\ No newline at end of file
+diff --git a/examples/wanvideo/model_training/train.py b/examples/wanvideo/model_training/train.py
+index 4973438..55528bd 100644
+--- a/examples/wanvideo/model_training/train.py
++++ b/examples/wanvideo/model_training/train.py
+@@ -1,4 +1,6 @@
+ import torch, os, argparse, accelerate, warnings
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
+ from diffsynth.core import UnifiedDataset
+ from diffsynth.core.data.operators import LoadVideo, LoadAudio, ImageCropAndResize, ToAbsolutePath
+ from diffsynth.pipelines.wan_video import WanVideoPipeline, ModelConfig
+@@ -23,6 +25,9 @@ class WanTrainingModule(DiffusionTrainingModule):
+         task="sft",
+         max_timestep_boundary=1.0,
+         min_timestep_boundary=0.0,
++        use_usp=False,
++        sp_size=8,
++        ulysses_size=8,
+     ):
+         super().__init__()
+         # Warning
+@@ -33,8 +38,8 @@ class WanTrainingModule(DiffusionTrainingModule):
+         # Load models
+         model_configs = self.parse_model_configs(model_paths, model_id_with_origin_paths, fp8_models=fp8_models, offload_models=offload_models, device=device)
+         tokenizer_config = ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/") if tokenizer_path is None else ModelConfig(tokenizer_path)
+-        audio_processor_config = ModelConfig(model_id="Wan-AI/Wan2.2-S2V-14B", origin_file_pattern="wav2vec2-large-xlsr-53-english/") if audio_processor_path is None else ModelConfig(audio_processor_path)
+-        self.pipe = WanVideoPipeline.from_pretrained(torch_dtype=torch.bfloat16, device=device, model_configs=model_configs, tokenizer_config=tokenizer_config, audio_processor_config=audio_processor_config)
++        audio_processor_config = None if audio_processor_path is None else ModelConfig(audio_processor_path)
++        self.pipe = WanVideoPipeline.from_pretrained(torch_dtype=torch.bfloat16, device=device, model_configs=model_configs, tokenizer_config=tokenizer_config, redirect_common_files=False, audio_processor_config=audio_processor_config, use_usp=use_usp, sp_size=sp_size, ulysses_size=ulysses_size)
+         self.pipe = self.split_pipeline_units(task, self.pipe, trainable_models, lora_base_model)
+         
+         # Training mode
+@@ -46,6 +51,7 @@ class WanTrainingModule(DiffusionTrainingModule):
+         )
+         
+         # Store other configs
++        self.use_usp = use_usp
+         self.use_gradient_checkpointing = use_gradient_checkpointing
+         self.use_gradient_checkpointing_offload = use_gradient_checkpointing_offload
+         self.extra_inputs = extra_inputs.split(",") if extra_inputs is not None else []
+@@ -54,8 +60,8 @@ class WanTrainingModule(DiffusionTrainingModule):
+         self.task_to_loss = {
+             "sft:data_process": lambda pipe, *args: args,
+             "direct_distill:data_process": lambda pipe, *args: args,
+-            "sft": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi),
+-            "sft:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi),
++            "sft": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, self.use_usp, **inputs_shared, **inputs_posi),
++            "sft:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, self.use_usp, **inputs_shared, **inputs_posi),
+             "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
+             "direct_distill:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
+         }
+@@ -104,6 +110,11 @@ class WanTrainingModule(DiffusionTrainingModule):
+         inputs = self.transfer_data_to_device(inputs, self.pipe.device, self.pipe.torch_dtype)
+         for unit in self.pipe.units:
+             inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
++        if self.task.endswith(":train"):
++            inputs[0]['use_gradient_checkpointing'] = self.use_gradient_checkpointing
++            inputs[0]['use_gradient_checkpointing_offload'] = self.use_gradient_checkpointing_offload
++            inputs[0]['max_timestep_boundary'] = self.max_timestep_boundary
++            inputs[0]['min_timestep_boundary'] = self.min_timestep_boundary            
+         loss = self.task_to_loss[self.task](self.pipe, *inputs)
+         return loss
+ 
+@@ -121,12 +132,10 @@ def wan_parser():
+ 
+ 
+ if __name__ == "__main__":
++    torch.npu.config.allow_internal_format = False
++    torch.npu.set_compile_mode(jit_compile=False)
+     parser = wan_parser()
+     args = parser.parse_args()
+-    accelerator = accelerate.Accelerator(
+-        gradient_accumulation_steps=args.gradient_accumulation_steps,
+-        kwargs_handlers=[accelerate.DistributedDataParallelKwargs(find_unused_parameters=args.find_unused_parameters)],
+-    )
+     dataset = UnifiedDataset(
+         base_path=args.dataset_base_path,
+         metadata_path=args.dataset_metadata_path,
+@@ -169,10 +178,24 @@ if __name__ == "__main__":
+         device="cpu" if args.initialize_model_on_cpu else accelerator.device,
+         max_timestep_boundary=args.max_timestep_boundary,
+         min_timestep_boundary=args.min_timestep_boundary,
++        use_usp=args.use_usp,
++        sp_size=args.sp_size,
++        ulysses_size=args.ulysses_size,
++    )
++
++    accelerator = accelerate.Accelerator(
++        gradient_accumulation_steps=args.gradient_accumulation_steps,
++        kwargs_handlers=[accelerate.DistributedDataParallelKwargs(find_unused_parameters=args.find_unused_parameters)],
+     )
++
++    if args.convert_state_dict:
++        convert_state_dict_type = "lora" if args.lora_base_model else "sft"
++    else:
++        convert_state_dict_type = None
+     model_logger = ModelLogger(
+         args.output_path,
+         remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
++        state_dict_converter=get_state_dict_converter(convert_state_dict_type)
+     )
+     launcher_map = {
+         "sft:data_process": launch_data_process_task,
+diff --git a/pyproject.toml b/pyproject.toml
+index 059e21d..82e776a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -23,8 +23,10 @@ dependencies = [
+     "ftfy",
+     "pandas",
+     "accelerate",
+-    "peft",
++    "peft==0.17.0",
+     "datasets",
++    "deepspeed==0.14.5",
++    "diffusers",
+ ]
+ classifiers = [
+     "Programming Language :: Python :: 3",
