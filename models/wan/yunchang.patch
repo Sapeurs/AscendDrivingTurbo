@@ -1,0 +1,501 @@
+diff --git a/yunchang/hybrid/attn_layer.py b/yunchang/hybrid/attn_layer.py
+index 0cd88f7..cfa3e51 100644
+--- a/yunchang/hybrid/attn_layer.py
++++ b/yunchang/hybrid/attn_layer.py
+@@ -67,6 +67,7 @@ class LongContextAttention(torch.nn.Module):
+         alibi_slopes=None,
+         deterministic=False,
+         return_attn_probs=False,
++        layout=None,
+         *args: Any,
+     ) -> Tensor:
+         """forward
+@@ -118,6 +119,7 @@ class LongContextAttention(torch.nn.Module):
+                 self.ulysses_pg, value, self.scatter_idx, self.gather_idx, self.use_sync
+             )
+             
++            head_num = query_layer.shape[-2]
+             out = self.ring_attn_fn(
+                 query_layer,
+                 key_layer,
+@@ -133,6 +135,8 @@ class LongContextAttention(torch.nn.Module):
+                 group=self.ring_pg,
+                 attn_type=self.attn_type,
+                 attn_processor=self.attn_processor,
++                layout=layout,
++                head_num=head_num,
+             )
+ 
+         if type(out) == tuple:
+diff --git a/yunchang/kernels/__init__.py b/yunchang/kernels/__init__.py
+index 80f7a4e..c32e259 100644
+--- a/yunchang/kernels/__init__.py
++++ b/yunchang/kernels/__init__.py
+@@ -33,8 +33,7 @@ if HAS_SPARSE_SAGE_ATTENTION:
+     from spas_sage_attn.autotune import SparseAttentionMeansim
+ 
+ if HAS_NPU:
+-    from torch_npu import npu_fused_infer_attention_score
+-
++    from torch_npu import npu_fused_infer_attention_score, npu_fusion_attention_grad, npu_fusion_attention
+ 
+ class AttnType(Enum):
+     AITER = "aiter"
+@@ -249,7 +248,12 @@ def select_flash_attn_impl(
+         if not HAS_NPU:
+             raise ImportError("torch_npu is not available!")
+         else:
+-            return npu_fused_infer_attention_score
++            if stage == "fwd-only":
++                return npu_fusion_attention
++            elif stage == "bwd-only":
++                return npu_fusion_attention_grad
++            elif stage == "fwd-bwd":
++                return npu_fusion_attention
+             
+     elif attn_processor is not None:
+         return attn_processor
+diff --git a/yunchang/kernels/attention.py b/yunchang/kernels/attention.py
+index e0f15bc..51cca39 100644
+--- a/yunchang/kernels/attention.py
++++ b/yunchang/kernels/attention.py
+@@ -364,17 +364,3 @@ def flashinfer_attn_backbward(
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     raise RuntimeError("Not implemented backward for AttnType.FLASHINFER")
+ 
+-def npu_attn_forward(q, k, v, 
+-        softmax_scale = None, 
+-        layout = "BSND"
+-        ):
+-    assert HAS_NPU, "torch_npu is not avaliable"
+-    softmax_scale = q.shape[-1] ** (-0.5)
+-    block_out, block_lse = torch_npu.npu_fused_infer_attention_score(q, k, v, 
+-                                                num_heads = q.shape[-2], 
+-                                                input_layout = layout,  
+-                                                scale = softmax_scale, 
+-                                                softmax_lse_flag = True,
+-                                                pre_tokens=65535, 
+-                                                next_tokens=65535)
+-    return block_out, block_lse.squeeze(dim=-1)
+\ No newline at end of file
+diff --git a/yunchang/ring/ring_flash_attn.py b/yunchang/ring/ring_flash_attn.py
+index d4c74e3..c9565bd 100644
+--- a/yunchang/ring/ring_flash_attn.py
++++ b/yunchang/ring/ring_flash_attn.py
+@@ -3,7 +3,40 @@ import torch.distributed as dist
+ # from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
+ from .utils import RingComm, update_out_and_lse
+ from yunchang.kernels import select_flash_attn_impl, AttnType
++import math
++from typing import Any
++from typing import Optional, Tuple
++from einops import rearrange
++from mindspeed.ops.npu_ring_attention_update import npu_ring_attention_update
+ 
++def npu_update_out_and_lse(
++    out: Optional[torch.Tensor],
++    block_out: Optional[torch.Tensor],
++    layout = "SBH",
++    slice_= None,
++
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    if out is None :
++        if slice_ is not None:
++            raise RuntimeError("first update_out_and_lse should not pass slice_ args")
++        return block_out
++    # elif slice_ is not None:
++    #     print("is to do")
++        # slice_out, slice_lse = out[slice_], lse[slice_]
++        # slice_out, slice_lse = _update_out_and_lse(
++        #     slice_out, slice_lse, block_out, block_lse
++        # )
++        # out[slice_], lse[slice_] = slice_out, slice_lse
++    else:
++        attn_out = out[0]
++        softmax_max = out[1]
++        softmax_sum = out[2]
++        curr_attn_out = block_out[0]
++        curr_softmax_max = block_out[1]
++        curr_softmax_sum = block_out[2]
++        attn_out_updated, softmax_max_updated, softmax_sum_updated = npu_ring_attention_update(attn_out, softmax_max, softmax_sum,
++                                                                        curr_attn_out, curr_softmax_max,curr_softmax_sum)
++    return [attn_out_updated,softmax_max_updated, softmax_sum_updated]
+ def ring_flash_attn_forward(
+     process_group,
+     q: torch.Tensor,
+@@ -16,8 +49,10 @@ def ring_flash_attn_forward(
+     softcap=0.0,
+     alibi_slopes=None,
+     deterministic=False,
+-    attn_type: AttnType = AttnType.FA,
++    attn_type: AttnType = AttnType.NPU,
+     attn_processor=None,
++    layout=None,
++    head_num=None
+ ):
+     comm = RingComm(process_group)
+ 
+@@ -34,20 +69,34 @@ def ring_flash_attn_forward(
+ 
+         if not causal or step <= comm.rank:
+             fn = select_flash_attn_impl(attn_type, stage="fwd-only", attn_processor=attn_processor)
+-            block_out, block_lse = fn(
+-                q,
+-                k,
+-                v,
+-                dropout_p=dropout_p,
+-                softmax_scale=softmax_scale,
+-                causal=causal and step == 0,
+-                window_size=window_size,
+-                softcap=softcap,
+-                alibi_slopes=alibi_slopes,
+-                return_softmax=True and dropout_p > 0,
+-            )
++            if attn_type == AttnType.NPU:
++                block_out = fn(
++                    q,
++                    k,
++                    v,
++                    head_num = head_num,
++                    input_layout = layout,
++                    scale = softmax_scale,
++                )
++            else:
++                block_out, block_lse = fn(
++                    q,
++                    k,
++                    v,
++                    dropout_p=dropout_p,
++                    softmax_scale=softmax_scale,
++                    causal=causal and step == 0,
++                    window_size=window_size,
++                    softcap=softcap,
++                    alibi_slopes=alibi_slopes,
++                    return_softmax=True and dropout_p > 0,
++                )
+             if attn_type == AttnType.SPARSE_SAGE:
+                 out, lse = block_out, block_lse
++            #ring attention 保存softmax_max 和softmax_sum 两个参数来代替softmax_lse
++            if attn_type == AttnType.NPU:
++                block_out = rearrange(block_out[0], 'b s n d -> s b (n d)', n=head_num).contiguous(), block_out[1], block_out[2], block_out[3], block_out[4], block_out[5], block_out[6]
++                out = npu_update_out_and_lse(out, block_out)
+             else:
+                 out, lse = update_out_and_lse(out, lse, block_out, block_lse)
+ 
+@@ -56,7 +105,8 @@ def ring_flash_attn_forward(
+             k = next_k
+             v = next_v
+ 
+-    out = out.to(q.dtype)
++    if attn_type == AttnType.NPU:
++        return out
+     if attn_type != AttnType.SPARSE_SAGE:
+         lse = lse.squeeze(dim=-1).transpose(1, 2)
+     return out, lse
+@@ -78,6 +128,10 @@ def ring_flash_attn_backward(
+     alibi_slopes=None,
+     deterministic=False,
+     attn_type: AttnType = AttnType.FA,
++    softmax_max=None,
++    softmax_sum=None,
++    layout=None,
++    head_num=None,
+ ):
+     kv_comm = RingComm(process_group)
+     d_kv_comm = RingComm(process_group)
+@@ -98,27 +152,52 @@ def ring_flash_attn_backward(
+             kv_comm.commit()
+         if step <= kv_comm.rank or not causal:
+             bwd_causal = causal and step == 0
+-            fn = select_flash_attn_impl(attn_type, stage="bwd-only")
+-            fn(
+-                dout,
+-                q,
+-                k,
+-                v,
+-                out,
+-                softmax_lse,
+-                block_dq_buffer,
+-                block_dk_buffer,
+-                block_dv_buffer,
+-                dropout_p,
+-                softmax_scale,
+-                bwd_causal,
+-                window_size,
+-                softcap,
+-                alibi_slopes,
+-                deterministic,
+-                rng_state=None,
+-            )
+-
++            if attn_type == AttnType.NPU:
++                attn_out = out
++                pre_tockens_value = k.shape[1]
++                fn = select_flash_attn_impl(attn_type, stage="bwd-only")
++                attn_grad_outs = fn(
++                    q,
++                    k,
++                    v,
++                    dout,
++                    head_num,
++                    layout,
++                    pse=None,
++                    padding_mask=None,
++                    atten_mask=None,
++                    softmax_max=softmax_max,
++                    softmax_sum=softmax_sum,
++                    attention_in=attn_out,
++                    scale_value=softmax_scale,
++                    pre_tockens=pre_tockens_value,
++                    next_tockens=pre_tockens_value,
++                    sparse_mode=1,
++                )
++                block_dq_buffer = attn_grad_outs[0]
++                block_dk_buffer = attn_grad_outs[1]
++                block_dv_buffer = attn_grad_outs[2]
++            else:
++                fn = select_flash_attn_impl(attn_type, stage="bwd-only")
++                fn(
++                    dout,
++                    q,
++                    k,
++                    v,
++                    out,
++                    softmax_lse,
++                    block_dq_buffer,
++                    block_dk_buffer,
++                    block_dv_buffer,
++                    dropout_p,
++                    softmax_scale,
++                    bwd_causal,
++                    window_size,
++                    softcap,
++                    alibi_slopes,
++                    deterministic,
++                    rng_state=None,
++                )
+             if dq is None:
+                 dq = block_dq_buffer.to(torch.float32)
+                 dk = block_dk_buffer.to(torch.float32)
+@@ -165,6 +244,8 @@ class RingFlashAttnFunc(torch.autograd.Function):
+         group,
+         attn_type,
+         attn_processor,
++        layout=None,
++        head_num=None,
+     ):
+         if softmax_scale is None:
+             softmax_scale = q.shape[-1] ** (-0.5)
+@@ -172,56 +253,125 @@ class RingFlashAttnFunc(torch.autograd.Function):
+         assert alibi_slopes is None
+         k = k.contiguous()
+         v = v.contiguous()
+-        out, softmax_lse = ring_flash_attn_forward(
+-            group,
+-            q,
+-            k,
+-            v,
+-            softmax_scale=softmax_scale,
+-            dropout_p=dropout_p,
+-            causal=causal,
+-            window_size=window_size,
+-            softcap=softcap,
+-            alibi_slopes=alibi_slopes,
+-            deterministic=False,
+-            attn_type=attn_type,
+-            attn_processor=attn_processor,
+-        )
+-        # this should be out_padded
+-        ctx.save_for_backward(q, k, v, out, softmax_lse)
+-        ctx.dropout_p = dropout_p
+-        ctx.softmax_scale = softmax_scale
+-        ctx.causal = causal
+-        ctx.window_size = window_size
+-        ctx.softcap = softcap
+-        ctx.alibi_slopes = alibi_slopes
+-        ctx.deterministic = deterministic
+-        ctx.group = group
+-        ctx.attn_type = attn_type
+-        ctx.attn_processor = attn_processor
+-        return out if not return_softmax else (out, softmax_lse, None)
++        if attn_type == AttnType.NPU:
++            #out shape is:  sbh:attn_out_updated, bnsd:softmax_max_updated, softmax_sum_updated
++            out = ring_flash_attn_forward(
++                group,
++                q,
++                k,
++                v,
++                softmax_scale=softmax_scale,
++                dropout_p=dropout_p,
++                causal=causal,
++                window_size=window_size,
++                softcap=softcap,
++                alibi_slopes=alibi_slopes,
++                deterministic=False,
++                attn_type=attn_type,
++                attn_processor=attn_processor,
++                layout=layout,
++                head_num=head_num,
++                )
++
++            if layout=="BSND":
++                out = rearrange(out[0], 's b (n d)-> b s n d', n = head_num).contiguous(), out[1], out[2]
++            attn_out = out[0]
++            softmax_max = out[1]
++            softmax_sum = out[2]
++
++            ctx.save_for_backward(q, k, v, attn_out,softmax_max,softmax_sum)
++            ctx.dropout_p = dropout_p
++            ctx.softmax_scale = softmax_scale
++            ctx.causal = causal
++            ctx.window_size = window_size
++            ctx.softcap = softcap
++            ctx.alibi_slopes = alibi_slopes
++            ctx.deterministic = deterministic
++            ctx.group = group
++            ctx.attn_type = attn_type
++            ctx.attn_processor = attn_processor
++            ctx.layout = layout
++            ctx.head_num = head_num
++            # out = rearrange(out[0], 's b (n d)-> b s n d',n = n).contiguous(), out[1], out[2]
++
++            return out
++        else:
++            out, softmax_lse = ring_flash_attn_forward(
++                group,
++                q,
++                k,
++                v,
++                softmax_scale=softmax_scale,
++                dropout_p=dropout_p,
++                causal=causal,
++                window_size=window_size,
++                softcap=softcap,
++                alibi_slopes=alibi_slopes,
++                deterministic=False,
++                attn_type=attn_type,
++                attn_processor=attn_processor,
++            )
++            # this should be out_padded
++            ctx.save_for_backward(q, k, v, out, softmax_lse)
++            ctx.dropout_p = dropout_p
++            ctx.softmax_scale = softmax_scale
++            ctx.causal = causal
++            ctx.window_size = window_size
++            ctx.softcap = softcap
++            ctx.alibi_slopes = alibi_slopes
++            ctx.deterministic = deterministic
++            ctx.group = group
++            ctx.attn_type = attn_type
++            ctx.attn_processor = attn_processor
++            return out if not return_softmax else (out, softmax_lse, None)
+ 
+     @staticmethod
+     def backward(ctx, dout, *args):
+-        q, k, v, out, softmax_lse = ctx.saved_tensors
+-        dq, dk, dv = ring_flash_attn_backward(
+-            ctx.group,
+-            dout,
+-            q,
+-            k,
+-            v,
+-            out,
+-            softmax_lse,
+-            softmax_scale=ctx.softmax_scale,
+-            dropout_p=ctx.dropout_p,
+-            causal=ctx.causal,
+-            window_size=ctx.window_size,
+-            softcap=ctx.softcap,
+-            alibi_slopes=ctx.alibi_slopes,
+-            deterministic=ctx.deterministic,
+-            attn_type=ctx.attn_type,
+-        )
+-        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
++        if ctx.attn_type ==AttnType.NPU:
++            q, k, v, out, softmax_max, softmax_sum = ctx.saved_tensors
++
++            dq, dk, dv = ring_flash_attn_backward(
++                ctx.group,
++                dout,
++                q,
++                k,
++                v,
++                out,
++                softmax_max=softmax_max,
++                softmax_sum=softmax_sum,
++                softmax_lse=None,
++                softmax_scale=ctx.softmax_scale,
++                dropout_p=ctx.dropout_p,
++                causal=ctx.causal,
++                window_size=ctx.window_size,
++                softcap=ctx.softcap,
++                alibi_slopes=ctx.alibi_slopes,
++                deterministic=ctx.deterministic,
++                attn_type=ctx.attn_type,
++                layout=ctx.layout,
++                head_num=ctx.head_num,
++                )
++            return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None,None,None
++        else:
++            q, k, v, out, softmax_lse = ctx.saved_tensors
++            dq, dk, dv = ring_flash_attn_backward(
++                ctx.group,
++                dout,
++                q,
++                k,
++                v,
++                out,
++                softmax_lse,
++                softmax_scale=ctx.softmax_scale,
++                dropout_p=ctx.dropout_p,
++                causal=ctx.causal,
++                window_size=ctx.window_size,
++                softcap=ctx.softcap,
++                alibi_slopes=ctx.alibi_slopes,
++                deterministic=ctx.deterministic,
++                attn_type=ctx.attn_type,
++            )
++            return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
+ 
+ 
+ def ring_flash_attn_qkvpacked_func(
+@@ -300,6 +450,8 @@ def ring_flash_attn_func(
+     group=None,
+     attn_type: AttnType = AttnType.FA,
+     attn_processor=None,
++    layout=None,
++    head_num=None,
+ ):
+     return RingFlashAttnFunc.apply(
+         q,
+@@ -316,4 +468,6 @@ def ring_flash_attn_func(
+         group,
+         attn_type,
+         attn_processor,
+-    )
++        layout,
++        head_num,
++    )
+\ No newline at end of file
+diff --git a/yunchang/ring/utils.py b/yunchang/ring/utils.py
+index f8fc446..1c410c9 100644
+--- a/yunchang/ring/utils.py
++++ b/yunchang/ring/utils.py
+@@ -15,7 +15,6 @@ def _update_out_and_lse(
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     
+     block_out = block_out.to(torch.float32)
+-    block_lse = block_lse.transpose(-2, -1).unsqueeze(dim=-1)
+ 
+     # new_lse = lse + torch.log(1 + torch.exp(block_lse - lse))
+     # torch.exp(lse - new_lse) * out + torch.exp(block_lse - new_lse) * block_out
+@@ -38,7 +37,8 @@ def update_out_and_lse(
+         if slice_ is not None:
+             raise RuntimeError("first update_out_and_lse should not pass slice_ args")
+         out = block_out.to(torch.float32)
+-        lse = block_lse.transpose(-2, -1).unsqueeze(dim=-1)
++        # lse = block_lse.transpose(-2, -1).unsqueeze(dim=-1)
++        lse = block_lse.squeeze(dim=-1).transpose(-2, -1).unsqueeze(dim=-1)
+     elif slice_ is not None:
+         slice_out, slice_lse = out[slice_], lse[slice_]
+         slice_out, slice_lse = _update_out_and_lse(
