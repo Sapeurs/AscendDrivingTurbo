@@ -1,0 +1,40 @@
+{
+  "description": "热词配置模板(开源版)。填入你自己的品牌/车型/术语后使用。所有字段可选, 缺省用代码内默认值。",
+  "corrections": [
+    {"wrong": "示例误识别词", "right": "正确词"},
+    {"wrong": "示例词2", "right": "正确词2", "context": true}
+  ],
+  "tts_keywords": [
+    "前方", "红绿灯", "直行", "右转", "左转", "限速", "车道",
+    "导航", "安全带", "公里", "减速", "到达", "目的地"
+  ],
+  "voice_assistant_patterns": [
+    "请通过", "已为您", "正在为您", "请说出", "请问需要"
+  ],
+  "music_patterns": [
+    "lonely", "baby", "music", "yeah"
+  ],
+  "context_vocab": ["汽车", "车", "试驾", "销售"],
+  "hotwords": {
+    "品牌与车型": {"示例品牌": 10, "示例车型": 5},
+    "驾驶操作": {"刹车": 10, "方向盘": 5, "启动": 3},
+    "销售与购车": {"试驾": 5, "增购": 3, "门店": 2}
+  },
+  "qwen3_prompt": {
+    "preamble": "请准确转写听到的语音，只转写实际出现的语音内容。",
+    "scenario": "这是汽车销售试驾录音",
+    "voice_assistant": "语音助手名称由配置指定。",
+    "tech_label": "领域术语包括",
+    "competitor_label": "竞品有",
+    "location_label": "地点在",
+    "prompt_categories": ["品牌与车型", "地域", "竞品对比", "语音交互", "销售与购车"],
+    "brand_skip": [],
+    "tech_skip": [],
+    "fingerprints": ["领域术语包括", "语音助手", "请准确转写"]
+  },
+  "thresholds": {
+    "tts_max_chars": 40,
+    "music_max_chars": 25,
+    "music_min_vol_db": -30
+  }
+}
