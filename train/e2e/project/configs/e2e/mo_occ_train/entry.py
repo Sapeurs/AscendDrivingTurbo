@@ -74,7 +74,7 @@ test_evaluator = val_evaluator
 
 optim_wrapper = dict(
     type='OptimWrapper',
-    optimizer=dict(type='AdamW', lr=2e-4, weight_decay=0.01),
+    optimizer=dict(type='AdamW', lr=2e-4, weight_decay=0.01, fused=True),  # fused=True 提升 CUDA 训练性能
     clip_grad=dict(max_norm=35, norm_type=2),
 )
 
