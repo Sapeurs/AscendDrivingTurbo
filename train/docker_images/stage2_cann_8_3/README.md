@@ -33,7 +33,7 @@ git clone --branch v2.2.0 https://github.com/open-mmlab/mmcv.git
 #### DrivingSDK 准备
 
 ```bash
-git clone https://gitcode.com/Ascend/DrivingSDK.git
+git clone --branch v7.3.0 https://gitcode.com/Ascend/DrivingSDK.git
 ```
 
 #### mx-driving-cloud 准备
