@@ -1,7 +1,9 @@
 # E2E 训练框架规格说明
 
-## ADDED Requirements
+## Purpose
 
+端到端自动驾驶模型训练框架基于 MMEngine 构建，支持模块化组合 BEV、PV 和 LiDAR 任务。不同 Task 之间可以共享底层模块（如 Image Backbone、BEV Encoder），通过分层配置目录结构和多任务调度机制，实现高效的端到端模型训练。
+## Requirements
 ### Requirement: 分层配置目录结构
 框架 MUST 提供分层配置目录结构，包含 `feat/`（特征生成）、`head/`（任务头）、`task/`（任务组合）、`dataloader/`（数据加载器）和 `e2e/`（最终训练总配置）。`e2e/` 目录下每个训练配置一个子目录，包含 `model.py`（模型配置）和 `entry.py`（训练入口配置）。配置文件 MUST 支持通过 `_base_` 进行继承以及组件的自由组合。**框架 MUST 不再提供根级别的 `configs/model.py`，所有模型配置必须放在 `configs/e2e/<训练配置>/model.py` 中。**
 
@@ -246,7 +248,32 @@
 - **WHEN** LiDARLandHead 计算损失
 - **THEN** 框架 MUST 计算 CrossEntropy 分类损失 + SmoothL1 回归损失
 
-## MODIFIED Requirements
+### Requirement: 分布式训练启动脚本环境变量配置
+启动脚本 MUST 自动设置以下环境变量以提升模型运行时的性能和稳定性：
+
+#### 性能优化环境变量
+- `ACLNN_CACHE_LIMIT=100000`：ACLNN 缓存限制
+- `ASCEND_ENHANCE_ENABLE=1`：启用昇腾增强功能
+- `TASK_QUEUE_ENABLE=2`：启用任务队列
+- `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`：NPU 内存分配配置
+
+#### 稳定性提升环境变量
+- `MULTI_STREAM_MEMORY_REUSE=1`：启用多流内存复用
+- `HCCL_EXEC_TIMEOUT=7200`：执行超时 7200 秒
+- `HCCL_CONNECT_TIMEOUT=7200`：连接超时 7200 秒
+- `HCCL_RDMA_TIMEOUT=20`：RDMA 超时 20 秒
+- `HCCL_RDMA_RETRY_CNT=7`：RDMA 重试次数 7 次
+- `HCCL_RDMA_TC=132`：RDMA TC 配置
+- `HCCL_RDMA_SL=4`：RDMA SL 配置
+- `HCCL_IF_BASE_PORT=64001`：HCCL 基础端口
+
+#### Scenario: 大规模模型训练
+- **WHEN** 执行大规模分布式模型训练
+- **THEN** 性能优化环境变量 MUST 提升内存利用效率和算子执行效率
+
+#### Scenario: 长时间训练稳定性
+- **WHEN** 训练持续时间较长（超过 2 小时）
+- **THEN** 稳定性提升环境变量 MUST 确保通信不会因超时而中断
 
 ### Requirement: 数据预处理器
 数据预处理器 MUST 处理批处理、归一化以及针对相机图像、点云和其他传感器数据的模态特定预处理。
@@ -255,6 +282,3 @@
 - **WHEN** 批次同时包含图像和点云
 - **THEN** 预处理器 MUST 对图像进行归一化并对点云进行体素化/堆叠
 
-## REMOVED Requirements
-
-N/A - 这是一个新框架，没有需要移除的先前需求。
