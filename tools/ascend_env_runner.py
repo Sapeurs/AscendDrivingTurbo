@@ -1,0 +1,481 @@
+#!/usr/bin/python
+# -*- coding:utf-8 -*-
+"""
+ascend_env_runner.py - 昇腾 NPU 训练环境变量优化工具执行器
+
+功能：
+    - list       列出所有已登记环境变量及元数据（分类/默认值/取值范围/说明）
+    - profiles   列出所有场景预设及说明
+    - diagnose   诊断当前环境变量配置（对比场景预设或全量健康检查）
+    - dump       将场景预设导出为可被 source 的 shell 脚本
+    - apply      应用场景预设环境变量到当前进程（并生成 source 脚本）
+    - diff       检测同一变量在不同场景预设间的取值不一致
+
+使用方式：
+    python ascend_env_runner.py list
+    python ascend_env_runner.py profiles
+    python ascend_env_runner.py diagnose [profile]
+    python ascend_env_runner.py dump <profile> [-o output.sh]
+    python ascend_env_runner.py apply <profile> [-o output.sh]
+    python ascend_env_runner.py diff
+
+依赖：
+    本文件需要同目录下的 ascend_env_core.py 模块。
+"""
+
+import os
+import sys
+import argparse
+from datetime import datetime
+from typing import List, Dict, Optional
+
+# 导入核心模块
+from ascend_env_core import (
+    log_message,
+    ENV_REGISTRY,
+    SCENE_PROFILES,
+    STATE_SYMBOL,
+    STATE_ERROR,
+    STATE_WARN,
+    STATE_UNSET,
+    STATE_OK,
+    STATE_INFO,
+    get_profile,
+    collect_actual_envs,
+    diagnose_against_profile,
+    diagnose_all_registered,
+    render_source_script,
+    detect_inconsistencies,
+    ProfileNotFoundError,
+    CAT_PERF, CAT_MEM, CAT_HCCL, CAT_RDMA, CAT_DEVICE, CAT_DIST,
+)
+
+# ==============
+# 全局配置
+# ==============
+DEFAULT_DUMP_DIR = "./ascend_env_scripts"   # dump/apply 默认输出目录
+
+# 分类中文标题
+CATEGORY_TITLES = {
+    CAT_PERF: "性能优化",
+    CAT_MEM: "内存管理",
+    CAT_HCCL: "HCCL 通信",
+    CAT_RDMA: "RDMA 通信",
+    CAT_DEVICE: "设备控制",
+    CAT_DIST: "分布式基础",
+    "unknown": "其他",
+}
+
+
+def _print_separator(title: str = "", char: str = "=", width: int = 70) -> None:
+    """打印分隔线，可带标题"""
+    if title:
+        pad = max(0, width - len(title) - 2)
+        left = pad // 2
+        right = pad - left
+        print(f"{char * left} {title} {char * right}")
+    else:
+        print(char * width)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    """
+    列出所有已登记环境变量及元数据
+
+    输出按分类分组，展示：环境变量名、默认值、取值范围/枚举、说明
+    """
+    _print_separator("昇腾环境变量登记表")
+    print(f"共 {len(ENV_REGISTRY)} 项，按分类分组展示")
+    print()
+
+    # 按分类分组
+    by_category: Dict[str, List[str]] = {}
+    for key, meta in ENV_REGISTRY.items():
+        cat = meta.get("category", "unknown")
+        by_category.setdefault(cat, []).append(key)
+
+    cat_order = [CAT_PERF, CAT_MEM, CAT_HCCL, CAT_RDMA, CAT_DEVICE, CAT_DIST, "unknown"]
+    for cat in cat_order:
+        keys = by_category.get(cat, [])
+        if not keys:
+            continue
+        _print_separator(f"{CATEGORY_TITLES.get(cat, cat)}（{len(keys)} 项）", char="-")
+        for key in keys:
+            meta = ENV_REGISTRY[key]
+            default = meta.get("default", "(无)")
+            allowed = meta.get("allowed_values")
+            value_range = meta.get("value_range")
+            fmt = meta.get("required_format")
+
+            if allowed is not None:
+                constraint = f"枚举: {allowed}"
+            elif value_range is not None:
+                constraint = f"范围: [{value_range[0]}, {value_range[1]}]"
+            elif fmt is not None:
+                constraint = f"格式: {fmt}"
+            else:
+                constraint = "(无约束)"
+
+            scenes = ", ".join(meta.get("scenes", []))
+            print(f"  {key}")
+            print(f"      默认: {default}  |  {constraint}")
+            print(f"      说明: {meta.get('description', '')}")
+            print(f"      备注: {meta.get('note', '')}")
+            print(f"      场景: {scenes}")
+            print()
+    return 0
+
+
+def cmd_profiles(args: argparse.Namespace) -> int:
+    """
+    列出所有场景预设及说明
+
+    展示：场景名、说明、包含的环境变量数量、注意事项
+    """
+    _print_separator("场景预设配置")
+    print(f"共 {len(SCENE_PROFILES)} 个预设")
+    print()
+
+    for name, profile in SCENE_PROFILES.items():
+        _print_separator(f"{name}（{len(profile['envs'])} 项）", char="-")
+        print(f"  说明: {profile['description']}")
+        print(f"  注意: {profile['notes']}")
+        print(f"  变量:")
+        for env_key, value in profile["envs"].items():
+            print(f"    {env_key} = {value}")
+        print()
+    return 0
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    """
+    诊断当前环境变量配置
+
+    模式：
+        - diagnose [profile]: 对比指定场景预设，输出预期 vs 实际差异
+        - diagnose --all: 对全部已登记变量做健康检查
+    """
+    _print_separator("昇腾环境变量诊断")
+    print(f"诊断时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    actual_envs = collect_actual_envs()
+
+    # 检测设备环境（可选，失败则跳过）
+    npu_hint = _detect_device_hint()
+    if npu_hint:
+        print(npu_hint)
+    print()
+
+    if args.all:
+        report = diagnose_all_registered(actual_envs)
+        print("诊断模式: 全量健康检查（所有已登记变量）")
+    else:
+        profile_name = args.profile
+        if profile_name is None:
+            # 未指定 profile 且未 --all，默认全量检查
+            report = diagnose_all_registered(actual_envs)
+            print("诊断模式: 全量健康检查（未指定场景，使用 --all 等效）")
+        else:
+            try:
+                report = diagnose_against_profile(profile_name, actual_envs)
+                profile = get_profile(profile_name)
+                print(f"诊断模式: 对比场景预设 [{profile_name}]")
+                print(f"  预设说明: {profile['description']}")
+            except ProfileNotFoundError as e:
+                print(f"错误: {e}")
+                return 1
+
+    print()
+    _print_separator("诊断报告", char="-")
+
+    # 统计
+    stats = {STATE_OK: 0, STATE_WARN: 0, STATE_ERROR: 0, STATE_UNSET: 0, STATE_INFO: 0}
+    for item in report:
+        stats[item["state"]] = stats.get(item["state"], 0) + 1
+
+    # 表头
+    print(f"{'状态':<10}{'环境变量':<32}{'预期':<22}{'实际':<22}{'说明'}")
+    print("-" * 110)
+    for item in report:
+        symbol = STATE_SYMBOL.get(item["state"], "[?]     ")
+        expected = str(item.get("expected", ""))[:20]
+        actual = str(item.get("actual", ""))[:20]
+        print(f"{symbol:<10}{item['env']:<32}{expected:<22}{actual:<22}{item['message']}")
+
+    print("-" * 110)
+    print("统计: "
+          f"正确 {stats.get(STATE_OK, 0)} | "
+          f"可优化 {stats.get(STATE_WARN, 0)} | "
+          f"错误 {stats.get(STATE_ERROR, 0)} | "
+          f"未设置 {stats.get(STATE_UNSET, 0)} | "
+          f"信息 {stats.get(STATE_INFO, 0)}")
+
+    # 给出修复建议
+    _print_fix_suggestions(report, args)
+
+    log_message(f"诊断完成: {stats}")
+    # 有错误返回 2，有告警返回 1，否则 0
+    if stats.get(STATE_ERROR, 0) > 0:
+        return 2
+    if stats.get(STATE_WARN, 0) > 0:
+        return 1
+    return 0
+
+
+def _detect_device_hint() -> str:
+    """
+    尝试检测 NPU/CUDA 设备状态，返回提示字符串
+
+    说明:
+        尝试 import 同目录 device_check 模块；失败或异常时返回安全提示。
+        在无 NPU 环境（如本地 macOS）下优雅降级。
+    """
+    try:
+        import device_check  # type: ignore
+        device_check.npu_available_check()
+        device_check.cuda_available_check()
+        npu = device_check.is_npu_available()
+        cuda = device_check.is_cuda_available()
+        return f"设备状态: NPU={'可用' if npu else '不可用'}, CUDA={'可用' if cuda else '不可用'}"
+    except Exception:
+        return "设备状态: 无法检测（非 NPU 环境或 device_check 不可用），仅做环境变量诊断"
+
+
+def _print_fix_suggestions(report: List[Dict[str, str]], args: argparse.Namespace) -> None:
+    """
+    根据诊断结果给出修复建议
+
+    说明:
+        - ERROR: 提示修正取值/格式
+        - WARN(不一致): 提示使用对应 profile 重新 apply
+        - UNSET: 提示该变量有默认值，若需优化可显式设置
+    """
+    errors = [r for r in report if r["state"] == STATE_ERROR]
+    warns = [r for r in report if r["state"] == STATE_WARN]
+    unsets = [r for r in report if r["state"] == STATE_UNSET]
+
+    if not errors and not warns and not unsets:
+        print("\n[建议] 配置良好，所有变量均已按预期设置。")
+        return
+
+    print("\n[修复建议]")
+    if errors:
+        print("  严重问题（需修正）:")
+        for item in errors:
+            print(f"    - {item['env']}: {item['message']}")
+    if warns:
+        print("  配置不一致（建议对齐场景预设）:")
+        profile_name = args.profile if not args.all else None
+        for item in warns:
+            print(f"    - {item['env']}: 预期 {item.get('expected')}, 实际 {item.get('actual')}")
+        if profile_name:
+            print(f"    可执行: python ascend_env_runner.py apply {profile_name}")
+        else:
+            print("    可执行: python ascend_env_runner.py profiles 查看可用预设")
+    if unsets:
+        print(f"  未设置变量（{len(unsets)} 项使用默认值，按需显式设置以获得最佳性能）")
+
+
+def cmd_dump(args: argparse.Namespace) -> int:
+    """
+    将场景预设导出为可被 source 的 shell 脚本
+    """
+    profile_name = args.profile
+    try:
+        script_content = render_source_script(profile_name)
+    except ProfileNotFoundError as e:
+        print(f"错误: {e}")
+        return 1
+
+    # 确定输出路径
+    if args.output:
+        output_path = args.output
+    else:
+        os.makedirs(DEFAULT_DUMP_DIR, exist_ok=True)
+        output_path = os.path.join(DEFAULT_DUMP_DIR, f"env_{profile_name}.sh")
+
+    # 绝对路径
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(script_content)
+
+    print(f"[OK] 场景预设 [{profile_name}] 已导出到: {output_path}")
+    print(f"     使用方式: source {output_path}")
+    print()
+    print(script_content)
+
+    log_message(f"dump 场景 {profile_name} -> {output_path}")
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    """
+    应用场景预设环境变量
+
+    说明:
+        由于子进程无法修改父进程环境变量，apply 会：
+            1. 生成 source 脚本到输出路径
+            2. 尝试在当前进程 os.environ 中设置变量（供本工具后续使用）
+            3. 提示用户 source 脚本以使配置在训练 shell 中生效
+    """
+    profile_name = args.profile
+    try:
+        profile = get_profile(profile_name)
+    except ProfileNotFoundError as e:
+        print(f"错误: {e}")
+        return 1
+
+    # 生成脚本
+    script_content = render_source_script(profile_name)
+
+    # 确定输出路径
+    if args.output:
+        output_path = args.output
+    else:
+        os.makedirs(DEFAULT_DUMP_DIR, exist_ok=True)
+        output_path = os.path.join(DEFAULT_DUMP_DIR, f"env_{profile_name}.sh")
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(script_content)
+
+    # 在当前进程设置环境变量（供后续逻辑使用，不影响父 shell）
+    applied = 0
+    for env_key, value in profile["envs"].items():
+        if value == "":
+            continue
+        os.environ[env_key] = value
+        applied += 1
+
+    _print_separator(f"应用场景预设 [{profile_name}]")
+    print(f"  说明: {profile['description']}")
+    print(f"  已在当前进程设置 {applied} 个环境变量")
+    print(f"  source 脚本已生成: {output_path}")
+    print()
+    print("[重要] 子进程无法修改父 shell 环境变量，请在训练 shell 中执行:")
+    print(f"  source {output_path}")
+    print()
+    print("随后可运行诊断验证:")
+    print(f"  python ascend_env_runner.py diagnose {profile_name}")
+
+    log_message(f"apply 场景 {profile_name}, 生成 {output_path}, 设置 {applied} 变量")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """
+    检测同一变量在不同场景预设间的取值不一致
+    """
+    _print_separator("跨场景取值不一致检测")
+    inconsistencies = detect_inconsistencies()
+
+    if not inconsistencies:
+        print("[OK] 各场景预设间无取值不一致")
+        return 0
+
+    print(f"共发现 {len(inconsistencies)} 个变量在不同场景中取值不同（可能是场景差异，非必然错误）:")
+    print()
+    print(f"{'环境变量':<32}{'取值情况'}")
+    print("-" * 100)
+    for item in inconsistencies:
+        profiles_str = " | ".join(f"{k}={v}" for k, v in item["profiles"].items())
+        print(f"{item['env']:<32}{profiles_str}")
+        print(f"{'':<32}不同取值: {', '.join(item['distinct_values'])}")
+        print()
+
+    print("[说明] 取值不一致反映了不同训练场景的差异化调优策略。")
+    print("       例如 ACLNN_CACHE_LIMIT 在 perf 场景更大以换取算子缓存命中率。")
+    print("       建议开发者知悉差异原因，避免在错误场景套用错误取值。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建命令行参数解析器"""
+    parser = argparse.ArgumentParser(
+        prog="ascend_env_runner.py",
+        description="昇腾 NPU 训练环境变量优化工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例:\n"
+            "  python ascend_env_runner.py list\n"
+            "  python ascend_env_runner.py profiles\n"
+            "  python ascend_env_runner.py diagnose train\n"
+            "  python ascend_env_runner.py diagnose --all\n"
+            "  python ascend_env_runner.py dump perf -o env_perf.sh\n"
+            "  python ascend_env_runner.py apply train\n"
+            "  python ascend_env_runner.py diff\n"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", help="子命令")
+
+    # list
+    sub.add_parser("list", help="列出所有已登记环境变量及元数据")
+
+    # profiles
+    sub.add_parser("profiles", help="列出所有场景预设及说明")
+
+    # diagnose
+    p_diag = sub.add_parser("diagnose", help="诊断当前环境变量配置")
+    p_diag.add_argument("profile", nargs="?", default=None,
+                        help="场景预设名（train/perf/bench/inference/debug）")
+    p_diag.add_argument("--all", action="store_true",
+                        help="对全部已登记变量做健康检查")
+
+    # dump
+    p_dump = sub.add_parser("dump", help="将场景预设导出为 source 脚本")
+    p_dump.add_argument("profile", help="场景预设名")
+    p_dump.add_argument("-o", "--output", default=None, help="输出文件路径")
+
+    # apply
+    p_apply = sub.add_parser("apply", help="应用场景预设环境变量")
+    p_apply.add_argument("profile", help="场景预设名")
+    p_apply.add_argument("-o", "--output", default=None, help="source 脚本输出路径")
+
+    # diff
+    sub.add_parser("diff", help="检测跨场景取值不一致")
+
+    return parser
+
+
+def main() -> None:
+    """
+    主函数：解析命令行参数并分发到对应子命令
+    """
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    dispatch = {
+        "list": cmd_list,
+        "profiles": cmd_profiles,
+        "diagnose": cmd_diagnose,
+        "dump": cmd_dump,
+        "apply": cmd_apply,
+        "diff": cmd_diff,
+    }
+
+    handler = dispatch.get(args.command)
+    if handler is None:
+        parser.print_help()
+        return
+
+    try:
+        ret = handler(args)
+        sys.exit(ret or 0)
+    except ProfileNotFoundError as e:
+        print(f"错误: {e}")
+        sys.exit(1)
+    except Exception as e:
+        error_msg = f"执行异常: {e}"
+        print(error_msg)
+        log_message(error_msg)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
