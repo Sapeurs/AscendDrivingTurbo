@@ -683,6 +683,292 @@ def detect_inconsistencies() -> List[Dict[str, str]]:
     return inconsistencies
 
 
+# ==============
+# 冲突规则与组合规则
+# ==============
+CONFLICT_RULES: List[Dict[str, Any]] = [
+    {
+        "name": "同步启动与流水线优化冲突",
+        "vars": {"ASCEND_LAUNCH_BLOCKING": "1", "TASK_QUEUE_ENABLE": "2"},
+        "reason": "ASCEND_LAUNCH_BLOCKING=1 同步执行会破坏任务队列流水线优化，"
+                  "性能大幅下降，仅调试场景使用",
+    },
+    {
+        "name": "同步启动与多流内存复用冲突",
+        "vars": {"ASCEND_LAUNCH_BLOCKING": "1", "MULTI_STREAM_MEMORY_REUSE": "1"},
+        "reason": "同步模式下多流复用失去意义，可能产生冲突",
+    },
+    {
+        "name": "训练场景禁用执行超时",
+        "vars": {"HCCL_EXEC_TIMEOUT": "0"},
+        "reason": "HCCL_EXEC_TIMEOUT=0 禁用执行超时，训练场景无法发现真实通信故障",
+        "scene_filter": "train",
+    },
+    {
+        "name": "多分配器预加载冲突",
+        "vars": {},
+        "reason": "LD_PRELOAD 同时包含 tcmalloc/jemalloc 等多个分配器会冲突或失效",
+        "check": "preload_conflict",
+    },
+    {
+        "name": "可见设备不含当前设备 ID",
+        "vars": {},
+        "reason": "ASCEND_DEVICE_ID 不在 ASCEND_RT_VISIBLE_DEVICES 可见集合内，"
+                  "会导致找不到设备错误",
+        "check": "device_visibility",
+    },
+]
+
+COMBO_RULES: List[Dict[str, Any]] = [
+    {
+        "name": "RDMA 容错",
+        "vars": ["HCCL_RDMA_TIMEOUT", "HCCL_RDMA_RETRY_CNT"],
+        "reason": "超时与重试配合构成 RDMA 容错策略，建议同时设置",
+    },
+    {
+        "name": "RDMA 优先级",
+        "vars": ["HCCL_RDMA_TC", "HCCL_RDMA_SL"],
+        "reason": "Traffic Class 与 Service Level 共同标识 QoS 优先级，必须配套使用",
+    },
+    {
+        "name": "HCCL 双超时",
+        "vars": ["HCCL_EXEC_TIMEOUT", "HCCL_CONNECT_TIMEOUT"],
+        "reason": "建链+执行双保险，长时间训练必须同时设置",
+    },
+    {
+        "name": "单卡设备",
+        "vars": ["ASCEND_RT_VISIBLE_DEVICES", "ASCEND_DEVICE_ID"],
+        "reason": "VISIBLE_DEVICES 限定可见集，DEVICE_ID 选当前卡，需配合使用",
+    },
+    {
+        "name": "性能组合",
+        "vars": ["TASK_QUEUE_ENABLE", "CPU_AFFINITY_CONF"],
+        "reason": "任务队列流水 + CPU 绑核，最大化吞吐",
+    },
+    {
+        "name": "内存组合",
+        "vars": ["LD_PRELOAD", "PYTORCH_NPU_ALLOC_CONF"],
+        "reason": "分配器替换 + 显存策略，降低分配与碎片开销",
+    },
+]
+
+
+def detect_conflicts(
+    actual_envs: Optional[Dict[str, str]] = None,
+    scene: Optional[str] = None
+) -> List[Dict[str, str]]:
+    """
+    检测当前环境中的冲突配置
+
+    参数:
+        actual_envs (Optional[Dict[str, str]]): 实际环境值，None 则自动采集
+        scene (Optional[str]): 当前场景名，用于 scene_filter 过滤规则
+
+    返回:
+        List[Dict[str, str]]: 冲突条目列表，每项含 name / reason / detail
+    """
+    if actual_envs is None:
+        actual_envs = collect_actual_envs()
+
+    conflicts = []
+    for rule in CONFLICT_RULES:
+        # 场景过滤
+        scene_filter = rule.get("scene_filter")
+        if scene_filter is not None and scene != scene_filter:
+            continue
+
+        check_type = rule.get("check")
+        if check_type == "preload_conflict":
+            preload = actual_envs.get("LD_PRELOAD", "")
+            if not preload:
+                continue
+            allocators = [a for a in ["tcmalloc", "jemalloc", "valgrind"] if a in preload]
+            if len(allocators) > 1:
+                conflicts.append({
+                    "name": rule["name"],
+                    "reason": rule["reason"],
+                    "detail": f"LD_PRELOAD={preload}，检测到多个分配器: {allocators}",
+                })
+            continue
+
+        if check_type == "device_visibility":
+            visible = actual_envs.get("ASCEND_RT_VISIBLE_DEVICES", "")
+            dev_id = actual_envs.get("ASCEND_DEVICE_ID", "")
+            if not visible or not dev_id:
+                continue
+            visible_set = {x.strip() for x in visible.split(",") if x.strip()}
+            if dev_id not in visible_set:
+                conflicts.append({
+                    "name": rule["name"],
+                    "reason": rule["reason"],
+                    "detail": f"DEVICE_ID={dev_id} 不在 VISIBLE_DEVICES={visible} 中",
+                })
+            continue
+
+        # 通用：所有 vars 条件同时满足才算冲突
+        rule_vars = rule.get("vars", {})
+        if not rule_vars:
+            continue
+        matched = all(actual_envs.get(k) == v for k, v in rule_vars.items())
+        if matched:
+            detail = ", ".join(f"{k}={v}" for k, v in rule_vars.items())
+            conflicts.append({
+                "name": rule["name"],
+                "reason": rule["reason"],
+                "detail": detail,
+            })
+    return conflicts
+
+
+def detect_incomplete_combinations(
+    actual_envs: Optional[Dict[str, str]] = None
+) -> List[Dict[str, str]]:
+    """
+    检测未完整配置的组合（部分设置）
+
+    参数:
+        actual_envs (Optional[Dict[str, str]]): 实际环境值，None 则自动采集
+
+    返回:
+        List[Dict[str, str]]: 不完整组合列表，每项含 name / reason / missing / set
+    """
+    if actual_envs is None:
+        actual_envs = collect_actual_envs()
+
+    incomplete = []
+    for rule in COMBO_RULES:
+        combo_vars = rule["vars"]
+        set_vars = [v for v in combo_vars if actual_envs.get(v, "") != ""]
+        missing_vars = [v for v in combo_vars if actual_envs.get(v, "") == ""]
+
+        # 只有部分设置（既非全设也非全未设）才报告
+        if set_vars and missing_vars:
+            incomplete.append({
+                "name": rule["name"],
+                "reason": rule["reason"],
+                "set": set_vars,
+                "missing": missing_vars,
+            })
+    return incomplete
+
+
+# ==============
+# 环境变量快照
+# ==============
+def save_snapshot(
+    output_path: Optional[str] = None,
+    label: Optional[str] = None
+) -> str:
+    """
+    保存当前环境变量快照到 JSON 文件
+
+    参数:
+        output_path (Optional[str]): 输出路径，None 则默认 ./ascend_env_snapshots/<时间戳>.json
+        label (Optional[str]): 快照标签（如训练任务名），便于识别
+
+    返回:
+        str: 实际保存的文件绝对路径
+
+    说明:
+        快照内容包含：
+            - meta: 时间戳、标签、主机名
+            - envs: 所有已登记环境变量的实际值
+            - conflicts: 当前冲突配置
+            - incomplete: 当前不完整组合
+    """
+    actual_envs = collect_actual_envs()
+    import socket
+
+    snapshot = {
+        "meta": {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "label": label or "",
+            "hostname": socket.gethostname(),
+        },
+        "envs": actual_envs,
+        "conflicts": detect_conflicts(actual_envs),
+        "incomplete": detect_incomplete_combinations(actual_envs),
+    }
+
+    if output_path is None:
+        os.makedirs("./ascend_env_snapshots", exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        fname = f"snapshot_{ts}.json"
+        if label:
+            fname = f"snapshot_{label}_{ts}.json"
+        output_path = os.path.join("./ascend_env_snapshots", fname)
+
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, ensure_ascii=False, indent=2)
+    return output_path
+
+
+def load_snapshot(path: str) -> Dict[str, Any]:
+    """
+    加载环境变量快照 JSON 文件
+
+    参数:
+        path (str): 快照文件路径
+
+    返回:
+        Dict[str, Any]: 快照内容字典
+
+    异常:
+        AscendEnvError: 文件不存在或格式错误
+    """
+    if not os.path.exists(path):
+        raise AscendEnvError(f"快照文件不存在: {path}")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        raise AscendEnvError(f"快照文件格式错误: {e}")
+
+
+def compare_snapshots(path1: str, path2: str) -> List[Dict[str, str]]:
+    """
+    对比两个环境变量快照的差异
+
+    参数:
+        path1 (str): 快照 1 路径（基线）
+        path2 (str): 快照 2 路径（当前）
+
+    返回:
+        List[Dict[str, str]]: 差异条目列表，每项含 env / before / after / change
+            change 取值: added / removed / modified
+
+    说明:
+        仅对比已登记环境变量。值相同的不输出。
+    """
+    snap1 = load_snapshot(path1)
+    snap2 = load_snapshot(path2)
+    envs1 = snap1.get("envs", {})
+    envs2 = snap2.get("envs", {})
+
+    diffs = []
+    all_keys = sorted(set(envs1.keys()) | set(envs2.keys()))
+    for key in all_keys:
+        v1 = envs1.get(key, "")
+        v2 = envs2.get(key, "")
+        if v1 == v2:
+            continue
+        if v1 == "" and v2 != "":
+            change = "added"
+        elif v1 != "" and v2 == "":
+            change = "removed"
+        else:
+            change = "modified"
+        diffs.append({
+            "env": key,
+            "before": v1 if v1 != "" else "(未设置)",
+            "after": v2 if v2 != "" else "(未设置)",
+            "change": change,
+        })
+    return diffs
+
+
 if __name__ == "__main__":
     # 模块独立运行时，输出环境变量登记表摘要
     print(f"昇腾环境变量登记表（共 {len(ENV_REGISTRY)} 项）")
