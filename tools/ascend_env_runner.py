@@ -46,7 +46,13 @@ from ascend_env_core import (
     diagnose_all_registered,
     render_source_script,
     detect_inconsistencies,
+    detect_conflicts,
+    detect_incomplete_combinations,
+    save_snapshot,
+    load_snapshot,
+    compare_snapshots,
     ProfileNotFoundError,
+    AscendEnvError,
     CAT_PERF, CAT_MEM, CAT_HCCL, CAT_RDMA, CAT_DEVICE, CAT_DIST,
 )
 
@@ -212,11 +218,29 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
     # 给出修复建议
     _print_fix_suggestions(report, args)
 
-    log_message(f"诊断完成: {stats}")
-    # 有错误返回 2，有告警返回 1，否则 0
+    # 冲突与组合检测
+    scene = args.profile if not args.all else None
+    conflicts = detect_conflicts(collect_actual_envs(), scene)
+    incomplete = detect_incomplete_combinations(collect_actual_envs())
+    if conflicts or incomplete:
+        print()
+        _print_separator("冲突与组合检测", char="-")
+    if conflicts:
+        print("[冲突] 存在互斥配置:")
+        for c in conflicts:
+            print(f"  - {c['name']}: {c['detail']}")
+            print(f"      {c['reason']}")
+    if incomplete:
+        print("[组合] 未完整配置的组合:")
+        for item in incomplete:
+            print(f"  - {item['name']}: 已设 {item['set']}，缺失 {item['missing']}")
+            print(f"      {item['reason']}")
+
+    log_message(f"诊断完成: {stats}, 冲突 {len(conflicts)}, 组合不完整 {len(incomplete)}")
+    # 有错误返回 2，有告警或冲突返回 1，否则 0
     if stats.get(STATE_ERROR, 0) > 0:
         return 2
-    if stats.get(STATE_WARN, 0) > 0:
+    if stats.get(STATE_WARN, 0) > 0 or conflicts:
         return 1
     return 0
 
@@ -391,6 +415,80 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """
+    保存当前环境变量快照到 JSON 文件
+
+    用途：
+        训练前/后保存环境快照，配合 compare 对比两次训练的环境差异，
+        定位环境变化导致的性能/稳定性问题。
+    """
+    _print_separator("环境变量快照")
+    try:
+        path = save_snapshot(output_path=args.output, label=args.label)
+    except Exception as e:
+        print(f"快照保存失败: {e}")
+        return 1
+
+    meta_label = args.label or "(无)"
+    print(f"  快照标签: {meta_label}")
+    print(f"  保存路径: {path}")
+    print()
+    print("用途: 对比两次训练环境差异，定位问题:")
+    print(f"  python ascend_env_runner.py compare <基线快照> <当前快照>")
+    log_message(f"保存快照: {path}, label={meta_label}")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    """
+    对比两个环境变量快照的差异
+    """
+    _print_separator("环境变量快照对比")
+    try:
+        snap1 = load_snapshot(args.snapshot1)
+        snap2 = load_snapshot(args.snapshot2)
+    except AscendEnvError as e:
+        print(f"快照加载失败: {e}")
+        return 1
+
+    meta1 = snap1.get("meta", {})
+    meta2 = snap2.get("meta", {})
+    print(f"  基线: {meta1.get('label', '(无)')} @ {meta1.get('timestamp', '?')}")
+    print(f"  当前: {meta2.get('label', '(无)')} @ {meta2.get('timestamp', '?')}")
+    print()
+
+    diffs = compare_snapshots(args.snapshot1, args.snapshot2)
+    if not diffs:
+        print("[OK] 两次环境快照无差异")
+        return 0
+
+    print(f"共发现 {len(diffs)} 项差异:")
+    print("-" * 90)
+    print(f"{'变化':<10}{'环境变量':<32}{'之前':<24}{'之后'}")
+    print("-" * 90)
+    change_symbol = {"added": "[新增]", "removed": "[删除]", "modified": "[修改]"}
+    for d in diffs:
+        sym = change_symbol.get(d["change"], "[?]")
+        before = str(d["before"])[:22]
+        after = str(d["after"])[:22]
+        print(f"{sym:<10}{d['env']:<32}{before:<24}{after}")
+    print("-" * 90)
+
+    # 冲突变化对比
+    conflicts1 = snap1.get("conflicts", [])
+    conflicts2 = snap2.get("conflicts", [])
+    if conflicts1 or conflicts2:
+        print()
+        _print_separator("冲突状态变化", char="-")
+        print(f"  基线冲突: {len(conflicts1)} 项 | 当前冲突: {len(conflicts2)} 项")
+        for c in conflicts2:
+            print(f"  [当前冲突] {c['name']}: {c['detail']}")
+
+    log_message(f"快照对比: {len(diffs)} 项差异")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建命令行参数解析器"""
     parser = argparse.ArgumentParser(
@@ -406,6 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python ascend_env_runner.py dump perf -o env_perf.sh\n"
             "  python ascend_env_runner.py apply train\n"
             "  python ascend_env_runner.py diff\n"
+            "  python ascend_env_runner.py snapshot -l train_run1\n"
+            "  python ascend_env_runner.py compare snap1.json snap2.json\n"
         ),
     )
     sub = parser.add_subparsers(dest="command", help="子命令")
@@ -436,6 +536,16 @@ def build_parser() -> argparse.ArgumentParser:
     # diff
     sub.add_parser("diff", help="检测跨场景取值不一致")
 
+    # snapshot
+    p_snap = sub.add_parser("snapshot", help="保存当前环境变量快照")
+    p_snap.add_argument("-o", "--output", default=None, help="输出文件路径")
+    p_snap.add_argument("-l", "--label", default=None, help="快照标签（如训练任务名）")
+
+    # compare
+    p_cmp = sub.add_parser("compare", help="对比两个环境变量快照差异")
+    p_cmp.add_argument("snapshot1", help="基线快照路径")
+    p_cmp.add_argument("snapshot2", help="当前快照路径")
+
     return parser
 
 
@@ -457,6 +567,8 @@ def main() -> None:
         "dump": cmd_dump,
         "apply": cmd_apply,
         "diff": cmd_diff,
+        "snapshot": cmd_snapshot,
+        "compare": cmd_compare,
     }
 
     handler = dispatch.get(args.command)
