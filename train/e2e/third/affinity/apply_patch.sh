@@ -11,6 +11,14 @@ fi
 
 echo "检测到 site-packages 路径: $SITE_PACKAGES"
 
+# 校验 PyTorch 版本
+TORCH_VERSION=$(python -c "import torch; print(torch.__version__.split('+')[0])" 2>/dev/null)
+if [ "$TORCH_VERSION" != "2.7.1" ]; then
+    echo "错误：当前 PyTorch 版本为 $TORCH_VERSION，本补丁仅支持 2.7.1 版本。"
+    exit 1
+fi
+echo "✅ PyTorch 版本校验通过: $TORCH_VERSION"
+
 # 切换到 site-packages
 cd "$SITE_PACKAGES"
 
