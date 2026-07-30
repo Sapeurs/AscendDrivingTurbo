@@ -56,7 +56,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 1: CANN 环境加载
 # -----------------------------------------------------------------------------
-echo "--- 1/7 CANN 环境加载检查 ---"
+echo "--- 1/10 CANN 环境加载检查 ---"
 if [ -n "${ASCEND_TOOLKIT_HOME}" ]; then
     print_pass "ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME}"
 else
@@ -77,7 +77,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 2: NPU 设备
 # -----------------------------------------------------------------------------
-echo "--- 2/7 NPU 设备检查 ---"
+echo "--- 2/10 NPU 设备检查 ---"
 NPU_SMI_OK=0
 if command -v npu-smi >/dev/null 2>&1; then
     if npu-smi info >/dev/null 2>&1; then
@@ -107,7 +107,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 3: 环境变量合法性（调用 Python 诊断工具）
 # -----------------------------------------------------------------------------
-echo "--- 3/7 环境变量合法性检查 ---"
+echo "--- 3/10 环境变量合法性检查 ---"
 RUNNER="${SCRIPT_DIR}/ascend_env_runner.py"
 if [ -f "${RUNNER}" ]; then
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
@@ -143,7 +143,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 4: 端口占用检查
 # -----------------------------------------------------------------------------
-echo "--- 4/7 端口占用检查 ---"
+echo "--- 4/10 端口占用检查 ---"
 check_port() {
     local name=$1
     local port=$2
@@ -172,7 +172,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 5: LD_PRELOAD 库存在性
 # -----------------------------------------------------------------------------
-echo "--- 5/7 LD_PRELOAD 库存在性检查 ---"
+echo "--- 5/10 LD_PRELOAD 库存在性检查 ---"
 if [ -n "${LD_PRELOAD}" ]; then
     IFS=':' read -ra LIBS <<< "${LD_PRELOAD}"
     for lib in "${LIBS[@]}"; do
@@ -194,7 +194,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 6: 可见设备与实际 NPU 数量匹配
 # -----------------------------------------------------------------------------
-echo "--- 6/7 可见设备与实际 NPU 数量匹配检查 ---"
+echo "--- 6/10 可见设备与实际 NPU 数量匹配检查 ---"
 if [ "${NPU_SMI_OK}" -eq 1 ] && [ -n "${ASCEND_RT_VISIBLE_DEVICES}" ]; then
     VISIBLE_COUNT=$(echo "${ASCEND_RT_VISIBLE_DEVICES}" | tr ',' '\n' | wc -l | tr -d ' ')
     if [ -n "${NPU_COUNT}" ] && [ "${NPU_COUNT}" -gt 0 ] 2>/dev/null; then
@@ -214,7 +214,7 @@ echo ""
 # -----------------------------------------------------------------------------
 # 检查 7: 冲突配置检测
 # -----------------------------------------------------------------------------
-echo "--- 7/7 冲突配置检测 ---"
+echo "--- 7/10 冲突配置检测 ---"
 if [ "${ASCEND_LAUNCH_BLOCKING}" = "1" ]; then
     if [ "${TASK_QUEUE_ENABLE}" = "2" ]; then
         print_fail "ASCEND_LAUNCH_BLOCKING=1 与 TASK_QUEUE_ENABLE=2 冲突（同步破坏流水线）"
@@ -235,6 +235,79 @@ fi
 # 若无冲突触发，给出通过
 if [ ${FAIL_COUNT} -eq 0 ] && [ ${WARN_COUNT} -eq 0 ]; then
     print_pass "未检测到冲突配置"
+fi
+echo ""
+
+# -----------------------------------------------------------------------------
+# 检查 8: tcmalloc 安装检测
+# -----------------------------------------------------------------------------
+echo "--- 8/10 tcmalloc 安装检测 ---"
+TCMALLOC_FOUND=""
+for tcm_path in /usr/local/lib/libtcmalloc.so.4 \
+                /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4 \
+                /usr/lib64/libtcmalloc.so.4; do
+    if [ -f "${tcm_path}" ]; then
+        TCMALLOC_FOUND="${tcm_path}"
+        break
+    fi
+done
+if [ -n "${TCMALLOC_FOUND}" ]; then
+    print_pass "tcmalloc 库已安装: ${TCMALLOC_FOUND}"
+    if [ -z "${LD_PRELOAD}" ]; then
+        print_warn "tcmalloc 已安装但 LD_PRELOAD 未设置，性能场景建议启用: export LD_PRELOAD=${TCMALLOC_FOUND}"
+    fi
+else
+    if [ "${SCENE}" = "perf" ] || [ "${SCENE}" = "train" ]; then
+        print_info "tcmalloc 未安装（性能场景建议安装以提升内存分配效率）"
+    else
+        print_info "tcmalloc 未安装（当前场景非必需）"
+    fi
+fi
+echo ""
+
+# -----------------------------------------------------------------------------
+# 检查 9: 磁盘空间检查
+# -----------------------------------------------------------------------------
+echo "--- 9/10 磁盘空间检查 ---"
+CHECK_DIRS="${HOME}/.cache ${HOME}/logs ./logs ./work_dirs ./outputs"
+DISK_LOW=0
+for dir in ${CHECK_DIRS}; do
+    if [ -d "${dir}" ]; then
+        # 获取可用空间（KB），兼容 macOS/Linux
+        AVAIL_KB=$(df -k "${dir}" 2>/dev/null | awk 'NR==2{print $4}')
+        if [ -n "${AVAIL_KB}" ] && [ "${AVAIL_KB}" -gt 0 ] 2>/dev/null; then
+            AVAIL_GB=$((AVAIL_KB / 1024 / 1024))
+            if [ "${AVAIL_GB}" -lt 10 ]; then
+                print_warn "${dir} 所在磁盘可用空间不足 10GB（当前 ${AVAIL_GB}GB），训练可能因空间不足中断"
+                DISK_LOW=1
+            else
+                print_pass "${dir} 可用空间 ${AVAIL_GB}GB"
+            fi
+        fi
+    fi
+done
+if [ ${DISK_LOW} -eq 0 ] && [ ${PASS_COUNT} -gt 0 ] 2>/dev/null; then
+    :
+fi
+echo ""
+
+# -----------------------------------------------------------------------------
+# 检查 10: MASTER_ADDR 可达性
+# -----------------------------------------------------------------------------
+echo "--- 10/10 MASTER_ADDR 可达性检查 ---"
+if [ -n "${MASTER_ADDR}" ] && [ "${MASTER_ADDR}" != "127.0.0.1" ] && [ "${MASTER_ADDR}" != "localhost" ]; then
+    if command -v ping >/dev/null 2>&1; then
+        # 超时 2 秒，发 1 个包
+        if ping -c 1 -W 2 "${MASTER_ADDR}" >/dev/null 2>&1; then
+            print_pass "MASTER_ADDR ${MASTER_ADDR} 可达"
+        else
+            print_fail "MASTER_ADDR ${MASTER_ADDR} 不可达，分布式训练将无法建链"
+        fi
+    else
+        print_info "无 ping 命令，跳过 MASTER_ADDR 可达性检查"
+    fi
+else
+    print_info "MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}（单机或本机，跳过可达性检查）"
 fi
 echo ""
 
