@@ -51,6 +51,9 @@ from ascend_env_core import (
     save_snapshot,
     load_snapshot,
     compare_snapshots,
+    match_profile,
+    export_current_profile,
+    generate_reference_doc,
     ProfileNotFoundError,
     AscendEnvError,
     CAT_PERF, CAT_MEM, CAT_HCCL, CAT_RDMA, CAT_DEVICE, CAT_DIST,
@@ -489,6 +492,87 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_match(args: argparse.Namespace) -> int:
+    """
+    根据当前环境变量自动匹配最接近的场景预设
+    """
+    _print_separator("场景自动匹配")
+    results = match_profile(top_n=args.top_n)
+
+    for idx, r in enumerate(results):
+        score_pct = round(r["match_score"] * 100, 1)
+        badge = "★" if idx == 0 and r["match_score"] > 0 else " "
+        _print_separator(f"{badge} {r['profile']}（匹配度 {score_pct}%）", char="-")
+        print(f"  说明: {r['description']}")
+        print(f"  匹配: {r['matched_count']}/{r['total']} 项一致")
+        if r["mismatched"]:
+            print(f"  不一致（{len(r['mismatched'])} 项）:")
+            for m in r["mismatched"]:
+                print(f"    - {m['env']}: 预期 {m['expected']}, 实际 {m['actual']}")
+        if r["unset"]:
+            print(f"  未设置（{len(r['unset'])} 项）: {', '.join(r['unset'])}")
+        print()
+
+    best = results[0]
+    if best["match_score"] >= 0.9:
+        print(f"[结论] 当前环境与 [{best['profile']}] 预设高度一致")
+    elif best["match_score"] > 0:
+        print(f"[结论] 当前环境最接近 [{best['profile']}]，但存在差异，可执行:")
+        print(f"  python ascend_env_runner.py diagnose {best['profile']}")
+    else:
+        print("[结论] 当前环境未匹配到任何预设（可能为空环境或自定义配置）")
+        print("  可执行: python ascend_env_runner.py export custom 保存当前环境为预设")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """
+    将当前环境导出为自定义 JSON 预设
+    """
+    _print_separator("导出当前环境为预设")
+    try:
+        path = export_current_profile(
+            output_path=args.output,
+            name=args.name,
+            description=args.description or ""
+        )
+    except Exception as e:
+        print(f"导出失败: {e}")
+        return 1
+
+    print(f"  预设名: {args.name}")
+    print(f"  保存路径: {path}")
+    print()
+    print("用途: 复用当前环境配置，或团队共享标准化配置")
+    log_message(f"导出预设: {path}, name={args.name}")
+    return 0
+
+
+def cmd_gen_doc(args: argparse.Namespace) -> int:
+    """
+    从 ENV_REGISTRY 自动生成 Markdown 参考文档
+    """
+    _print_separator("生成参考文档")
+    content = generate_reference_doc()
+
+    if args.output:
+        output_path = args.output
+    else:
+        output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "ascend_env_reference.md")
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    print(f"  生成路径: {output_path}")
+    print(f"  文档行数: {len(content.splitlines())}")
+    print()
+    print("[说明] 文档从 ENV_REGISTRY 自动生成，保证与代码登记表一致。")
+    print("       修改环境变量元数据后重新生成即可同步文档。")
+    log_message(f"生成参考文档: {output_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建命令行参数解析器"""
     parser = argparse.ArgumentParser(
@@ -506,6 +590,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python ascend_env_runner.py diff\n"
             "  python ascend_env_runner.py snapshot -l train_run1\n"
             "  python ascend_env_runner.py compare snap1.json snap2.json\n"
+            "  python ascend_env_runner.py match\n"
+            "  python ascend_env_runner.py export custom\n"
+            "  python ascend_env_runner.py gen-doc\n"
         ),
     )
     sub = parser.add_subparsers(dest="command", help="子命令")
@@ -546,6 +633,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("snapshot1", help="基线快照路径")
     p_cmp.add_argument("snapshot2", help="当前快照路径")
 
+    # match
+    p_match = sub.add_parser("match", help="自动匹配最接近的场景预设")
+    p_match.add_argument("-n", "--top-n", type=int, default=3, help="返回前 N 个匹配场景")
+
+    # export
+    p_export = sub.add_parser("export", help="当前环境导出为自定义 JSON 预设")
+    p_export.add_argument("name", help="预设名称")
+    p_export.add_argument("-o", "--output", default=None, help="输出文件路径")
+    p_export.add_argument("-d", "--description", default=None, help="预设描述")
+
+    # gen-doc
+    p_gen = sub.add_parser("gen-doc", help="从元数据自动生成参考文档")
+    p_gen.add_argument("-o", "--output", default=None, help="输出文件路径")
+
     return parser
 
 
@@ -569,6 +670,9 @@ def main() -> None:
         "diff": cmd_diff,
         "snapshot": cmd_snapshot,
         "compare": cmd_compare,
+        "match": cmd_match,
+        "export": cmd_export,
+        "gen-doc": cmd_gen_doc,
     }
 
     handler = dispatch.get(args.command)

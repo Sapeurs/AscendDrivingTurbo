@@ -157,6 +157,7 @@ ENV_REGISTRY: EnvRegistry = {
         "category": CAT_PERF,
         "default": "",
         "value_type": "path",
+        "check_file_exists": True,
         "description": "预加载内存分配库（如 tcmalloc），加速多线程内存分配",
         "note": "需确认库文件存在，否则可能导致进程启动失败",
         "scenes": ["perf", "train"],
@@ -423,7 +424,8 @@ def check_env_health(env_key: str, actual_value: str) -> Tuple[str, str]:
             2. 枚举校验 (allowed_values) -> 不在枚举则 ERROR
             3. 数值范围校验 (value_range) -> 超范围 ERROR，非整数 ERROR
             4. 格式校验 (required_format) -> 不匹配 ERROR
-            5. 通过校验 -> STATE_OK
+            5. 文件存在性校验 (check_file_exists) -> 不存在 ERROR
+            6. 通过校验 -> STATE_OK
         若元数据无任何校验规则，则返回 STATE_INFO（仅展示无法判定对错）
     """
     meta = ENV_REGISTRY.get(env_key)
@@ -437,6 +439,7 @@ def check_env_health(env_key: str, actual_value: str) -> Tuple[str, str]:
     allowed = meta.get("allowed_values")
     value_range = meta.get("value_range")
     fmt = meta.get("required_format")
+    check_file = meta.get("check_file_exists", False)
 
     # 枚举校验
     if allowed is not None:
@@ -459,6 +462,13 @@ def check_env_health(env_key: str, actual_value: str) -> Tuple[str, str]:
         if not re.match(fmt, actual_value):
             return STATE_ERROR, f"格式不匹配 {fmt}，当前: {actual_value}"
         return STATE_OK, f"格式正确: {actual_value}"
+
+    # 文件存在性校验（如 LD_PRELOAD 指向的库）
+    if check_file:
+        missing = [p for p in actual_value.split(":") if p and not os.path.exists(p)]
+        if missing:
+            return STATE_ERROR, f"文件不存在: {missing}"
+        return STATE_OK, f"文件存在: {actual_value}"
 
     # 无校验规则，仅信息展示
     return STATE_INFO, f"已设置: {actual_value}"
@@ -967,6 +977,248 @@ def compare_snapshots(path1: str, path2: str) -> List[Dict[str, str]]:
             "change": change,
         })
     return diffs
+
+
+# ==============
+# 场景自动匹配
+# ==============
+def match_profile(
+    actual_envs: Optional[Dict[str, str]] = None,
+    top_n: int = 3
+) -> List[Dict[str, Any]]:
+    """
+    根据当前环境变量，自动匹配最接近的场景预设
+
+    参数:
+        actual_envs (Optional[Dict[str, str]]): 实际环境值，None 则自动采集
+        top_n (int): 返回前 N 个最匹配的场景
+
+    返回:
+        List[Dict[str, Any]]: 按匹配度降序排列的场景，每项含：
+            profile / description / match_score / matched / mismatched / unset
+
+    说明:
+        匹配度 = (已设置且与预设一致的变量数) / 预设变量总数
+        仅当某变量已设置时才参与匹配判定；未设置的变量记为 unset（不扣分）
+    """
+    if actual_envs is None:
+        actual_envs = collect_actual_envs()
+
+    results = []
+    for profile_name, profile in SCENE_PROFILES.items():
+        expected = profile["envs"]
+        total = len(expected)
+        matched = 0
+        mismatched = []
+        unset = []
+        for env_key, exp_val in expected.items():
+            actual_val = actual_envs.get(env_key, "")
+            if actual_val == "":
+                unset.append(env_key)
+            elif actual_val == exp_val:
+                matched += 1
+            else:
+                mismatched.append({"env": env_key, "expected": exp_val, "actual": actual_val})
+        score = matched / total if total > 0 else 0.0
+        results.append({
+            "profile": profile_name,
+            "description": profile["description"],
+            "match_score": round(score, 4),
+            "matched_count": matched,
+            "total": total,
+            "mismatched": mismatched,
+            "unset": unset,
+        })
+
+    results.sort(key=lambda x: x["match_score"], reverse=True)
+    return results[:top_n]
+
+
+# ==============
+# 当前环境导出为自定义预设
+# ==============
+def export_current_profile(
+    output_path: Optional[str] = None,
+    name: str = "custom",
+    description: str = ""
+) -> str:
+    """
+    将当前环境中已设置的已登记变量导出为 JSON 预设文件
+
+    参数:
+        output_path (Optional[str]): 输出路径，None 则默认 ./ascend_env_profiles/<name>.json
+        name (str): 预设名称
+        description (str): 预设描述
+
+    返回:
+        str: 实际保存的文件绝对路径
+
+    说明:
+        导出格式与 SCENE_PROFILES 一致，可作为自定义预设被加载复用。
+        仅导出已设置的变量；未设置的变量会被跳过。
+    """
+    actual_envs = collect_actual_envs()
+    envs = {k: v for k, v in actual_envs.items() if v != ""}
+
+    profile = {
+        "name": name,
+        "description": description or f"自定义预设，导出于 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "envs": envs,
+        "notes": "由 export 命令从当前环境生成",
+    }
+
+    if output_path is None:
+        os.makedirs("./ascend_env_profiles", exist_ok=True)
+        output_path = os.path.join("./ascend_env_profiles", f"{name}.json")
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(profile, f, ensure_ascii=False, indent=2)
+    return output_path
+
+
+# ==============
+# 从元数据自动生成文档
+# ==============
+def generate_reference_doc() -> str:
+    """
+    从 ENV_REGISTRY 与 SCENE_PROFILES 自动生成 Markdown 参考文档
+
+    返回:
+        str: Markdown 文档内容
+
+    说明:
+        保证文档与代码登记表一致，避免文档过期。
+        覆盖：分类总览、变量详情、场景预设、组合与冲突规则。
+    """
+    category_titles = {
+        CAT_PERF: "性能优化", CAT_MEM: "内存管理", CAT_HCCL: "HCCL 通信",
+        CAT_RDMA: "RDMA 通信", CAT_DEVICE: "设备控制", CAT_DIST: "分布式基础",
+    }
+    cat_order = [CAT_PERF, CAT_MEM, CAT_HCCL, CAT_RDMA, CAT_DEVICE, CAT_DIST]
+
+    lines = [
+        "# 昇腾 NPU 训练环境变量参考文档（自动生成）",
+        "",
+        f"> 本文档由 `ascend_env_runner.py gen-doc` 从 ENV_REGISTRY 自动生成，共 {len(ENV_REGISTRY)} 项变量。",
+        "",
+        "## 一、环境变量分类总览",
+        "",
+        "| 分类 | 变量数 |",
+        "|------|--------|",
+    ]
+    by_cat: Dict[str, List[str]] = {}
+    for key in ENV_REGISTRY:
+        cat = ENV_REGISTRY[key].get("category", "unknown")
+        by_cat.setdefault(cat, []).append(key)
+    for cat in cat_order + ["unknown"]:
+        keys = by_cat.get(cat, [])
+        if keys:
+            lines.append(f"| {category_titles.get(cat, cat)} | {len(keys)} |")
+    lines.append("")
+
+    # 变量详情
+    lines.append("## 二、环境变量详情")
+    lines.append("")
+    for cat in cat_order + ["unknown"]:
+        keys = by_cat.get(cat, [])
+        if not keys:
+            continue
+        lines.append(f"### {category_titles.get(cat, cat)}")
+        lines.append("")
+        lines.append("| 变量 | 默认值 | 约束 | 说明 | 场景 |")
+        lines.append("|------|--------|------|------|------|")
+        for key in keys:
+            meta = ENV_REGISTRY[key]
+            default = meta.get("default", "")
+            allowed = meta.get("allowed_values")
+            vr = meta.get("value_range")
+            fmt = meta.get("required_format")
+            if allowed is not None:
+                constraint = f"枚举: {allowed}"
+            elif vr is not None:
+                constraint = f"范围: [{vr[0]}, {vr[1]}]"
+            elif fmt is not None:
+                constraint = "格式校验"
+            elif meta.get("check_file_exists"):
+                constraint = "文件存在性校验"
+            else:
+                constraint = "-"
+            scenes = ", ".join(meta.get("scenes", []))
+            desc = meta.get("description", "")
+            lines.append(f"| `{key}` | `{default}` | {constraint} | {desc} | {scenes} |")
+        lines.append("")
+
+    # 场景预设
+    lines.append("## 三、场景预设")
+    lines.append("")
+    for pname, profile in SCENE_PROFILES.items():
+        lines.append(f"### {pname}")
+        lines.append(f"> {profile['description']}")
+        lines.append("")
+        lines.append("| 变量 | 取值 |")
+        lines.append("|------|------|")
+        for ek, ev in profile["envs"].items():
+            lines.append(f"| `{ek}` | `{ev}` |")
+        lines.append(f"注意: {profile['notes']}")
+        lines.append("")
+
+    # 组合与冲突规则
+    lines.append("## 四、组合使用规则")
+    lines.append("")
+    lines.append("| 组合 | 成员 | 说明 |")
+    lines.append("|------|------|------|")
+    for rule in COMBO_RULES:
+        members = ", ".join(f"`{v}`" for v in rule["vars"])
+        lines.append(f"| {rule['name']} | {members} | {rule['reason']} |")
+    lines.append("")
+    lines.append("## 五、冲突与互斥规则")
+    lines.append("")
+    lines.append("| 规则 | 触发条件 | 说明 |")
+    lines.append("|------|----------|------|")
+    for rule in CONFLICT_RULES:
+        cond = ", ".join(f"`{k}={v}`" for k, v in rule.get("vars", {}).items()) or rule.get("check", "")
+        lines.append(f"| {rule['name']} | {cond} | {rule['reason']} |")
+    lines.append("")
+
+    # 场景推荐配置
+    lines.append("## 六、场景推荐配置")
+    lines.append("")
+    lines.append("| 场景 | 关键变量 | 适用 |")
+    lines.append("|------|----------|------|")
+    scene_hints = [
+        ("train", "TASK_QUEUE=2, ACLNN=100000, 全套 RDMA/HCCL 超时", "长时间端到端训练"),
+        ("perf", "train 基础 + CPU_AFFINITY=1, LD_PRELOAD, ACLNN=500000", "计算密集型模型"),
+        ("bench", "HCCL_EXEC_TIMEOUT=0, WHITELIST_DISABLE=1", "HCCL 通信压力测试"),
+        ("inference", "VISIBLE_DEVICES=0, LAUNCH_BLOCKING=1", "模型推理与问题定位"),
+        ("debug", "LAUNCH_BLOCKING=1, TASK_QUEUE=0", "算子与通信问题定位"),
+    ]
+    for s, key_vars, usage in scene_hints:
+        lines.append(f"| **{s}** | {key_vars} | {usage} |")
+    lines.append("")
+    lines.append("使用方式：")
+    lines.append("```bash")
+    lines.append("python tools/ascend_env_runner.py dump train -o env_train.sh")
+    lines.append("source env_train.sh")
+    lines.append("python tools/ascend_env_runner.py diagnose train")
+    lines.append("```")
+    lines.append("")
+
+    # 风险与注意事项
+    lines.append("## 七、风险与注意事项")
+    lines.append("")
+    risks = [
+        "CANN 版本兼容：部分变量（如 ASCEND_ENHANCE_ENABLE）需 CANN 8.0+，旧版会被忽略。",
+        "多节点一致性：HCCL_IF_BASE_PORT、MASTER_ADDR、MASTER_PORT、RDMA 参数必须在所有节点保持一致，否则建链失败。",
+        "取值范围校验：超范围值可能导致 NPU 运行时异常，使用 diagnose 命令可自动校验。",
+        "跨场景取值差异：ACLNN_CACHE_LIMIT 在 train=100000、perf=500000，是场景差异而非错误。",
+        "生产环境关闭调试变量：ASCEND_LAUNCH_BLOCKING、HCCL_LOG_LEVEL=debug 在生产环境会拖慢训练。",
+    ]
+    for i, r in enumerate(risks, 1):
+        lines.append(f"{i}. {r}")
+    lines.append("")
+
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
