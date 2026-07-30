@@ -1,0 +1,89 @@
+diff --git a/torchdata/stateful_dataloader/worker.py b/torchdata/stateful_dataloader/worker.py
+index 42bde8c..d42b22b 100644
+--- a/torchdata/stateful_dataloader/worker.py
++++ b/torchdata/stateful_dataloader/worker.py
+@@ -68,6 +68,7 @@ class _AckStartup:
+     is_delta: bool = False
+ 
+ 
++
+ def _worker_loop(
+     dataset_kind,
+     dataset,
+@@ -96,6 +97,19 @@ def _worker_loop(
+         # https://docs.python.org/3/library/signal.html#execution-of-python-signal-handlers
+         signal_handling._set_worker_signal_handlers()
+ 
++        # for CPU_AFFINITY
++        import os
++        local_rank = os.getenv("LOCAL_RANK")
++        npu_visible_devices = os.getenv('ASCEND_RT_VISIBLE_DEVICES')
++        if npu_visible_devices is None:
++            real_npu_rank = local_rank
++        else:
++            real_npu_rank = _get_npu_id_from_local_rank(local_rank, npu_visible_devices)
++
++        CPU_AFFINITY_MAP = [list(range(9 + i * 20, 16 + i * 20)) for i in range(16)]
++        cpus = CPU_AFFINITY_MAP[int(real_npu_rank)]
++        os.sched_setaffinity(0,cpus)
++
+         torch.set_num_threads(1)
+         seed = base_seed + worker_id
+         random.seed(seed)
+@@ -267,6 +281,7 @@ def _worker_loop(
+     if done_event.is_set():
+         data_queue.cancel_join_thread()
+         data_queue.close()
++    
+ 
+ 
+ def _make_state_dict(worker_id, dataset_kind, fetcher, dataset) -> Dict[str, Any]:
+@@ -289,4 +304,10 @@ def _make_state_dict(worker_id, dataset_kind, fetcher, dataset) -> Dict[str, Any
+         _WORKER_ID: worker_id,
+         _FETCHER_STATE: fetcher_state,
+         _DATASET_STATE: dataset_state,
+-    }
+\ No newline at end of file
++    }
++
++
++def _get_npu_id_from_local_rank(local_rank, npu_visible_devices):
++    npu_ids = [int(x.strip()) for x in npu_visible_devices.split(',')]
++    npu_id = npu_ids[int(local_rank)]
++    return npu_id
+\ No newline at end of file
+diff --git a/torch/distributed/elastic/agent/server/local_elastic_agent.py b/torch/distributed/elastic/agent/server/local_elastic_agent.py
+index 2dc39d2..d5573f9 100644
+--- a/torch/distributed/elastic/agent/server/local_elastic_agent.py
++++ b/torch/distributed/elastic/agent/server/local_elastic_agent.py
+@@ -335,6 +335,21 @@ class LocalElasticAgent(SimpleElasticAgent):
+             worker_args = list(spec.args)
+             worker_args = macros.substitute(worker_args, str(local_rank))
+             
++            # for CPU_AFFINITY
++            worker_args.insert(0, spec.entrypoint)
++            npu_visible_devices = os.getenv('ASCEND_RT_VISIBLE_DEVICES')
++            if npu_visible_devices is None:
++                real_npu_rank = local_rank
++            else:
++                real_npu_rank = self._get_npu_id_from_local_rank(local_rank, npu_visible_devices)
++
++            CPU_AFFINITY_MAP = [f"{4 + i * 20}-{8 + i * 20}" for i in range(16)]
++            cpu_list = CPU_AFFINITY_MAP[int(real_npu_rank)]
++            worker_args.insert(0, "--physcpubind=" + cpu_list)
++            # MEM_AFFINITY_MAP = [str(i // 2) for i in range(16)]
++            # mem_id = MEM_AFFINITY_MAP[int(real_npu_rank)]
++            # worker_args.insert(0, "--membind=" + mem_id)
++            
+             args[local_rank] = tuple(worker_args)
+ 
+         self._setup_local_watchdog(envs=envs)
+@@ -344,7 +359,7 @@ class LocalElasticAgent(SimpleElasticAgent):
+         assert self._logs_specs is not None
+         self._pcontext = start_processes(
+             name=spec.role,
+-            entrypoint=spec.entrypoint,
++            entrypoint="numactl",
+             args=args,
+             envs=envs,
+             logs_specs=self._logs_specs,
