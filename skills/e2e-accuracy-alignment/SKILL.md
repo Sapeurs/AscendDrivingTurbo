@@ -1,9 +1,10 @@
 ---
 name: e2e-accuracy-alignment
 description: |
-  对齐 GPU(H800) 与 NPU(Ascend910) 的训练精度。阶段一：固定模型前向传播中的随机算子——
-  随机数转换到CPU（rand_like、randint）、Dropout随机性固定、use_grid_mask关闭。
-  适用于跨平台精度验收/回归排查的第一步。
+  对齐 GPU(H800) 与 NPU(Ascend910) 的训练精度。涵盖模型前向随机算子固定和数据管线随机性固定——
+  随机数转换到CPU（rand_like、randint）、Dropout随机性固定、use_grid_mask关闭、
+  数据增强随机性固定（rand_mask、samples_per_gpu、workers_per_gpu、shuffle、torch.floor转CPU）。
+  适用于跨平台精度验收/回归排查。
 keywords:
   - NPU
   - Ascend
@@ -14,14 +15,23 @@ keywords:
   - Dropout随机性
   - use_grid_mask
   - grid_mask
+  - rand_mask
+  - samples_per_gpu
+  - workers_per_gpu
+  - shuffle
+  - torch.floor转CPU
   - seed
   - 固定随机性
+  - 数据管线确定性
   - 跨平台
 activation_conditions:
   - 用户要求对齐 GPU vs NPU 训练精度
   - 用户要求固定 rand_like / randint 随机数
   - 用户要求固定 Dropout 随机性
   - 用户要求关闭 use_grid_mask
+  - 用户要求固定 rand_mask 随机性
+  - 用户要求固定数据采样随机性（samples_per_gpu/workers_per_gpu/shuffle）
+  - 用户要求 torch.floor 转CPU
   - 跨平台(GPU vs NPU)训练精度验收/回归排查
 supported_agents:
   claude_code: "skills/e2e-accuracy-alignment/SKILL.md"
@@ -31,13 +41,12 @@ supported_agents:
   cline: ".clinerules/e2e-accuracy-alignment.md"
 ---
 
-# E2E 精度对齐 Skill — 阶段一：随机数转CPU / Dropout / GridMask
+# E2E 精度对齐 Skill — 随机数/Dropout/GridMask + 数据增强/数据管线随机性固定
 
 ## §0 触发条件
-当任务满足：① 跨平台 GPU vs NPU；② 要求固定模型前向传播中的**随机算子**（rand_like/randint/Dropout/use_grid_mask）—— 用本 Skill。
+当任务满足：① 跨平台 GPU vs NPU；② 要求固定**模型前向传播中的随机算子**（rand_like/randint/Dropout/use_grid_mask）或**数据管线随机性**（rand_mask/samples_per_gpu/workers_per_gpu/shuffle/torch.floor）—— 用本 Skill。
 
-> 数据增强随机性固定（rand_mask/samples_per_gpu/workers_per_gpu/shuffle/torch.floor）见阶段二 Skill。
-> Loss函数随机性固定见阶段三 Skill。
+> Loss函数随机性固定见 `loss-randomness-alignment` Skill。
 
 ## §1 核心判断逻辑（来自实测，必须内化）
 1. **NPU的RNG与GPU完全不同**：即使设置相同种子，`torch.rand_like` / `torch.randint` 在 NPU 上生成的随机序列与 GPU 不一致。这是跨平台精度偏差的主要来源之一。
@@ -61,7 +70,15 @@ supported_agents:
 4. **模型配置中的 Dropout 参数**（`drop_out`/`dropout`/`attn_drop`/`drop_path`）：全部置 `0.0`。
 5. **模型配置中的 `use_grid_mask`**：`True → False`。
 
-完整 before/after 样例及 grep 定位方法 → 见 `resources/sample-randomness-patches.md` §1-§5。
+**数据管线随机性（find/replace）**：
+6. **`rand_mask`**：`True → False`。关闭数据增强中的随机 mask 生成。
+7. **`samples_per_gpu`**：`默认值 → 1`。batch=1 消除 batch 内样本间随机性交互。注意可能有多处配置（如 base + NPU 分支）。
+8. **`workers_per_gpu`**：`默认值 → 0`。关闭多进程异步预取，保证数据加载顺序确定。注意可能有多处。
+9. **train sampler `shuffle`**：`True → False`。保证两端按相同顺序加载样本。仅关闭 train，val/test 保留。
+10. **所有 `torch.floor(a / b)` 调用点**（坐标计算 / 体素化 / 量化映射）：→ `torch.floor(a.cpu() / b.cpu()).to(device)`。消除浮点除法设备差异。
+11. **所有 `.new_tensor(...)` 未带 `.expand_as(...)` 的位置**：→ `.new_tensor(...).expand_as(x)`。消除广播行为设备依赖。
+
+完整 before/after 样例及 grep 定位方法 → 见 `resources/sample-randomness-patches.md`。
 完整环境/凭据/训练命令/修改清单/钩子/实测数据 → 见 `resources/method-reference.md`。
 
 ## §3 标准对齐流程
