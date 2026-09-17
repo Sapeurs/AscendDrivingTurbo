@@ -1,9 +1,10 @@
 ---
 name: e2e-accuracy-alignment
 description: |
-  对齐 GPU(H800) 与 NPU(Ascend910) 的训练精度。涵盖模型前向随机算子固定和数据管线随机性固定——
-  随机数转换到CPU（rand_like、randint）、Dropout随机性固定、use_grid_mask关闭、
-  数据增强随机性固定（rand_mask、samples_per_gpu、workers_per_gpu、shuffle、torch.floor转CPU）。
+  对齐 GPU(H800) 与 NPU(Ascend910) 的训练精度。涵盖模型前向随机算子固定、数据管线随机性固定、
+  和Loss函数随机性固定——随机数转换到CPU（rand_like、randint）、Dropout随机性固定、use_grid_mask关闭、
+  数据增强随机性固定（rand_mask、samples_per_gpu、workers_per_gpu、shuffle、torch.floor转CPU）、
+  Loss函数随机性固定（FocalLoss gamma→0、SmoothL1Loss beta→10000、VarifocalLoss gamma→0）。
   适用于跨平台精度验收/回归排查。
 keywords:
   - NPU
@@ -20,6 +21,10 @@ keywords:
   - workers_per_gpu
   - shuffle
   - torch.floor转CPU
+  - FocalLoss gamma
+  - SmoothL1Loss beta
+  - VarifocalLoss
+  - Loss随机性固定
   - seed
   - 固定随机性
   - 数据管线确定性
@@ -32,6 +37,7 @@ activation_conditions:
   - 用户要求固定 rand_mask 随机性
   - 用户要求固定数据采样随机性（samples_per_gpu/workers_per_gpu/shuffle）
   - 用户要求 torch.floor 转CPU
+  - 用户要求固定 Loss 函数随机性（FocalLoss gamma/SmoothL1Loss beta）
   - 跨平台(GPU vs NPU)训练精度验收/回归排查
 supported_agents:
   claude_code: "skills/e2e-accuracy-alignment/SKILL.md"
@@ -41,12 +47,10 @@ supported_agents:
   cline: ".clinerules/e2e-accuracy-alignment.md"
 ---
 
-# E2E 精度对齐 Skill — 随机数/Dropout/GridMask + 数据增强/数据管线随机性固定
+# E2E 精度对齐 Skill — 随机数/Dropout/GridMask + 数据增强/数据管线 + Loss函数随机性固定
 
 ## §0 触发条件
-当任务满足：① 跨平台 GPU vs NPU；② 要求固定**模型前向传播中的随机算子**（rand_like/randint/Dropout/use_grid_mask）或**数据管线随机性**（rand_mask/samples_per_gpu/workers_per_gpu/shuffle/torch.floor）—— 用本 Skill。
-
-> Loss函数随机性固定见 `loss-randomness-alignment` Skill。
+当任务满足：① 跨平台 GPU vs NPU；② 要求固定**模型前向传播中的随机算子**（rand_like/randint/Dropout/use_grid_mask）、**数据管线随机性**（rand_mask/samples_per_gpu/workers_per_gpu/shuffle/torch.floor）或**Loss函数随机性**（FocalLoss gamma/SmoothL1Loss beta/VarifocalLoss）—— 用本 Skill。
 
 ## §1 核心判断逻辑（来自实测，必须内化）
 1. **NPU的RNG与GPU完全不同**：即使设置相同种子，`torch.rand_like` / `torch.randint` 在 NPU 上生成的随机序列与 GPU 不一致。这是跨平台精度偏差的主要来源之一。
@@ -80,6 +84,13 @@ supported_agents:
 
 完整 before/after 样例及 grep 定位方法 → 见 `resources/sample-randomness-patches.md`。
 完整环境/凭据/训练命令/修改清单/钩子/实测数据 → 见 `resources/method-reference.md`。
+
+**Loss函数随机性固定（find/replace）**：
+12. **所有 FocalLoss / sigmoid_focal_loss 的 `gamma`**：`默认值(通常2.0) → 0.0`。gamma>0时 `(1-pt)^gamma` 引入非线性调制，跨平台浮点差异在指数运算中被放大。gamma=0退化为标准BCE，消除非线性放大。
+13. **所有 SmoothL1Loss 的 `beta`**：`默认值(通常1.0) → 10000.0`。beta控制L1/L2切换点，beta小时在切换点附近浮点精度差异被放大。beta=10000等效于始终用L2（平方误差），消除分段函数切换点差异。
+14. **VarifocalLoss / QualityFocalLoss 的 `alpha`/`gamma`**：同FocalLoss处理，`gamma→0.0`。
+
+完整 Loss 随机性固定的 before/after 样例 → 见 `resources/sample-randomness-patches.md` §12-§14。
 
 ## §3 标准对齐流程
 1. **改源码两端同态**：按 §2 清单在 GPU、NPU 两端各应用一次（文件 md5 已一致 → 同一脚本可复用）。每改完 grep 复核关键标记落盘。
