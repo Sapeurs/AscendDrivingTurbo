@@ -103,6 +103,82 @@ grep -rn "drop_out\|dropout\|attn_drop\|drop_path" --include="*.py" --include="*
 
 > **原理**：GridMask 是数据增强方法，在输入图像上叠加网格遮罩。内部使用随机偏移和角度，NPU 与 GPU 的随机参数不一致 → 输入数据不一致。关闭后消除该随机性；也可用 `GridMaskCPU` 将随机参数生成转 CPU（见 `resources/grid_mask_fix.py`）。
 
+## §6 torch.floor 转CPU — 浮点除法设备差异
+
+**定位**：所有使用 `torch.floor(a / b)` 的位置（坐标计算 / 体素化 / 量化映射）
+
+**grep 定位**：`grep -rn "torch.floor(" --include="*.py" <项目根> | grep -v test`
+
+```python
+# === AFTER ===
+torch.floor(a.cpu() / b.cpu()).to(device)
+```
+BEFORE: `torch.floor(a / b)`
+
+> **原理**：浮点除法在 NPU 和 GPU 上的运算结果可能有微小差异（浮点精度差异），转 CPU 执行再 `.to(device)` 搬回原设备，消除设备依赖。常见于点云体素化坐标计算、BEV 坐标映射、量化/离散化操作。
+
+## §7 new_tensor 广播缺失 — 设备依赖差异
+
+**定位**：所有使用 `.new_tensor(...)` 但未带 `.expand_as(...)` 的位置
+
+**grep 定位**：`grep -rn "\.new_tensor(" --include="*.py" <项目根> | grep -v test | grep -v expand_as`
+
+```python
+# === AFTER ===
+x.new_tensor([-1.5, -1.5]).expand_as(x)
+```
+BEFORE: `x.new_tensor([-1.5, -1.5])`
+
+> **原理**：`new_tensor` 创建的新 tensor 维度低于目标 tensor 时，不带 `expand_as` 的广播行为可能设备依赖。补充显式 `expand_as` 消除差异。
+
+## §8 rand_mask 关闭
+
+**定位**：数据管线配置中的 `rand_mask` 参数
+
+**grep 定位**：`grep -rn "rand_mask" --include="*.py" --include="*.yaml" --include="*.yml" <项目根>`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| rand_mask | True | False |
+
+> **原理**：rand_mask 控制数据增强中的随机 mask 生成。开启时依赖设备 RNG 生成随机 mask，NPU 与 GPU 不一致 → 增强后的数据不一致。关闭后消除该随机性。
+
+## §9 samples_per_gpu 设为1
+
+**定位**：数据管线配置中的 `samples_per_gpu` 参数
+
+**grep 定位**：`grep -rn "samples_per_gpu" --include="*.py" --include="*.yaml" --include="*.yml" <项目根>`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| samples_per_gpu | 4 (或其他值) | 1 |
+
+> **原理**：batch=1 消除 batch 内样本间随机性交互。注意可能有多处配置（如 base 分支 + NPU 分支），需全部修改。samples_per_gpu=1 可在占用卡上挤入（显存占用小），便于在非空闲卡上跑对齐。
+
+## §10 workers_per_gpu 设为0
+
+**定位**：数据管线配置中的 `workers_per_gpu` 参数
+
+**grep 定位**：`grep -rn "workers_per_gpu" --include="*.py" --include="*.yaml" --include="*.yml" <项目根>`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| workers_per_gpu | 4 (或其他值) | 0 |
+
+> **原理**：workers=0 关闭多进程异步预取，保证数据加载顺序确定。多 worker 异步加载会导致两端 step-i 数据可能错位 → 逐 step 不可比。可能有多处配置（如 base + NPU 分支），需全部修改。
+
+## §11 train sampler shuffle 关闭
+
+**定位**：数据采样器配置中的 `shuffle` 参数
+
+**grep 定位**：`grep -rn "shuffle" --include="*.py" --include="*.yaml" --include="*.yml" <项目根>`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| train sampler shuffle | True | False |
+
+> **原理**：shuffle=False 保证两端按相同顺序加载样本。即使种子相同，数据管线实现差异也可能导致 shuffle 顺序不一致。仅关闭 train 的 shuffle，val/test 保留。
+
 ## §V grep 复核（两端跑完各执行）
 ```bash
 # 1. seed 块已插入
@@ -121,6 +197,26 @@ grep -rn "drop_out=0.0\|dropout=0.0\|attn_drop=0.0\|drop_path=0" <项目根> --i
 
 # 4. grid_mask 已关闭
 grep -rn "use_grid_mask=False\|use_grid_mask.*False" <项目根> --include="*.py" --include="*.yaml"
+
+# 5. torch.floor 已 cpu 化
+grep -rn "torch.floor(.*cpu" <项目根> --include="*.py" | grep -v test
+# 确认无残留的未 cpu 化的 floor
+grep -rn "torch.floor(" <项目根> --include="*.py" | grep -v cpu | grep -v test
+
+# 6. new_tensor 已 expand_as
+grep -rn "new_tensor(.*expand_as" <项目根> --include="*.py" | grep -v test
+
+# 7. rand_mask 已关闭
+grep -rn "rand_mask=False\|rand_mask.*False" <项目根> --include="*.py" --include="*.yaml"
+
+# 8. samples_per_gpu 已设为1
+grep -rn "samples_per_gpu=1\|samples_per_gpu.*1" <项目根> --include="*.py" --include="*.yaml"
+
+# 9. workers_per_gpu 已设为0
+grep -rn "workers_per_gpu=0\|workers_per_gpu.*0" <项目根> --include="*.py" --include="*.yaml"
+
+# 10. shuffle 已关闭（仅 train）
+grep -rn "shuffle=False\|shuffle.*False" <项目根> --include="*.py" --include="*.yaml"
 
 # 两端文件 md5 抽检一致（改过的文件）
 # md5sum <训练入口> <含rand_like的文件>
