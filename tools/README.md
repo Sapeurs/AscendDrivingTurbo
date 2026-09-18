@@ -14,6 +14,10 @@
 | `device_check.py` | Python | NPU/CUDA 设备可用性检测 |
 | `func_diff_core.py` | Python | 函数差异检测核心 |
 | `func_diff_runner.py` | Python | 函数差异检测执行器 |
+| `train_profiler.py` | Python 训练插桩 | NPU 训练性能采集（torch_npu Profiler，环境变量零侵入开关） |
+| `precision_debugger.py` | Python 训练插桩 | msprobe 精度数据采集（精度比对 dump，环境变量零侵入开关） |
+| `precision_debugger_config.json` | 配置 | 精度采集基础配置（`precision_debugger.py` 默认加载） |
+| `loss_graph_check.py` | Python 训练插桩 | 分布式 Loss 一致性检测（反向断图 / 前向 loss 缺失，定位各 rank 分支不一致问题） |
 
 ## 快速开始
 
@@ -46,6 +50,47 @@ python tools/ascend_env_runner.py diagnose train
 python tools/ascend_env_runner.py diagnose --all
 ```
 输出状态：`OK`=正确 / `WARN`=可优化 / `ERROR`=错误 / `UNSET`=未设置。
+
+### 4. 训练过程插桩（性能 / 精度 / 断图检测）
+
+三个插桩工具均由环境变量驱动，未设置对应变量时自动关闭，对训练零侵入，可长期留在训练脚本中。
+
+```bash
+# 性能采集：level 0~3 控制调用栈/内存/算子形状，结果用 MindStudio Insight 分析
+NPU_PROFILER_DIR=./prof_data NPU_PROFILER_LEVEL=2 bash train.sh
+
+# 精度采集：dump 指定 step 的算子输入输出，配合 msprobe 比对脚本定位精度问题
+NPU_PRECISION_DUMP_PATH=./dump_data NPU_PRECISION_DUMP_STEP=0,5,10 bash train.sh
+
+# Loss 一致性检测：检测各 rank 间的反向断图 / 前向 loss 缺失问题，
+# 定位数据或计算分支不一致（BROKEN 不必然卡死，共享参数时反向可完成，
+# 但通常意味着业务逻辑不严谨，建议排查）
+NPU_CHECK_GRAPH_CONSISTENCY_STEP=50,100 bash train.sh
+```
+
+训练脚本中的插入位置（详见各文件 docstring）：
+
+```python
+from train_profiler import init_npu_profiler
+from precision_debugger import init_npu_precision_debugger
+from loss_graph_check import check_loss_graph_consistency
+
+prof = init_npu_profiler()                    # 未设置环境变量时返回 None
+debugger = init_npu_precision_debugger(model)
+if prof is not None: prof.start()
+if debugger is not None: debugger.start()
+
+for iter_count, batch in enumerate(dataloader):
+    loss_dict = forward_and_compute_loss(model, batch)  # 前向 + loss 计算
+    # Loss 一致性检测：须在反向传播前调用（此时各 rank 的 gradFn 已生成）
+    check_loss_graph_consistency(loss_dict, loss_module_map, rank, world_size, iter_count)
+    backward_and_update(loss_dict)                      # 反向 + 参数更新
+    if prof is not None: prof.step()
+    if debugger is not None: debugger.step()
+
+if prof is not None: prof.stop()
+if debugger is not None: debugger.stop()
+```
 
 ## 命令清单
 
