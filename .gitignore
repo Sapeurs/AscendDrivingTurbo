@@ -55,3 +55,4 @@ htmlcov/
 !package.json
 !models/funasr/lang_zh.json
 !models/funasr/hotwords_template.json
+!tools/precision_debugger_config.json
