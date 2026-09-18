@@ -218,6 +218,63 @@ grep -rn "workers_per_gpu=0\|workers_per_gpu.*0" <项目根> --include="*.py" --
 # 10. shuffle 已关闭（仅 train）
 grep -rn "shuffle=False\|shuffle.*False" <项目根> --include="*.py" --include="*.yaml"
 
+# 11. FocalLoss gamma 已设为0
+grep -rn "gamma=0.0\|gamma=0," <项目根> --include="*.py" --include="*.yaml"
+# 确认无残留的 gamma=2.0
+grep -rn "gamma=2" <项目根> --include="*.py" --include="*.yaml"
+
+# 12. SmoothL1Loss beta 已设为10000
+grep -rn "beta=10000" <项目根> --include="*.py" --include="*.yaml"
+# 确认无残留的 beta=1.0
+grep -rn "beta=1.0\|beta=1," <项目根> --include="*.py" --include="*.yaml" | grep -i smooth
+
 # 两端文件 md5 抽检一致（改过的文件）
 # md5sum <训练入口> <含rand_like的文件>
 ```
+
+## §12 FocalLoss gamma → 0.0
+
+**定位**：所有 FocalLoss / sigmoid_focal_loss / VarifocalLoss / QualityFocalLoss 配置中的 `gamma` 参数
+
+**grep 定位**：`grep -rn "gamma" --include="*.py" --include="*.yaml" --include="*.yml" <项目根> | grep -v test`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| gamma（所有FocalLoss系列） | 2.0 (默认值) | 0.0 |
+
+> **原理**：FocalLoss 公式 `alpha * (1-pt)^gamma * bce`。gamma>0 时 `(1-pt)^gamma` 引入非线性调制，跨平台浮点差异在指数运算中被放大。gamma=0 时 `(1-pt)^0 = 1`，退化为标准 BCE，消除非线性放大。
+>
+> **自驾领域常见出现位置**：
+> - 3D检测分类 loss（如 sparse4d head 的 mod_loss_cls）
+> - 占用预测分类 loss（如 occ head 的 focal_gamma）
+> - BEV分割分类 loss
+> - 交叉口/交通灯检测分类 loss
+
+## §13 SmoothL1Loss beta → 10000.0
+
+**定位**：所有 SmoothL1Loss / smooth_l1_loss 配置中的 `beta` 参数
+
+**grep 定位**：`grep -rn "beta" --include="*.py" --include="*.yaml" --include="*.yml" <项目根> | grep -iv test | grep -i smooth`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| beta（所有SmoothL1Loss） | 1.0 (默认值) | 10000.0 |
+
+> **原理**：SmoothL1Loss 是分段函数：`|x| < beta` 时用 `0.5*x^2/beta`，否则用 `|x|-0.5*beta`。beta 小时在切换点（`|x|≈beta`）附近，NPU 和 GPU 的浮点精度差异会导致一个用 L1、另一个用 L2 → loss 不一致。beta=10000 时等效于始终用 L2（平方误差），消除分段函数切换点差异。
+>
+> **自驾领域常见出现位置**：
+> - 3D检测回归 loss（如 box 回归、iou 回归）
+> - DN（Denoising）box/iou 回归 loss
+> - 轨迹回归 loss
+
+## §14 VarifocalLoss / QualityFocalLoss gamma → 0.0
+
+**定位**：VarifocalLoss / QualityFocalLoss 配置中的 `gamma`/`alpha` 参数
+
+**grep 定位**：`grep -rn "Varifocal\|QualityFocal\|varifocal\|quality_focal" --include="*.py" --include="*.yaml" <项目根>`
+
+| 项 | BEFORE | AFTER |
+|---|---|---|
+| gamma（Varifocal/QualityFocal） | 2.0 (默认值) | 0.0 |
+
+> **原理**：VarifocalLoss 和 QualityFocalLoss 都基于 FocalLoss 的非线性调制机制，gamma>0 会引入跨平台浮点差异放大。gamma=0 消除非线性项。处理方式与 FocalLoss 完全一致。
