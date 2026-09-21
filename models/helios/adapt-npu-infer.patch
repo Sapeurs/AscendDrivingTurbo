@@ -1,0 +1,161 @@
+From 293326e0dcfae575698f5ffd50ebe63902f8b329 Mon Sep 17 00:00:00 2001
+From: Romi <luomin1123@noreply.gitcode.com>
+Date: Mon, 21 Sep 2026 10:17:42 +0800
+Subject: [PATCH] adapt npu infer
+
+---
+ .../scheduling_helios_diffusers.py            |  8 +++--
+ .../transformer_helios_diffusers.py           | 35 ++++++++++++++++++-
+ infer_helios.py                               |  8 +++--
+ train_helios.py                               |  1 +
+ 4 files changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/helios/diffusers_version/scheduling_helios_diffusers.py b/helios/diffusers_version/scheduling_helios_diffusers.py
+index e6c1ad2..48e47f5 100644
+--- a/helios/diffusers_version/scheduling_helios_diffusers.py
++++ b/helios/diffusers_version/scheduling_helios_diffusers.py
+@@ -236,7 +236,7 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
+             sigmas = torch.from_numpy(ratios)
+ 
+         self.timesteps = torch.from_numpy(timesteps).to(device=device)
+-        self.sigmas = torch.cat([sigmas, torch.zeros(1)]).to(device=device)
++        self.sigmas = torch.cat([sigmas, torch.zeros(1)]).to(device=device).float()
+ 
+         self._step_index = None
+         self.reset_scheduler_history()
+@@ -506,6 +506,8 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
+             sigma_t, sigma_s0 = self.sigmas[self.step_index + 1], self.sigmas[self.step_index]
+         else:
+             sigma_t, sigma_s0 = sigma_next, sigma
++        sigma_t = sigma_t.float()
++        sigma_s0 = sigma_s0.float()
+         alpha_t, sigma_t = self._sigma_to_alpha_sigma_t(sigma_t)
+         alpha_s0, sigma_s0 = self._sigma_to_alpha_sigma_t(sigma_s0)
+ 
+@@ -646,6 +648,8 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
+             sigma_t, sigma_s0 = self.sigmas[self.step_index], self.sigmas[self.step_index - 1]
+         else:
+             sigma_t, sigma_s0 = sigma, sigma_before
++        sigma_t = sigma_t.float()
++        sigma_s0 = sigma_s0.float()
+         alpha_t, sigma_t = self._sigma_to_alpha_sigma_t(sigma_t)
+         alpha_s0, sigma_s0 = self._sigma_to_alpha_sigma_t(sigma_s0)
+ 
+@@ -839,7 +843,7 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
+         # use higher precision for calculations
+         original_dtype = flow_pred.dtype
+         device = flow_pred.device
+-        flow_pred, xt, sigmas, timesteps = (x.double().to(device) for x in (flow_pred, xt, sigmas, timesteps))
++        flow_pred, xt, sigmas, timesteps = (x.float().to(device) for x in (flow_pred, xt, sigmas, timesteps))
+ 
+         timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
+         sigma_t = sigmas[timestep_id].reshape(-1, 1, 1, 1, 1)
+diff --git a/helios/diffusers_version/transformer_helios_diffusers.py b/helios/diffusers_version/transformer_helios_diffusers.py
+index aec1d75..2a8c377 100644
+--- a/helios/diffusers_version/transformer_helios_diffusers.py
++++ b/helios/diffusers_version/transformer_helios_diffusers.py
+@@ -17,6 +17,7 @@ from functools import lru_cache
+ from typing import Any
+ 
+ import torch
++import torch_npu
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+@@ -32,6 +33,7 @@ from diffusers.models.modeling_utils import ModelMixin
+ from diffusers.models.normalization import FP32LayerNorm
+ from diffusers.utils import apply_lora_scale, logging
+ from diffusers.utils.torch_utils import maybe_allow_in_graph
++from diffusers.utils.import_utils import is_torch_npu_available
+ 
+ 
+ logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
+@@ -43,7 +45,12 @@ def pad_for_3d_conv(x, kernel_size):
+     pad_t = (pt - (t % pt)) % pt
+     pad_h = (ph - (h % ph)) % ph
+     pad_w = (pw - (w % pw)) % pw
+-    return torch.nn.functional.pad(x, (0, pad_w, 0, pad_h, 0, pad_t), mode="replicate")
++    pad = (0, pad_w, 0, pad_h, 0, pad_t)
++    # NPU's aclnnReplicationPad3d does not support bfloat16; upcast to fp32 for
++    # the pad op, then restore the original dtype (semantically equivalent).
++    if is_torch_npu_available() and x.dtype == torch.bfloat16:
++        return F.pad(x.float(), pad, mode="replicate").to(x.dtype)
++    return F.pad(x, pad, mode="replicate")
+ 
+ 
+ def center_down_sample_3d(x, kernel_size):
+@@ -54,6 +61,32 @@ def apply_rotary_emb_transposed(
+     hidden_states: torch.Tensor,
+     freqs_cis: torch.Tensor,
+ ):
++    if (
++        is_torch_npu_available()
++        and hidden_states.dim() == 4
++        and freqs_cis.dim() == 3
++        and hidden_states.shape[0] == freqs_cis.shape[0]
++        and hidden_states.shape[1] == freqs_cis.shape[1]
++    ):
++        cos, sin = freqs_cis.unsqueeze(-2).chunk(2, dim=-1)
++        r1 = cos[..., 0::2].repeat_interleave(2, dim=-1).to(hidden_states.dtype)
++        r2 = sin[..., 1::2].repeat_interleave(2, dim=-1).to(hidden_states.dtype)
++        # aclnnRotaryPositionEmbedding rejects x[B>1,S,H,D] with cos[B>1,S,1,D]
++        # RoPE freqs are per-sample (frame_indices differ across
++        # the batch), so batch-collapsing cos/sin is INCORRECT; loop over the
++        # batch and call the kernel once per sample (verified 1 ULP vs math).
++        if hidden_states.shape[0] > 1:
++            outs = []
++            for b in range(hidden_states.shape[0]):
++                outs.append(
++                    torch_npu.npu_rotary_mul(
++                        hidden_states[b : b + 1], r1[b : b + 1], r2[b : b + 1],
++                        rotary_mode="interleave",
++                    )
++                )
++            return torch.cat(outs, dim=0)
++        return torch_npu.npu_rotary_mul(hidden_states, r1, r2, rotary_mode="interleave")
++    
+     x_1, x_2 = hidden_states.unflatten(-1, (-1, 2)).unbind(-1)
+     cos, sin = freqs_cis.unsqueeze(-2).chunk(2, dim=-1)
+     out = torch.empty_like(hidden_states)
+diff --git a/infer_helios.py b/infer_helios.py
+index e20d949..aa8720d 100644
+--- a/infer_helios.py
++++ b/infer_helios.py
+@@ -16,6 +16,7 @@ from tqdm import tqdm
+ 
+ if importlib.util.find_spec("torch_npu") is not None:
+     import torch_npu
++    from torch_npu.contrib import transfer_to_npu
+ else:
+     torch_npu = None
+ 
+@@ -242,10 +243,11 @@ def main():
+     )
+     if not args.enable_compile:
+         transformer = replace_rmsnorm_with_fp32(transformer)
+-        transformer = replace_all_norms_with_flash_norms(transformer)
+-        replace_rope_with_flash_rope()
++        if torch_npu is None:
++            transformer = replace_all_norms_with_flash_norms(transformer)
++            replace_rope_with_flash_rope()
+ 
+-    if not args.disable_flash_attention:        
++    if not args.disable_flash_attention and torch_npu is None:
+         cuda_major = torch.cuda.get_device_capability()[0]
+         if cuda_major >= 9:
+             # H100/H800 (SM90+) with FA3
+diff --git a/train_helios.py b/train_helios.py
+index eb41028..44b7bbd 100644
+--- a/train_helios.py
++++ b/train_helios.py
+@@ -629,6 +629,7 @@ def main(args):
+             )
+ 
+         lora_state_dict = HeliosPipeline.lora_state_dict(input_dir)
++        lora_state_dict = HeliosPipeline.lora_state_dict(input_dir, weight_name="pytorch_lora_weights.safetensors")
+ 
+         transformer_state_dict = {
+             f"{k.replace('transformer.', '')}": v for k, v in lora_state_dict.items() if k.startswith("transformer.")
+-- 
+2.33.0
+
