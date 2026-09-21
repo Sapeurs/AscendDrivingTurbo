@@ -1,0 +1,274 @@
+From 0a2619e36cb54d68e4562fa5d53ac8cbd2113851 Mon Sep 17 00:00:00 2001
+Date: Sun, 20 Sep 2026 19:11:17 +0800
+Subject: [PATCH] adapt npu training
+
+---
+ .../helios_kernels/attention_dispatch.py      | 97 +++++++++++++++----
+ helios/modules/helios_kernels/fp32_rmsnorm.py |  3 -
+ helios/modules/transformer_helios.py          |  8 +-
+ scripts/training/train_ddp_npu.sh             | 68 +++++++++++++
+ train_helios.py                               | 10 +-
+ 5 files changed, 160 insertions(+), 26 deletions(-)
+ create mode 100644 scripts/training/train_ddp_npu.sh
+
+diff --git a/helios/modules/helios_kernels/attention_dispatch.py b/helios/modules/helios_kernels/attention_dispatch.py
+index 1fd606c..b99f917 100644
+--- a/helios/modules/helios_kernels/attention_dispatch.py
++++ b/helios/modules/helios_kernels/attention_dispatch.py
+@@ -1,26 +1,85 @@
+ import torch
+-from kernels import get_kernel
++from diffusers.utils.import_utils import is_torch_npu_available
+ 
++if not is_torch_npu_available():
++    from kernels import get_kernel
+ 
+-try:
+-    # FA3 Only support Hopper (SM90, H100/H800)
+-    major, _ = torch.cuda.get_device_capability()
+-    if major < 9:
+-        raise RuntimeError("FA3 requires Hopper (SM90+), current GPU not supported")
+-    flash_attn3 = get_kernel("kernels-community/flash-attn3")
+-    flash_attn_func = flash_attn3.flash_attn_func
+-    flash_attn_varlen_func = flash_attn3.flash_attn_varlen_func
+-    print("Flash Attn 3 is installed!")
+-except (ImportError, RuntimeError):
+     try:
+-        flash_attn2 = get_kernel("kernels-community/flash-attn2")
+-        flash_attn_func = flash_attn2.flash_attn_func
+-        flash_attn_varlen_func = flash_attn2.flash_attn_varlen_func
+-        print("Flash Attn 2 is installed!")
+-    except ImportError:
+-        print("Flash Attn 2 / 3 is not installed!")
+-        flash_attn_varlen_func = None
+-        flash_attn_func = None
++        # FA3 Only support Hopper (SM90, H100/H800)
++        major, _ = torch.cuda.get_device_capability()
++        if major < 9:
++            raise RuntimeError("FA3 requires Hopper (SM90+), current GPU not supported")
++        flash_attn3 = get_kernel("kernels-community/flash-attn3")
++        flash_attn_func = flash_attn3.flash_attn_func
++        flash_attn_varlen_func = flash_attn3.flash_attn_varlen_func
++        print("Flash Attn 3 is installed!")
++    except (ImportError, RuntimeError):
++        try:
++            flash_attn2 = get_kernel("kernels-community/flash-attn2")
++            flash_attn_func = flash_attn2.flash_attn_func
++            flash_attn_varlen_func = flash_attn2.flash_attn_varlen_func
++            print("Flash Attn 2 is installed!")
++        except ImportError:
++            print("Flash Attn 2 / 3 is not installed!")
++            flash_attn_varlen_func = None
++            flash_attn_func = None
++else:
++    flash_attn_varlen_func = None
++    flash_attn_func = None
++
++
++# NPU fallback: flash-attn3/2 kernels are CUDA-only and unavailable on Ascend.
++# Use torch_npu.npu_fusion_attention (fused aclnnFlashAttention) instead of
++if is_torch_npu_available() and flash_attn_func is None:
++    import torch_npu  # noqa: F401
++
++    def _npu_fused_attn(q, k, v, head_num, scale):
++        # q, k, v: BNSD [B, head_num, S, D]; returns [B, head_num, Sq, D]
++        if not q.is_contiguous():
++            q = q.contiguous()
++        if not k.is_contiguous():
++            k = k.contiguous()
++        if not v.is_contiguous():
++            v = v.contiguous()
++        out = torch_npu.npu_fusion_attention(
++            q, k, v, head_num, input_layout="BNSD", scale=scale, keep_prob=1.0
++        )
++        return out[0] if isinstance(out, tuple) else out
++
++    @torch.compiler.disable
++    def flash_attn_func(q, k, v):
++        # q, k, v: [B, L, H, C] -> BNSD [B, H, L, C]
++        H = q.shape[2]
++        scale = 1.0 / (q.shape[-1] ** 0.5)
++        out = _npu_fused_attn(
++            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), H, scale
++        )
++        return out.transpose(1, 2)
++
++    @torch.compiler.disable
++    def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
++        # q: [Tq, H, C], k/v: [Tkv, H, C]; cu_seqlens are cumulative boundaries.
++        cu_q = cu_seqlens_q.tolist() if torch.is_tensor(cu_seqlens_q) else list(cu_seqlens_q)
++        cu_kv = cu_seqlens_kv.tolist() if torch.is_tensor(cu_seqlens_kv) else list(cu_seqlens_kv)
++        H = q.shape[1]
++        scale = 1.0 / (q.shape[-1] ** 0.5)
++        n_seg = min(len(cu_q), len(cu_kv)) - 1
++        outs = []
++        for i in range(n_seg):
++            lq = cu_q[i + 1] - cu_q[i]
++            if lq <= 0:
++                outs.append(q[cu_q[i]:cu_q[i + 1]])
++                continue
++            qs = q[cu_q[i]:cu_q[i + 1]].transpose(0, 1)  # [H, Lq, C]
++            ks = k[cu_kv[i]:cu_kv[i + 1]].transpose(0, 1)  # [H, Lkv, C]
++            vs = v[cu_kv[i]:cu_kv[i + 1]].transpose(0, 1)
++            out = _npu_fused_attn(
++                qs.unsqueeze(0), ks.unsqueeze(0), vs.unsqueeze(0), H, scale
++            )  # [1, H, Lq, C]
++            outs.append(out.squeeze(0).transpose(0, 1))  # [Lq, H, C]
++        return torch.cat(outs, 0)
++
++    print("NPU fused flash-attention (npu_fusion_attention) enabled.")
+ 
+ 
+ try:
+diff --git a/helios/modules/helios_kernels/fp32_rmsnorm.py b/helios/modules/helios_kernels/fp32_rmsnorm.py
+index 51d565f..5a017cf 100644
+--- a/helios/modules/helios_kernels/fp32_rmsnorm.py
++++ b/helios/modules/helios_kernels/fp32_rmsnorm.py
+@@ -27,9 +27,6 @@ def replace_rmsnorm_with_fp32(model):
+ 
+ class FP32RMSNorm(RMSNorm):
+     def forward(self, hidden_states):
+-        if is_torch_npu_available():
+-            raise ValueError("FP32RMSNorm is not available on NPU")
+-
+         if not is_torch_version(">=", "2.4"):
+             raise ValueError("FP32RMSNorm is only available in PyTorch 2.4 or higher")
+ 
+diff --git a/helios/modules/transformer_helios.py b/helios/modules/transformer_helios.py
+index 7e1c654..eaed09e 100644
+--- a/helios/modules/transformer_helios.py
++++ b/helios/modules/transformer_helios.py
+@@ -40,6 +40,7 @@ from diffusers.models.modeling_utils import ModelMixin
+ from diffusers.models.normalization import FP32LayerNorm
+ from diffusers.utils import apply_lora_scale, deprecate, logging
+ from diffusers.utils.torch_utils import maybe_allow_in_graph
++from diffusers.utils.import_utils import is_torch_npu_available
+ 
+ from .helios_kernels import attn_varlen_func, create_navit_attention_masks
+ 
+@@ -53,7 +54,12 @@ def pad_for_3d_conv(x, kernel_size):
+     pad_t = (pt - (t % pt)) % pt
+     pad_h = (ph - (h % ph)) % ph
+     pad_w = (pw - (w % pw)) % pw
+-    return torch.nn.functional.pad(x, (0, pad_w, 0, pad_h, 0, pad_t), mode="replicate")
++    pad = (0, pad_w, 0, pad_h, 0, pad_t)
++    # NPU's aclnnReplicationPad3d does not support bfloat16; upcast to fp32 for
++    # the pad op, then restore the original dtype (semantically equivalent).
++    if is_torch_npu_available() and x.dtype == torch.bfloat16:
++        return F.pad(x.float(), pad, mode="replicate").to(x.dtype)
++    return F.pad(x, pad, mode="replicate")
+ 
+ 
+ def center_down_sample_3d(x, kernel_size):
+diff --git a/scripts/training/train_ddp_npu.sh b/scripts/training/train_ddp_npu.sh
+new file mode 100644
+index 0000000..1da1ba1
+--- /dev/null
++++ b/scripts/training/train_ddp_npu.sh
+@@ -0,0 +1,68 @@
++#!/bin/bash
++export WANDB_MODE="offline"
++export WANDB_API_KEY=""
++export TOKENIZERS_PARALLELISM=false
++
++export OMNISTORE_LOAD_STRICT_MODE=0
++export OMNISTORE_LOGGING_LEVEL=ERROR
++
++#################################################################
++## Torch / NPU allocator
++#################################################################
++export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
++export ACLNN_CACHE_LIMIT=100000
++export HOST_CACHE_CAPACITY=20
++
++#################################################################
++## HCCL (Ascend collective lib, replaces NCCL)
++#################################################################
++export HCCL_DEBUG=WARN
++export HCCL_CONNECT_TIMEOUT=3600   # seconds
++export HCCL_EXEC_TIMEOUT=3600       # seconds
++export HCCL_IF_BASE_PORT=26000
++
++#################################################################
++## HuggingFace offline
++#################################################################
++# All model weights in the configs are local paths, so offline is safe and
++# avoids the flash-attn kernel download attempt that crashes on NPU.
++export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
++export TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-1}
++
++#################################################################
++## Distributed config (single node)
++#################################################################
++# Auto-detect NPU count; override with NUM_NPU=...
++if [ -z "${NUM_NPU:-}" ]; then
++    NUM_NPU=${NUM_NPU_DEFAULT:-16}
++fi
++if [ -z "${NUM_NPU}" ] || [ "${NUM_NPU}" = "0" ]; then
++    echo "[ERROR] No NPU detected. Set NUM_NPU manually, e.g. NUM_NPU=16 bash $0" >&2
++    exit 1
++fi
++
++NUM_MACHINES=1
++MACHINE_RANK=0
++MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
++MASTER_PORT=${MASTER_PORT:-29500}
++
++# Allow running any stage: bash train_ddp_npu.sh [stage_1_post.yaml]
++# (CONFIG_NAME already resolved near the top for the allocator choice.)
++CONFIG_NAME=${1:-stage_1_init.yaml}
++CONFIG_PATH="scripts/training/configs/${CONFIG_NAME}"
++LOG_NAME="${CONFIG_NAME%.yaml}"
++if [ ! -f "${CONFIG_PATH}" ]; then
++    echo "[ERROR] config not found: ${CONFIG_PATH}" >&2
++    exit 1
++fi
++
++ACCELERATE_ARGS="--num_machines ${NUM_MACHINES} --machine_rank ${MACHINE_RANK} --num_processes ${NUM_NPU} --main_process_ip ${MASTER_ADDR} --main_process_port ${MASTER_PORT}"
++
++echo -e "\033[31mACCELERATE_ARGS: ${ACCELERATE_ARGS}\033[0m"
++echo -e "\033[31mCONFIG: ${CONFIG_PATH}\033[0m"
++
++accelerate launch \
++    ${ACCELERATE_ARGS} \
++    train_helios.py \
++    --config ${CONFIG_PATH} \
++    2>&1 | tee "./train_${LOG_NAME}.log"
+diff --git a/train_helios.py b/train_helios.py
+index 6ffc4c2..eb41028 100644
+--- a/train_helios.py
++++ b/train_helios.py
+@@ -99,6 +99,9 @@ from diffusers.utils.torch_utils import is_compiled_module
+ if is_wandb_available():
+     import wandb
+ 
++if is_torch_npu_available():
++    from torch_npu.contrib import transfer_to_npu
++
+ # Will error if the minimal version of diffusers is not installed. Remove at your own risks.
+ check_min_version("0.36.0.dev0")
+ 
+@@ -145,7 +148,7 @@ def main(args):
+ 
+     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
+     kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+-    init_kwargs = InitProcessGroupKwargs(backend="nccl", timeout=timedelta(seconds=1800))
++    init_kwargs = InitProcessGroupKwargs(backend="hccl" if is_torch_npu_available() else "nccl", timeout=timedelta(seconds=1800))
+ 
+     # Support 2 models training using deepspeed.
+     # https://huggingface.co/docs/accelerate/usage_guides/deepspeed_multiple_model
+@@ -320,8 +323,9 @@ def main(args):
+         transformer_additional_kwargs=transformer_additional_kwargs,
+     )
+     transformer = replace_rmsnorm_with_fp32(transformer)
+-    transformer = replace_all_norms_with_flash_norms(transformer)
+-    replace_rope_with_flash_rope()
++    if not is_torch_npu_available():
++        transformer = replace_all_norms_with_flash_norms(transformer)
++        replace_rope_with_flash_rope()
+ 
+     # load dmd real score model
+     if args.training_config.is_train_dmd:
+-- 
+2.33.0
+
