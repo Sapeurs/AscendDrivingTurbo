@@ -2,8 +2,9 @@
 
 本目录提供 Helios 框架在昇腾 NPU 上的训练与推理适配补丁，在基线代码上应用补丁后即可使用 NPU 进行分布式训练和推理：
 
-- `adapt-npu-training.patch`：NPU 分布式训练适配
+- `adapt-npu-training.patch`：NPU 分布式训练（DDP）适配
 - `adapt-npu-infer.patch`：NPU 推理适配（基于训练补丁生成，需先应用训练补丁）
+- `adapt-npu-deepspeed.patch`：NPU DeepSpeed ZeRO-3 训练适配（基于训练补丁生成，需先应用训练补丁）
 
 ## 1 训练适配补丁（adapt-npu-training.patch）
 
@@ -48,13 +49,39 @@ python infer_helios.py
 
 参数详见 `python infer_helios.py --help`。
 
-## 3 应用补丁
+## 3 DeepSpeed 适配补丁（adapt-npu-deepspeed.patch）
 
-在 Helios 基线代码仓库根目录按顺序执行（推理补丁基于训练补丁生成，必须后应用）：
+补丁共修改 3 个文件，覆盖以下适配点：
+
+| 文件 | 适配点 |
+|------|--------|
+| `scripts/training/train_deepspeed_npu.sh` | 新增 NPU DeepSpeed ZeRO-3 训练启动脚本（`DS_ACCELERATOR=npu`，HCCL 通信、NPU 内存分配器等环境变量配置，通过 accelerate + ZeRO-3 配置拉起） |
+| `tools/gen_negative_prompt_embeds.py` | 新增负向提示词 embeds 预计算脚本，生成 `./negative_prompt_embeds.pt`（ZeRO-3 下绕过 text_encoder 的前置步骤） |
+| `train_helios.py` | ZeRO-3 分片会导致 UMT5 text_encoder 权重被错误切分（q_proj 形状错误），DeepSpeed 模式下改为加载预计算的 `negative_prompt_embeds.pt` 并跳过 text_encoder，相关调用增加 None 保护 |
+
+### 3.1 启动 DeepSpeed 训练
+
+```bash
+# 1. 先预计算负向提示词 embeds（仓库根目录执行，生成 ./negative_prompt_embeds.pt）
+python tools/gen_negative_prompt_embeds.py --model /path/to/Helios-Base
+
+# 2. 启动 ZeRO-3 训练（默认 stage_1_init.yaml）
+bash scripts/training/train_deepspeed_npu.sh
+
+# 指定卡数和配置
+NUM_NPU=8 bash scripts/training/train_deepspeed_npu.sh stage_1_post.yaml
+```
+
+ZeRO-3 配置使用 `scripts/accelerate_configs/multi_node_example_zero3.yaml`；无需 DeepSpeed 时使用第 1 节的 DDP 启动脚本即可。
+
+## 4 应用补丁
+
+在 Helios 基线代码仓库根目录执行。训练补丁是基础，必须最先应用；推理补丁与 DeepSpeed 补丁均只依赖训练补丁，可按需应用：
 
 ```bash
 git apply adapt-npu-training.patch
-git apply adapt-npu-infer.patch
+git apply adapt-npu-infer.patch        # 需要推理时
+git apply adapt-npu-deepspeed.patch    # 需要 DeepSpeed 训练时
 ```
 
 或使用 `git am`：
@@ -62,12 +89,14 @@ git apply adapt-npu-infer.patch
 ```bash
 git am adapt-npu-training.patch
 git am adapt-npu-infer.patch
+git am adapt-npu-deepspeed.patch
 ```
 
-只需训练或只需推理时，可单独应用训练补丁；推理补丁依赖训练补丁对 `train_helios.py` 的修改，不可单独应用。
+推理补丁与 DeepSpeed 补丁互不依赖（两者修改 `train_helios.py` 的不同区域），都应用时先后顺序不限。
 
-## 4 环境要求
+## 5 环境要求
 
 - NPU 环境：torch、torch_npu、CANN
 - diffusers（补丁依赖 `diffusers.utils.import_utils.is_torch_npu_available`）
 - accelerate（启动脚本使用 `accelerate launch` 拉起分布式训练）
+- deepspeed（仅使用 `adapt-npu-deepspeed.patch` 时需要）
