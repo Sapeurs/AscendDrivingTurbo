@@ -1,0 +1,349 @@
+From aa2260f53234a7268b9b577d8f00cf0831d39d84 Mon Sep 17 00:00:00 2001
+From: Romi <luomin1123@noreply.gitcode.com>
+Date: Mon, 28 Sep 2026 10:52:46 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20add=20Helios=E9=80=82=E9=85=8DUSP?=
+ =?UTF-8?q?=E5=9D=87=E5=8C=80=E5=BA=8F=E5=88=97=E5=88=87=E5=88=86?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ helios/modules/transformer_helios.py | 166 ++++++++++++++++++++++++---
+ helios/utils/train_config.py         |   1 +
+ train_helios.py                      |  28 ++++-
+ 3 files changed, 176 insertions(+), 19 deletions(-)
+
+diff --git a/helios/modules/transformer_helios.py b/helios/modules/transformer_helios.py
+index 2a1fe8e..bdd9e3d 100644
+--- a/helios/modules/transformer_helios.py
++++ b/helios/modules/transformer_helios.py
+@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
+ import einops
+ import torch
+ import torch_npu
++import torch.distributed as dist
+ import torch.nn as nn
+ import torch.nn.functional as F
+ from einops import rearrange
+@@ -48,6 +49,77 @@ from .helios_kernels import attn_varlen_func, create_navit_attention_masks
+ 
+ logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
+ 
++# =============================================================
++# NPU CP attention ops (npu_fusion_attention + npu_fusion_attention_grad)
++# diffusers 的 _npu_attention_backward_op 未实现且 forward_op 不保存
++# softmax_max/sum/in，这里提供完整的前反向 op 对给 Ulysses CP 使用。
++# =============================================================
++_NPU_CP_OPS = None
++
++
++def _get_npu_cp_attention_ops():
++    """Build the (forward_op, backward_op) pair once and cache it."""
++    global _NPU_CP_OPS
++    if _NPU_CP_OPS is None:
++
++        def _npu_fa_forward_op(
++            ctx, query, key, value, attn_mask=None, dropout_p=0.0,
++            is_causal=False, scale=None, enable_gqa=False,
++            return_lse=False, _save_ctx=True, _parallel_config=None,
++        ):
++            # query/key/value: BSND [B, S, N, D] (after Ulysses A2A)
++            N = query.size(2)
++            actual_scale = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
++            keep_prob = 1.0 - dropout_p
++
++            results = torch_npu.npu_fusion_attention(
++                query, key, value, N,
++                atten_mask=attn_mask,
++                input_layout="BSND",
++                scale=actual_scale,
++                keep_prob=keep_prob,
++                sync=False,
++                inner_precise=0,
++            )
++            # returns (out, softmax_max, softmax_sum, softmax_in, seed, offset, numels)
++            out, softmax_max, softmax_sum, softmax_in, seed, offset, numels = results
++
++            if _save_ctx:
++                ctx.save_for_backward(query, key, value, out, softmax_max, softmax_sum, softmax_in)
++                ctx.dropout_p = dropout_p
++                ctx.scale = actual_scale
++                ctx.head_num = N
++                ctx.keep_prob = keep_prob
++                ctx.seed = seed
++                ctx.offset = offset
++                ctx.numels = numels
++
++            if return_lse:
++                # NPU grad uses softmax_max/sum instead of lse, so return None
++                # for lse (the non-uniform patch already handles this).
++                return out, None
++            return out
++
++        def _npu_fa_backward_op(ctx, grad_out, *args, **kwargs):
++            query, key, value, out, softmax_max, softmax_sum, softmax_in = ctx.saved_tensors
++
++            grads = torch_npu.npu_fusion_attention_grad(
++                query, key, value, grad_out, ctx.head_num,
++                input_layout="BSND",
++                softmax_max=softmax_max,
++                softmax_sum=softmax_sum,
++                softmax_in=softmax_in,
++                attention_in=out,
++                scale_value=ctx.scale,
++                keep_prob=ctx.keep_prob,
++                seed=ctx.seed,
++                offset=ctx.offset,
++                numels=ctx.numels,
++            )
++            return grads[0], grads[1], grads[2]
++
++        _NPU_CP_OPS = (_npu_fa_forward_op, _npu_fa_backward_op)
++    return _NPU_CP_OPS
+ 
+ def pad_for_3d_conv(x, kernel_size):
+     b, c, t, h, w = x.shape
+@@ -222,6 +294,32 @@ class HeliosAttnProcessor:
+     def clear_cache(self):
+         self.kv_cache = None
+ 
++    def _cp_attention(self, query, key, value, attention_mask=None, enable_cross=False):
++        """CP-aware attention: self-attn走Ulysses, cross-attn走普通路径."""
++        if enable_cross:
++            return attn_varlen_func(query, key, value, attention_mask=attention_mask)
++
++        cp_active = (
++            self._parallel_config is not None
++            and self._parallel_config.context_parallel_config is not None
++        )
++        if not cp_active:
++            return attn_varlen_func(query, key, value, attention_mask=attention_mask)
++
++        from diffusers.models.attention_dispatch import (
++            _templated_context_parallel_attention,
++        )
++
++        forward_op, backward_op = _get_npu_cp_attention_ops()
++
++        return _templated_context_parallel_attention(
++            query, key, value, attention_mask,
++            0.0, False, None, False, False,
++            forward_op=forward_op,
++            backward_op=backward_op,
++            _parallel_config=self._parallel_config,
++        )
++
+     def __call__(
+         self,
+         attn: "HeliosAttention",
+@@ -391,20 +489,22 @@ class HeliosAttnProcessor:
+                     key = torch.cat(key_list, dim=1)
+                     value = torch.cat(value_list, dim=1)
+ 
+-                    history_hidden_states = attn_varlen_func(
++                    history_hidden_states = self._cp_attention(
+                         query_history,
+                         key_history,
+                         value_history,
+                         attention_mask=attention_mask[1],
++                        enable_cross=False
+                     )
+                 else:
+                     key = torch.cat([key_history, key], dim=1)
+                     value = torch.cat([value_history, value], dim=1)
+ 
+-                    history_hidden_states = attn_varlen_func(
++                    history_hidden_states = self._cp_attention(
+                         query_history,
+                         key_history,
+                         value_history,
++                        enable_cross=False
+                     )
+                 history_hidden_states = history_hidden_states.flatten(2, 3)
+                 history_hidden_states = history_hidden_states.type_as(query)
+@@ -436,11 +536,12 @@ class HeliosAttnProcessor:
+             else:
+                 key = torch.cat([key[:, :history_seq_len] * scale_key, key[:, history_seq_len:]], dim=1)
+ 
+-        hidden_states = attn_varlen_func(
++        hidden_states = self._cp_attention(
+             query,
+             key,
+             value,
+             attention_mask=attention_mask[0] if isinstance(attention_mask, list) else attention_mask,
++            enable_cross=enable_cross
+         )
+         hidden_states = hidden_states.flatten(2, 3)
+         hidden_states = hidden_states.type_as(query)
+@@ -909,7 +1010,7 @@ class HeliosTransformerBlock(nn.Module):
+                 hidden_states = hidden_states + attn_output
+                 hidden_states = torch.cat([history_hidden_states, hidden_states], dim=1)
+         else:
+-            norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states.dtype)
++            norm_hidden_states = self.norm2(hidden_states).to(hidden_states.dtype)
+             attn_output = self.attn2(
+                 norm_hidden_states,
+                 encoder_hidden_states,
+@@ -990,22 +1091,12 @@ class HeliosTransformer3DModel(
+     ]
+     _keys_to_ignore_on_load_unexpected = ["norm_added_q"]
+     _repeated_blocks = ["HeliosTransformerBlock"]
++    
+     _cp_plan = {
+-        # Input split at attn level and ffn level.
+-        "blocks.*.attn1": {
+-            "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+-            "rotary_emb": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+-        },
+-        "blocks.*.attn2": {
+-            "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+-        },
+-        "blocks.*.ffn": {
++        "blocks.0": {
+             "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+         },
+-        # Output gather at attn level and ffn level.
+-        **{f"blocks.{i}.attn1": ContextParallelOutput(gather_dim=1, expected_dims=3) for i in range(40)},
+-        **{f"blocks.{i}.attn2": ContextParallelOutput(gather_dim=1, expected_dims=3) for i in range(40)},
+-        **{f"blocks.{i}.ffn": ContextParallelOutput(gather_dim=1, expected_dims=3) for i in range(40)},
++        "blocks.39": ContextParallelOutput(gather_dim=1, expected_dims=3),
+     }
+ 
+     @register_to_config
+@@ -1479,6 +1570,42 @@ class HeliosTransformer3DModel(
+         hidden_states = hidden_states.contiguous()
+         encoder_hidden_states = encoder_hidden_states.contiguous()
+         rotary_emb = rotary_emb.contiguous()
++
++        # ---- Adjust original_context_length for CP (diffusers SplitHook splits
++        # tensors but not int args like original_context_length) ----
++        cp_active = (
++            self._parallel_config is not None
++            and self._parallel_config.context_parallel_config is not None
++        )
++        cp_world_size = None
++        cp_rank = None
++        if cp_active:
++            cp_config = self._parallel_config.context_parallel_config
++            cp_world_size = cp_config.ulysses_degree
++            cp_rank = cp_config._ulysses_local_rank
++            
++            # 计算本 rank 的局部序列范围
++            local_seq_len = hidden_states.shape[1] // cp_world_size
++            global_offset = cp_rank * local_seq_len
++            
++            # 计算局部 history 和 current 长度
++            full_history_len = hidden_states.shape[1] - original_context_length
++            remaining_history = full_history_len - global_offset
++            local_history_len = max(0, min(local_seq_len, remaining_history))
++            local_current_len = local_seq_len - local_history_len
++            
++            # 保存完整值用于恢复
++            saved_context_length = original_context_length
++            saved_context_length_list = original_context_length_list
++            
++            # 替换为本地值
++            original_context_length = local_current_len
++            original_context_length_list = [local_current_len]
++            
++            # 手动 split timestep_proj 和 rotary_emb
++            timestep_proj = timestep_proj.chunk(cp_world_size, dim=1)[cp_rank].contiguous()
++            rotary_emb = rotary_emb.chunk(cp_world_size, dim=1)[cp_rank].contiguous()
++
+         if torch.is_grad_enabled() and self.gradient_checkpointing:
+             for iidx, block in enumerate(self.blocks):
+                 hidden_states = self._gradient_checkpointing_func(
+@@ -1511,6 +1638,11 @@ class HeliosTransformer3DModel(
+                 if gan_mode and self.is_use_gan and self.is_use_gan_hooks and iidx in self.gan_hooks:
+                     logits_hidden.append(hidden_states[:, -original_context_length:, :])
+ 
++        # ---- Restore full original_context_length for output norm ----
++        if cp_active:
++            original_context_length = saved_context_length
++            original_context_length_list = saved_context_length_list
++
+         # 5. Output norm, projection & unpatchify
+         if temb.ndim == 3:
+             if not enable_navit:
+diff --git a/helios/utils/train_config.py b/helios/utils/train_config.py
+index ed1e359..f9d6836 100644
+--- a/helios/utils/train_config.py
++++ b/helios/utils/train_config.py
+@@ -120,6 +120,7 @@ class TrainingConfig:
+     gradient_checkpointing: bool = field(default=True)
+     enable_xformers_memory_efficient_attention: bool = field(default=False)
+     enable_npu_flash_attention: bool = field(default=False)
++    cp_degree: int = field(default=1)
+     upcast_before_saving: bool = field(default=False)
+     offload: bool = field(default=False)
+     mixed_precision: str = field(
+diff --git a/train_helios.py b/train_helios.py
+index b6dddf7..fd9388a 100644
+--- a/train_helios.py
++++ b/train_helios.py
+@@ -17,6 +17,7 @@ from pathlib import Path
+ import numpy as np
+ import torch
+ import torch.distributed.checkpoint as dcp
++import torch.distributed as dist
+ import transformers
+ from accelerate import Accelerator, DistributedType
+ from accelerate.logging import get_logger
+@@ -335,6 +336,10 @@ def main(args):
+         transformer = replace_all_norms_with_flash_norms(transformer)
+         replace_rope_with_flash_rope()
+ 
++    cp_degree = getattr(args.training_config, "cp_degree", 1)
++    if cp_degree > 1:
++        transformer.set_attention_backend("_native_npu")
++
+     # load dmd real score model
+     if args.training_config.is_train_dmd:
+         if args.model_config.real_score_model_name_or_path is None:
+@@ -814,6 +819,7 @@ def main(args):
+ 
+     train_dataset = BucketedFeatureDataset(**dataset_kwargs)
+ 
++    dp_degree = accelerator.num_processes // cp_degree if cp_degree > 1 else accelerator.num_processes
+     sampler = BucketedSampler(
+         train_dataset,
+         batch_size=args.training_config.train_batch_size,
+@@ -821,8 +827,8 @@ def main(args):
+         shuffle=args.data_config.use_shuffle,
+         seed=args.seed,
+         dataset_sampling_ratios=dataset_sampling_ratios,
+-        num_sp_groups=accelerator.num_processes // 1,
+-        sp_world_size=1,
++        num_sp_groups=dp_degree,
++        sp_world_size=cp_degree,
+         global_rank=accelerator.process_index,
+     )
+ 
+@@ -912,6 +918,24 @@ def main(args):
+     else:
+         transformer, optimizer, lr_scheduler = accelerator.prepare(transformer, optimizer, lr_scheduler)
+ 
++    if cp_degree > 1:
++        import torch.distributed as dist
++        from diffusers import ContextParallelConfig
++
++        device_type = torch._C._get_accelerator().type
++        mesh = dist.device_mesh.init_device_mesh(
++            device_type=device_type,
++            mesh_shape=(dp_degree, 1, cp_degree),
++            mesh_dim_names=("dp", "ring", "ulysses"),
++        )
++        cp_config = ContextParallelConfig(
++            ulysses_degree=cp_degree,
++            ring_degree=1,
++            mesh=mesh,
++        )
++        unwrapped_transformer = accelerator.unwrap_model(transformer)
++        unwrapped_transformer.enable_parallelism(config=cp_config)
++
+     # We need to recalculate our total training steps as the size of the training dataloader may have changed.
+     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.training_config.gradient_accumulation_steps)
+     if overrode_max_train_steps:
+-- 
+2.33.0
+
