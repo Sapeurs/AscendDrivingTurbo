@@ -1,0 +1,14 @@
+{
+  "task": "statistics",
+  "dump_path": "./dump_data",
+  "rank": [],
+  "step": [0],
+  "level": "L0",
+  "is_deterministic": false,
+  "statistics": {
+    "scope": [],
+    "list": [],
+    "data_mode": ["all"],
+    "summary_mode": "statistics"
+  }
+}

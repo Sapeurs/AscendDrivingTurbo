@@ -1,0 +1,764 @@
+From 5a620da233b2b31b2ceb31f752d68d94e2e3f183 Mon Sep 17 00:00:00 2001
+From: root <root@example.com>
+Date: Tue, 15 Sep 2026 11:54:25 +0800
+Subject: [PATCH 3/4] Add USP (Unified Sequence Parallel) support for Helios
+ inference and training
+
+- utils/xfuser: rewrite xdit_context_parallel.py around x_base + yunchang:
+  USPHeliosAttnProcessor splits the sequence before QKV projection, applies
+  local rotary embeddings, runs LongContextAttention (all-to-all + ring) on
+  the local chunk, projects on the local chunk and gathers back. enable_usp()
+  monkey-patches attn1 of HeliosTransformer3DModel (training or inference).
+- parsers.py: add --use_usp / --sp_size / --ulysses_size.
+- runner.py: when --use_usp, shard the dataloader with a DistributedSampler
+  over the DP group and prepare model/optimizer only (scheduler not prepared).
+- infer_helios.py: multi-card launch, --use_usp path (x_base + yunchang)
+  and diffusers built-in context parallelism (--enable_parallelism,
+  mutually exclusive); data sharding for batch prompt modes.
+- examples/helios/model_inference/helios-base_t2v.sh: 8-card USP t2v script.
+
+NOTE: utils/xfuser/__init__.py no longer re-exports the legacy Wan2.2 USP
+API (usp_attn_forward/usp_dit_forward/usp_vace_forward/initialize_usp/
+get_sp_group/all_to_all_4d/is_evenly_divisible/...). Before merging upstream,
+keep those exports (e.g. move the old implementation to a compatibility
+module) so Wan2.2 / MoVA / WanAnimate USP keep working. x_base and yunchang
+are optional runtime dependencies (not added to pyproject in the source
+commit; add them as optional deps when upstreaming).
+---
+ diffsynth/diffusion/parsers.py                |   3 +
+ diffsynth/diffusion/runner.py                 |  28 +-
+ diffsynth/utils/xfuser/__init__.py            |   2 +-
+ .../utils/xfuser/xdit_context_parallel.py     | 399 +++++++++---------
+ .../helios/model_inference/helios-base_t2v.sh |  46 ++
+ .../helios/model_inference/infer_helios.py    |  98 ++++-
+ 6 files changed, 350 insertions(+), 226 deletions(-)
+ create mode 100755 examples/helios/model_inference/helios-base_t2v.sh
+
+diff --git a/diffsynth/diffusion/parsers.py b/diffsynth/diffusion/parsers.py
+index cc19051..30d0a84 100644
+--- a/diffsynth/diffusion/parsers.py
++++ b/diffsynth/diffusion/parsers.py
+@@ -29,6 +29,9 @@ def add_model_config(parser: argparse.ArgumentParser):
+     parser.add_argument("--fp8_models", default=None, type=str, help="Models with FP8 precision, comma-separated.")
+     parser.add_argument("--offload_models", default=None, type=str, help="Models with offload, comma-separated. Only used in splited training.")
+     parser.add_argument("--resume_from_checkpoint", default=None, type=str, help="Resume training from checkpoint file. Only single model training is supported.")
++    parser.add_argument("--use_usp", default=False, action="store_true", help="Whether to use Ulysses sequence parallel.")
++    parser.add_argument("--sp_size", type=int, default=8, help="Sequence parallel size for unified sequence parallel (USP), sp_size = ulysses_size * ring_degree")
++    parser.add_argument("--ulysses_size", type=int, default=8, help="Ulysses attention parallel size in USP, must be a divisor of sp_size")
+     return parser
+ 
+ def add_training_config(parser: argparse.ArgumentParser):
+diff --git a/diffsynth/diffusion/runner.py b/diffsynth/diffusion/runner.py
+index 1e1bebe..5ae8472 100644
+--- a/diffsynth/diffusion/runner.py
++++ b/diffsynth/diffusion/runner.py
+@@ -73,15 +73,35 @@ def launch_training_task(
+     optimizer_class = get_optimizer_class(customized_optimizer)
+     optimizer = optimizer_class(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
+     scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer)
+-    dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, collate_fn=lambda x: x[0], num_workers=num_workers)
++    sampler = None
++
++    if args is not None and getattr(args, "use_usp", False):
++        import diffsynth.utils.xfuser.xdit_context_parallel as _usp_mod
++        from torch.utils.data.distributed import DistributedSampler
++        sampler = DistributedSampler(
++            dataset,
++            num_replicas=_usp_mod.Parallel_mgr.dp_group.size(),
++            rank=_usp_mod.Parallel_mgr.dp_group.rank(),
++            shuffle=False,
++        )
++        dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, sampler=sampler, collate_fn=lambda x: x[0], num_workers=num_workers)
++    else:
++        dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, collate_fn=lambda x: x[0], num_workers=num_workers)
+ 
+     if enable_model_cpu_offload:
+-        optimizer, dataloader, scheduler = accelerator.prepare(optimizer, dataloader, scheduler)
++        if args.use_usp:
++            # optimizer, scheduler = accelerator.prepare(optimizer, scheduler)
++            optimizer = accelerator.prepare(optimizer)
++        else:
++            optimizer, dataloader, scheduler = accelerator.prepare(optimizer, dataloader, scheduler)
+         model.pipe.device = accelerator.device
+         offload_manager = OffloadTrainingManager(model, accelerator.device, enable_optimizer_cpu_offload, cpu_offload_split_threshold)
+     else:
+         model.to(device=accelerator.device)
+-        model, optimizer, dataloader, scheduler = accelerator.prepare(model, optimizer, dataloader, scheduler)
++        if args.use_usp:
++            model, optimizer = accelerator.prepare(model, optimizer)   # usp 不parpare scheduler
++        else:
++            model, optimizer, dataloader, scheduler = accelerator.prepare(model, optimizer, dataloader, scheduler)
+ 
+     initialize_deepspeed_gradient_checkpointing(accelerator)
+ 
+@@ -100,6 +120,8 @@ def launch_training_task(
+         start_epoch = 0
+ 
+     for epoch_id in range(start_epoch, num_epochs):
++        if sampler is not None:
++            sampler.set_epoch(epoch_id)
+         for i, data in enumerate(tqdm(dataloader)):
+             with accelerator.accumulate(model):
+                 if dataset.load_from_cache:
+diff --git a/diffsynth/utils/xfuser/__init__.py b/diffsynth/utils/xfuser/__init__.py
+index 8a3a4f1..1567055 100644
+--- a/diffsynth/utils/xfuser/__init__.py
++++ b/diffsynth/utils/xfuser/__init__.py
+@@ -1 +1 @@
+-from .xdit_context_parallel import usp_attn_forward, usp_dit_forward, usp_vace_forward, get_sequence_parallel_world_size, get_sequence_parallel_rank, get_sp_group, initialize_usp, get_current_chunk, gather_all_chunks, all_to_all_4d, is_evenly_divisible
++from .xdit_context_parallel import USPHeliosAttnProcessor, enable_usp, Parallel_mgr
+diff --git a/diffsynth/utils/xfuser/xdit_context_parallel.py b/diffsynth/utils/xfuser/xdit_context_parallel.py
+index 23b8508..105ad64 100644
+--- a/diffsynth/utils/xfuser/xdit_context_parallel.py
++++ b/diffsynth/utils/xfuser/xdit_context_parallel.py
+@@ -1,219 +1,204 @@
++"""
++USP (Unified Sequence Parallel) support for Helios transformer.
++Adapted from Wan2.2's USP implementation, using x_base + yunchang.
++
++Key design:
++- USPHeliosAttnProcessor replaces HeliosAttnProcessor for attn1 (self-attention)
++- Sequence is split BEFORE QKV projection (like Wan2.2) for maximum memory savings
++- Rotary embeddings are split the same way (correct global positions preserved)
++- LongContextAttention receives the LOCAL chunk
++- Output projection (to_out) is applied on LOCAL chunk before gather (saves memory)
++- Output is gathered back to FULL sequence before returning
++- No modification to transformer forward needed
++- Supports both training (helios_transformer) and inference (helios_transformer_diffusers)
++"""
+ import torch
++import torch.distributed as dist
+ from typing import Optional
+-from einops import rearrange
+-from yunchang.kernels import AttnType
+-from yunchang.comm.all_to_all import SeqAllToAll4D
+-from xfuser.core.distributed import (get_sequence_parallel_rank,
+-                                     get_sequence_parallel_world_size,
+-                                     get_sp_group)
+-from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+ 
+-from ... import IS_NPU_AVAILABLE
+-from ...core.device import parse_nccl_backend, parse_device_type
+-from ...core.gradient import gradient_checkpoint_forward
++# Global ParallelManager instance (set by enable_usp)
++Parallel_mgr = None
+ 
+ 
+-def initialize_usp(device_type):
+-    import torch.distributed as dist
+-    from xfuser.core.distributed import initialize_model_parallel, init_distributed_environment
+-    dist.init_process_group(backend=parse_nccl_backend(device_type), init_method="env://")
+-    init_distributed_environment(rank=dist.get_rank(), world_size=dist.get_world_size())
+-    initialize_model_parallel(
+-        sequence_parallel_degree=dist.get_world_size(),
+-        ring_degree=1,
+-        ulysses_degree=dist.get_world_size(),
+-    )
+-    getattr(torch, device_type).set_device(dist.get_rank())
++def _get_rotary_emb_applier():
++    """Deferred import to avoid circular dependencies.
++    Tries diffusers module first (inference), falls back to training module."""
++    try:
++        from diffsynth.models.helios_transformer_diffusers import apply_rotary_emb_transposed
++    except ImportError:
++        from diffsynth.models.helios_transformer import apply_rotary_emb_transposed
++    return apply_rotary_emb_transposed
+ 
+ 
+-def sinusoidal_embedding_1d(dim, position):
+-    sinusoid = torch.outer(position.type(torch.float64), torch.pow(
+-        10000, -torch.arange(dim//2, dtype=torch.float64, device=position.device).div(dim//2)))
+-    x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
+-    return x.to(position.dtype)
+-
+-def pad_freqs(original_tensor, target_len):
+-    seq_len, s1, s2 = original_tensor.shape
+-    pad_size = target_len - seq_len
+-    original_tensor_device = original_tensor.device
+-    if original_tensor.device == "npu":
+-        original_tensor = original_tensor.cpu()
+-    padding_tensor = torch.ones(
+-        pad_size,
+-        s1,
+-        s2,
+-        dtype=original_tensor.dtype,
+-        device=original_tensor.device)
+-    padded_tensor = torch.cat([original_tensor, padding_tensor], dim=0).to(device=original_tensor_device)
+-    return padded_tensor
+-    
+-def rope_apply(x, freqs, num_heads):
+-    x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+-    s_per_rank = x.shape[1]
+-
+-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+-        x.shape[0], x.shape[1], x.shape[2], -1, 2))
+-
+-    sp_size = get_sequence_parallel_world_size()
+-    sp_rank = get_sequence_parallel_rank()
+-    freqs = pad_freqs(freqs, s_per_rank * sp_size)
+-    freqs_rank = freqs[(sp_rank * s_per_rank):((sp_rank + 1) * s_per_rank), :, :]
+-    freqs_rank = freqs_rank.to(torch.complex64) if freqs_rank.device.type == "npu" else freqs_rank
+-    x_out = torch.view_as_real(x_out * freqs_rank).flatten(2)
+-    return x_out.to(x.dtype)
+-
+-def usp_dit_forward(self,
+-            x: torch.Tensor,
+-            timestep: torch.Tensor,
+-            context: torch.Tensor,
+-            clip_feature: Optional[torch.Tensor] = None,
+-            y: Optional[torch.Tensor] = None,
+-            use_gradient_checkpointing: bool = False,
+-            use_gradient_checkpointing_offload: bool = False,
+-            **kwargs,
+-            ):
+-    t = self.time_embedding(
+-        sinusoidal_embedding_1d(self.freq_dim, timestep))
+-    t_mod = self.time_projection(t).unflatten(1, (6, self.dim))
+-    context = self.text_embedding(context)
++class USPHeliosAttnProcessor:
++    """USP attention processor for Helios self-attention (attn1).
+     
+-    if self.has_image_input:
+-        x = torch.cat([x, y], dim=1)  # (b, c_x + c_y, f, h, w)
+-        clip_embdding = self.img_emb(clip_feature)
+-        context = torch.cat([clip_embdding, context], dim=1)
++    Replaces HeliosAttnProcessor when USP is enabled.
++    Only supports restrict_self_attn=False (training config).
+     
+-    x, (f, h, w) = self.patchify(x)
++    Flow (split BEFORE QKV for maximum memory savings, like Wan2.2):
++    1. Split hidden_states and rotary_emb along dim=1 (sequence) -> local chunk
++    2. Project q/k/v from LOCAL hidden_states (QKV tensors are half size)
++    3. Apply norm_q/norm_k
++    4. Reshape to (batch, local_seq, heads, head_dim)
++    5. Apply rotary embeddings (local chunk, correct global positions)
++    6. LongContextAttention (all-to-all + ring attention) on local chunk
++    7. Output projection via to_out[0], to_out[1] on local chunk (saves memory)
++    8. Gather output back to full sequence before returning
++    """
+     
+-    freqs = torch.cat([
+-        self.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+-        self.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+-        self.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
+-    ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
+-
+-    # Context Parallel
+-    chunks = torch.chunk(x, get_sequence_parallel_world_size(), dim=1)
+-    pad_shape = chunks[0].shape[1] - chunks[-1].shape[1]
+-    chunks = [torch.nn.functional.pad(chunk, (0, 0, 0, chunks[0].shape[1]-chunk.shape[1]), value=0) for chunk in chunks]
+-    x = chunks[get_sequence_parallel_rank()]
+-
+-    for block in self.blocks:
+-        if self.training:
+-            x = gradient_checkpoint_forward(
+-                block,
+-                use_gradient_checkpointing,
+-                use_gradient_checkpointing_offload,
+-                x, context, t_mod, freqs
+-            )
++    def __call__(
++        self,
++        attn,
++        hidden_states: torch.Tensor,
++        encoder_hidden_states: Optional[torch.Tensor] = None,
++        attention_mask: Optional[torch.Tensor] = None,
++        rotary_emb: Optional[torch.Tensor] = None,
++        original_context_length: int = None,
++        original_context_length_list: list = None,
++        enable_navit: bool = False,
++        **kwargs,
++    ) -> torch.Tensor:
++        # Self-attention: encoder_hidden_states is None for attn1
++        is_self_attn = encoder_hidden_states is None
++        
++        # 1. Split hidden_states and rotary_emb along sequence dimension FIRST
++        from x_base.sequence_parallelism import split_sequence, gather_sequence, PadManager
++        
++        global Parallel_mgr
++        assert Parallel_mgr is not None, "Parallel_mgr not initialized. Call enable_usp() first."
++        
++        seq_len = hidden_states.size(1)
++        pad_manager = PadManager()
++        pad_manager.set_from_group("attn_pad", seq_len, Parallel_mgr.sp_group)
++        pad = pad_manager.get("attn_pad")
++        
++        # Split hidden_states before QKV projection (key memory saving)
++        hidden_states = split_sequence(hidden_states, Parallel_mgr.sp_group, dim=1, pad=pad)
++        
++        # For self-attention, encoder_hidden_states = hidden_states (already split)
++        if is_self_attn:
++            encoder_hidden_states = hidden_states
+         else:
+-            x = block(x, context, t_mod, freqs)
+-
+-    x = self.head(x, t)
+-
+-    # Context Parallel
+-    x = get_sp_group().all_gather(x, dim=1)
+-    x = x[:, :-pad_shape] if pad_shape > 0 else x
+-
+-    # unpatchify
+-    x = self.unpatchify(x, (f, h, w))
+-    return x
+-
+-
+-def usp_vace_forward(
+-    self, x, vace_context, context, t_mod, freqs,
+-    use_gradient_checkpointing: bool = False,
+-    use_gradient_checkpointing_offload: bool = False,
+-):
+-    # Compute full sequence length from the sharded x
+-    full_seq_len = x.shape[1] * get_sequence_parallel_world_size()
+-
+-    # Embed vace_context via patch embedding
+-    c = [self.vace_patch_embedding(u.unsqueeze(0)) for u in vace_context]
+-    c = [u.flatten(2).transpose(1, 2) for u in c]
+-    c = torch.cat([
+-        torch.cat([u, u.new_zeros(1, full_seq_len - u.size(1), u.size(2))],
+-                  dim=1) for u in c
+-    ])
+-
+-    # Chunk VACE context along sequence dim BEFORE processing through blocks
+-    c = torch.chunk(c, get_sequence_parallel_world_size(), dim=1)[get_sequence_parallel_rank()]
+-
+-    # Process through vace_blocks (self_attn already monkey-patched to usp_attn_forward)
+-    for block in self.vace_blocks:
+-        c = gradient_checkpoint_forward(
+-            block,
+-            use_gradient_checkpointing,
+-            use_gradient_checkpointing_offload,
+-            c, x, context, t_mod, freqs
++            encoder_hidden_states = split_sequence(encoder_hidden_states, Parallel_mgr.sp_group, dim=1, pad=pad)
++        
++        # Split rotary_emb the same way (each token keeps its correct global position)
++        if rotary_emb is not None:
++            rotary_emb = split_sequence(rotary_emb, Parallel_mgr.sp_group, dim=1, pad=pad)
++        
++        # 2. Project q/k/v from LOCAL hidden_states
++        if getattr(attn, 'fused_projections', False):
++            if not attn.is_cross_attention:
++                query, key, value = attn.to_qkv(hidden_states).chunk(3, dim=-1)
++            else:
++                query = attn.to_q(hidden_states)
++                key, value = attn.to_kv(encoder_hidden_states).chunk(2, dim=-1)
++        else:
++            query = attn.to_q(hidden_states)
++            key = attn.to_k(encoder_hidden_states)
++            value = attn.to_v(encoder_hidden_states)
++        
++        # 3. Normalize q/k
++        query = attn.norm_q(query)
++        key = attn.norm_k(key)
++        
++        # 4. Reshape to (batch, local_seq, heads, head_dim)
++        query = query.unflatten(2, (attn.heads, -1))
++        key = key.unflatten(2, (attn.heads, -1))
++        value = value.unflatten(2, (attn.heads, -1))
++        
++        # 5. Apply rotary embeddings (local chunk, correct global positions)
++        if rotary_emb is not None:
++            apply_rotary = _get_rotary_emb_applier()
++            query = apply_rotary(query, rotary_emb)
++            key = apply_rotary(key, rotary_emb)
++        
++        # 5.5 Handle is_amplify_history (diffusers inference model feature)
++        # The diffusers HeliosAttnProcessor scales history keys; with USP the
++        # sequence is split so local history length differs per rank. Skip for now.
++        if is_self_attn and getattr(attn, 'is_amplify_history', False):
++            import warnings
++            warnings.warn(
++                "is_amplify_history is not yet supported with USP, "
++                "history key scaling will be skipped."
++            )
++        
++        # 6. LongContextAttention (all-to-all + ring attention) on local chunk
++        from yunchang import LongContextAttention
++        from yunchang.kernels import AttnType
++        
++        hidden_states = LongContextAttention(attn_type=AttnType.NPU)(
++            query, key, value,
++            dropout_p=0.0,
++            return_attn_probs=False,
++            softmax_scale=query.shape[-1] ** -0.5,
++            layout="BSND"
+         )
+-
+-    # Hints are already sharded per-rank
+-    hints = torch.unbind(c)[:-1]
+-    return hints
+-
+-
+-def usp_attn_forward(self, x, freqs):
+-    q = self.norm_q(self.q(x))
+-    k = self.norm_k(self.k(x))
+-    v = self.v(x)
+-
+-    q = rope_apply(q, freqs, self.num_heads)
+-    k = rope_apply(k, freqs, self.num_heads)
+-    q = rearrange(q, "b s (n d) -> b s n d", n=self.num_heads)
+-    k = rearrange(k, "b s (n d) -> b s n d", n=self.num_heads)
+-    v = rearrange(v, "b s (n d) -> b s n d", n=self.num_heads)
+-
+-    attn_type = AttnType.FA
+-    ring_impl_type = "basic"
+-    if IS_NPU_AVAILABLE:
+-        attn_type = AttnType.NPU
+-        ring_impl_type = "basic_npu"
+-    x = xFuserLongContextAttention(attn_type=attn_type, ring_impl_type=ring_impl_type)(
+-        None,
+-        query=q,
+-        key=k,
+-        value=v,
+-    )
+-    x = x.flatten(2)
+-
+-    del q, k, v
+-    getattr(torch, parse_device_type(x.device)).empty_cache()
+-    return self.o(x)
+-
+-
+-def get_current_chunk(x, dim=1):
+-    chunks = torch.chunk(x, get_sequence_parallel_world_size(), dim=dim)
+-    ndims = len(chunks[0].shape)
+-    pad_list = [0] * (2 * ndims)
+-    pad_end_index = 2 * (ndims - 1 - dim) + 1
+-    max_size = chunks[0].size(dim)
+-    chunks = [
+-        torch.nn.functional.pad(
+-            chunk, 
+-            tuple(pad_list[:pad_end_index] + [max_size - chunk.size(dim)] + pad_list[pad_end_index+1:]), 
+-            value=0
+-        ) 
+-        for chunk in chunks
+-    ]
+-    x = chunks[get_sequence_parallel_rank()]
+-    return x
+-
+-
+-def gather_all_chunks(x, seq_len=None, dim=1):
+-    x = get_sp_group().all_gather(x, dim=dim)
+-    if seq_len is not None:
+-        slices = [slice(None)] * x.ndim
+-        slices[dim] = slice(0, seq_len)
+-        x = x[tuple(slices)]
+-    return x
+-
+-
+-def all_to_all_4d(x, scatter_dim, gather_dim):
+-    world_size = get_sequence_parallel_world_size()
+-    if world_size == 1:
+-        return x
+-    return SeqAllToAll4D.apply(get_sp_group().ulysses_group, x, scatter_dim, gather_dim)
+-
+-
+-def is_evenly_divisible(seq_len):
+-    world_size = get_sequence_parallel_world_size()
+-    return seq_len % world_size == 0
++        
++        # 7. Output projection on local chunk (saves memory: to_out processes half-size)
++        hidden_states = hidden_states.flatten(2, 3)  # (batch, local_seq, heads * head_dim)
++        hidden_states = attn.to_out[0](hidden_states)
++        hidden_states = attn.to_out[1](hidden_states)
++        
++        # 8. Gather output back to full sequence
++        hidden_states = gather_sequence(hidden_states, Parallel_mgr.sp_group, dim=1, pad=pad)
++        return hidden_states
++
++
++def enable_usp(model, sp_size, ulysses_size):
++    """Enable USP on a HeliosTransformer3DModel.
++    
++    Creates ParallelManager and monkey-patches attention processors.
++    Must be called after process group is initialized (e.g., after
++    dist.init_process_group or accelerate.Accelerator()),
++    and before accelerate.prepare() wraps the model (training)
++    or before inference loop (inference).
++    
++    Works with both training model (helios_transformer.HeliosTransformer3DModel)
++    and inference model (helios_transformer_diffusers.HeliosTransformer3DModel).
++    
++    Args:
++        model: HeliosTransformer3DModel (training or diffusers version)
++        sp_size: Sequence parallel size (sp_size = ulysses_size * ring_degree)
++        ulysses_size: Ulysses attention parallel size (must divide sp_size)
++    """
++    from x_base.sequence_parallelism import ParallelManager
++    
++    cp_size = 1
++    dp_size = dist.get_world_size() // sp_size
++    ring_degree = sp_size // ulysses_size
++    
++    if sp_size != ring_degree * ulysses_size:
++        raise ValueError(
++            f"sp_size ({sp_size}) must equal ring_degree * ulysses_size "
++            f"({ring_degree} * {ulysses_size} = {ring_degree * ulysses_size})"
++        )
++    
++    global Parallel_mgr
++    Parallel_mgr = ParallelManager(dp_size, cp_size, sp_size, ulysses_size, ring_degree)
++    
++    # Fix: when ring_degree=1, set_seq_parallel_pg sets RING_PG=None,
++    # causing RingComm to use global world_size instead of 1.
++    # This makes ring attention incorrectly communicate across DP groups,
++    # mixing k/v from different data samples and producing wrong loss.
++    # Fix: create a trivial ring group (world_size=1) so RingComm sees
++    # world_size=1, skips ring passing, and only does local attention.
++    if ring_degree == 1:
++        from yunchang.globals import PROCESS_GROUP
++        world_size = dist.get_world_size()
++        for r in range(world_size):
++            g = dist.new_group([r])
++            if r == dist.get_rank():
++                PROCESS_GROUP.RING_PG = g
++        print(f"[USP] ring_degree=1, created trivial ring group (world_size=1) "
++              f"to prevent RingComm from using global world_size")
++    
++    # Monkey-patch each block's attn1 processor with USP processor
++    for block in model.blocks:
++        block.attn1.set_processor(USPHeliosAttnProcessor())
++    
++    # Mark model as using USP
++    model.use_usp = True
++    
++    print(f"[USP] Enabled: sp_size={sp_size}, ulysses_size={ulysses_size}, "
++          f"ring_degree={ring_degree}, dp_size={dp_size}")
+diff --git a/examples/helios/model_inference/helios-base_t2v.sh b/examples/helios/model_inference/helios-base_t2v.sh
+new file mode 100755
+index 0000000..c31c0f0
+--- /dev/null
++++ b/examples/helios/model_inference/helios-base_t2v.sh
+@@ -0,0 +1,46 @@
++#!/bin/bash
++# NPU inference script: Helios-Base T2V with trained LoRA + partial weights
++# Run on NPU without high-performance kernels (flash_norms, flash_rope, flash_attention)
++# Usage: bash helios-base_t2v.sh
++#   or: nohup bash helios-base_t2v.sh > /home/lijiarui/infer_t2v_output.log 2>&1 &
++
++export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
++export CPU_AFFINITY_CONF=1
++export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7,8,9,10,11
++
++# python examples/helios/model_inference/infer_helios.py \
++#     --base_model_path "/data3/container_roots/c00576430/data1/train/helios/model/Helios-Base" \
++#     --transformer_path "/data3/container_roots/c00576430/data1/train/helios/model/Helios-Base" \
++#     --lora_path "/home/lijiarui/Helios_train_ckpt_new/epoch-0" \
++#     --partial_path "/home/lijiarui/Helios_train_ckpt_new/epoch-0/transformer_partial.pth" \
++#     --sample_type "t2v" \
++#     --num_frames 99 \
++#     --fps 24 \
++#     --prompt "A vibrant tropical fish swimming gracefully among colorful coral reefs in a clear, turquoise ocean. The fish has bright blue and yellow scales with a small, distinctive orange spot on its side, its fins moving fluidly. The coral reefs are alive with a variety of marine life, including small schools of colorful fish and sea turtles gliding by. The water is crystal clear, allowing for a view of the sandy ocean floor below. The reef itself is adorned with a mix of hard and soft corals in shades of red, orange, and green. The photo captures the fish from a slightly elevated angle, emphasizing its lively movements and the vivid colors of its surroundings. A close-up shot with dynamic movement." \
++#     --guidance_scale 5.0 \
++#     --disable_flash_attention \
++#     --num_inference_steps 5 \
++#     --output_folder /home/lijiarui/helios_infer_output
++
++
++torchrun --standalone --nproc_per_node=8 examples/helios/model_inference/infer_helios.py \
++    --base_model_path "/data3/container_roots/c00576430/data1/train/helios/model/Helios-Base" \
++    --transformer_path "/data3/container_roots/c00576430/data1/train/helios/model/Helios-Base" \
++    --lora_path "/home/lijiarui/Helios_train_ckpt_usp/epoch-0-keceshi" \
++    --partial_path "/home/lijiarui/Helios_train_ckpt_usp/epoch-0-keceshi/transformer_partial.pth" \
++    --sample_type "t2v" \
++    --num_frames 99 \
++    --fps 24 \
++    --prompt "A vibrant tropical fish swimming gracefully among colorful coral reefs in a clear, turquoise ocean. The fish has bright blue and yellow scales with a small, distinctive orange spot on its side, its fins moving fluidly. The coral reefs are alive with a variety of marine life, including small schools of colorful fish and sea turtles gliding by. The water is crystal clear, allowing for a view of the sandy ocean floor below. The reef itself is adorned with a mix of hard and soft corals in shades of red, orange, and green. The photo captures the fish from a slightly elevated angle, emphasizing its lively movements and the vivid colors of its surroundings. A close-up shot with dynamic movement." \
++    --guidance_scale 5.0 \
++    --disable_flash_attention \
++    --num_inference_steps 50 \
++    --use_usp \
++    --sp_size 8 \
++    --ulysses_size 8 \
++    --output_folder /home/lijiarui/helios_infer_output
++
++
++
++
++# nohup bash examples/helios/model_inference/helios-base_t2v.sh > /home/lijiarui/infer_t2v_output.log 2>&1 &
+\ No newline at end of file
+diff --git a/examples/helios/model_inference/infer_helios.py b/examples/helios/model_inference/infer_helios.py
+index 85afde4..3533f8f 100644
+--- a/examples/helios/model_inference/infer_helios.py
++++ b/examples/helios/model_inference/infer_helios.py
+@@ -12,6 +12,7 @@ import pandas as pd
+ import torch
+ import torch_npu
+ from torch_npu.contrib import transfer_to_npu
++import torch.distributed as dist
+ from tqdm import tqdm
+ 
+ 
+@@ -30,6 +31,7 @@ from diffsynth.models.helios_kernels import (
+ )
+ from diffsynth.utils.helios_utils import load_extra_components
+ 
++from diffusers import ContextParallelConfig
+ from diffusers.models import AutoencoderKLWan
+ from diffusers.utils import export_to_video, load_image, load_video
+ 
+@@ -149,6 +151,24 @@ def parse_args():
+         default=None,
+     )
+ 
++    # === Context parallelism ===
++    # Please refer to https://huggingface.co/docs/diffusers/main/en/training/distributed_inference#context-parallelism
++    parser.add_argument("--enable_parallelism", action="store_true")
++    parser.add_argument(
++        "--cp_backend",
++        type=str,
++        choices=["ring", "ulysses", "unified", "ulysses_anything"],
++        default="ulysses",
++        help="Context parallel backend to use (diffusers built-in).",
++    )
++
++    # === USP (Unified Sequence Parallel) ===
++    # Alternative to diffusers built-in CP, using x_base + yunchang
++    # Mutually exclusive with --enable_parallelism
++    parser.add_argument("--use_usp", action="store_true", help="Enable USP (x_base + yunchang) for sequence parallelism.")
++    parser.add_argument("--sp_size", type=int, default=4, help="Total sequence parallel size (sp_size = ulysses_size * ring_degree).")
++    parser.add_argument("--ulysses_size", type=int, default=2, help="Ulysses attention parallel size (must divide sp_size).")
++
+     # === Group-Offloading ===
+     # Please refer to https://huggingface.co/docs/diffusers/main/en/optimization/memory#group-offloading
+     parser.add_argument("--enable_low_vram_mode", action="store_true")
+@@ -179,6 +199,10 @@ def main():
+         "enable_low_vram_mode and enable_compile cannot be used together."
+     )
+ 
++    assert not (args.use_usp and args.enable_parallelism), (
++        "use_usp and enable_parallelism (diffusers CP) are mutually exclusive. Choose one."
++    )
++
+     if args.weight_dtype == "fp32":
+         args.weight_dtype = torch.float32
+     elif args.weight_dtype == "fp16":
+@@ -188,9 +212,20 @@ def main():
+ 
+     os.makedirs(args.output_folder, exist_ok=True)
+ 
+-    rank = 0
+-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+-    world_size = 1
++    if dist.is_available() and "RANK" in os.environ:
++        if args.cp_backend == "ulysses_anything":
++            dist.init_process_group(backend="cpu:gloo,cuda:nccl")
++        else:
++            dist.init_process_group(backend="nccl")
++        rank = dist.get_rank()
++        device = torch.device("cuda", rank % torch.cuda.device_count())
++        world_size = dist.get_world_size()
++        torch.cuda.set_device(device)
++        assert world_size == 1 or not args.enable_low_vram_mode, "enable_low_vram_mode is only for single GPU."
++    else:
++        rank = 0
++        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++        world_size = 1
+ 
+     prompt = None
+     image_path = None
+@@ -295,10 +330,34 @@ def main():
+         pipe = pipe.to(device)
+         print("[DEBUG] After pipe.to(device)", flush=True)
+ 
++    # === Parallelism setup (USP or diffusers CP, mutually exclusive) ===
++    if world_size > 1 and args.use_usp:
++        # USP: x_base + yunchang based sequence parallelism
++        from diffsynth.utils.xfuser.xdit_context_parallel import enable_usp
++        enable_usp(pipe.transformer, args.sp_size, args.ulysses_size)
++    elif world_size > 1 and args.enable_parallelism:
++        # Diffusers built-in context parallelism
++        if args.cp_backend == "ring":
++            cp_config = ContextParallelConfig(ring_degree=world_size)
++        elif args.cp_backend == "unified":
++            cp_config = ContextParallelConfig(ring_degree=world_size // 2, ulysses_degree=world_size // 2)
++        elif args.cp_backend == "ulysses":
++            cp_config = ContextParallelConfig(ulysses_degree=world_size)
++        elif args.cp_backend == "ulysses_anything":
++            cp_config = ContextParallelConfig(ulysses_degree=world_size, ulysses_anything=True)
++        else:
++            raise ValueError(f"Unsupported cp_backend: {args.cp_backend}")
++
++        pipe.transformer.enable_parallelism(config=cp_config)
++
+     if args.prompt_txt_path is not None:
+         with open(args.prompt_txt_path, "r") as f:
+             prompt_list = [line.strip() for line in f.readlines() if line.strip()]
+-        prompt_list_with_idx = [(i, prompt) for i, prompt in enumerate(prompt_list)]
++        if not args.enable_parallelism and not args.use_usp:
++            prompt_list_with_idx = [(i, prompt) for i, prompt in enumerate(prompt_list)]
++            prompt_list_with_idx = prompt_list_with_idx[rank::world_size]
++        else:
++            prompt_list_with_idx = [(i, prompt) for i, prompt in enumerate(prompt_list)]
+ 
+         for idx, prompt in tqdm(prompt_list_with_idx, desc="Processing prompts"):
+             output_path = os.path.join(args.output_folder, f"{idx}.mp4")
+@@ -347,9 +406,12 @@ def main():
+                     ).frames[0]
+                 except Exception:
+                     continue
+-            export_to_video(output, output_path, fps=24)
++            if not args.enable_parallelism and not args.use_usp or rank == 0:
++                export_to_video(output, output_path, fps=24)
+     elif args.image_prompt_csv_path is not None:
+         df = pd.read_csv(args.image_prompt_csv_path)
++        if not args.enable_parallelism and not args.use_usp:
++            df = df.iloc[rank::world_size]
+ 
+         for idx, row in tqdm(df.iterrows(), total=len(df), desc="Processing prompts"):
+             # output_path = os.path.join(args.output_folder, f"{idx}.mp4")
+@@ -402,14 +464,18 @@ def main():
+                     ).frames[0]
+                 except Exception:
+                     continue
+-            export_to_video(output, output_path, fps=24)
++            if not args.enable_parallelism and not args.use_usp or rank == 0:
++                export_to_video(output, output_path, fps=24)
+     elif args.interactive_prompt_csv_path is not None:
+         df = pd.read_csv(args.interactive_prompt_csv_path)
+ 
+         df = df.sort_values(by=["id", "prompt_index"])
+         all_video_ids = df["id"].unique()
+ 
+-        my_video_ids = all_video_ids
++        if not args.enable_parallelism and not args.use_usp:
++            my_video_ids = all_video_ids[rank::world_size]
++        else:
++            my_video_ids = all_video_ids
+ 
+         for video_id in tqdm(my_video_ids, desc="Processing prompts"):
+             output_path = os.path.join(args.output_folder, f"{video_id}.mp4")
+@@ -467,7 +533,8 @@ def main():
+                     ).frames[0]
+                 except Exception:
+                     continue
+-            export_to_video(output, output_path, fps=24)
++            if not args.enable_parallelism and not args.use_usp or rank == 0:
++                export_to_video(output, output_path, fps=24)
+     else:
+         with torch.no_grad():
+             # import time
+@@ -511,13 +578,14 @@ def main():
+             # elapsed_time = time.time() - start_time
+             # print(f"Inference time: {elapsed_time:.2f} seconds ({elapsed_time/60:.2f} minutes)")
+ 
+-        file_count = len(
+-            [f for f in os.listdir(args.output_folder) if os.path.isfile(os.path.join(args.output_folder, f))]
+-        )
+-        output_path = os.path.join(
+-            args.output_folder, f"{file_count:04d}_{args.sample_type}_{int(time.time())}.mp4"
+-        )
+-        export_to_video(output, output_path, fps=24)
++        if not args.enable_parallelism and not args.use_usp or rank == 0:
++            file_count = len(
++                [f for f in os.listdir(args.output_folder) if os.path.isfile(os.path.join(args.output_folder, f))]
++            )
++            output_path = os.path.join(
++                args.output_folder, f"{file_count:04d}_{args.sample_type}_{int(time.time())}.mp4"
++            )
++            export_to_video(output, output_path, fps=24)
+ 
+     print(f"Max memory: {torch.cuda.max_memory_allocated() / 1024**3:.3f} GB")
+ 
+-- 
+2.33.0
+

@@ -1,0 +1,144 @@
+From 70f40b6717030987f8bf74b0e303317756752b47 Mon Sep 17 00:00:00 2001
+From: root <root@example.com>
+Date: Tue, 15 Sep 2026 11:51:14 +0800
+Subject: [PATCH 1/4] Add training resume support and per-rank training logs
+
+- ModelLogger: add save_training_state() to save full accelerator state
+  (optimizer/scheduler/model/random states) for resume; pass epoch_id to
+  on_step_end/on_epoch_end/on_training_end so state checkpoints can be
+  named resume-step-{steps}-epoch-{epoch}.
+- launch_training_task: support --resume_from_checkpoint to load a saved
+  state and continue from the recorded epoch/step; write per-rank log
+  files under ./logs and log loss/lr every step.
+
+Generic training-framework improvement, model-agnostic.
+---
+ diffsynth/diffusion/logger.py | 17 +++++++++++++++--
+ diffsynth/diffusion/runner.py | 36 ++++++++++++++++++++++++++++++-----
+ 2 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/diffsynth/diffusion/logger.py b/diffsynth/diffusion/logger.py
+index 7c666ba..3496780 100644
+--- a/diffsynth/diffusion/logger.py
++++ b/diffsynth/diffusion/logger.py
+@@ -75,7 +75,7 @@ class ModelLogger:
+             self.loggers.append(WandbLogger(project_name=self.wandb_project, log_dir=os.path.join(self.output_path, "wandb_log")))
+         self.loggers_initialized = True
+ 
+-    def on_step_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None, **kwargs):
++    def on_step_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None, epoch_id=None, **kwargs):
+         self.num_steps += 1
+         if accelerator.is_main_process:
+             if not self.loggers_initialized:
+@@ -85,17 +85,30 @@ class ModelLogger:
+                 for logger in self.loggers:
+                     logger.log("loss", loss, self.num_steps)
+         if save_steps is not None and self.num_steps % save_steps == 0:
++            if epoch_id is not None:
++                self.save_training_state(accelerator, epoch_id)
+             self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+ 
+     def on_epoch_end(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id):
++        self.save_training_state(accelerator, epoch_id)
+         self.save_model(accelerator, model, f"epoch-{epoch_id}.safetensors")
+ 
+-    def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None):
++    def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None, epoch_id=None):
+         if save_steps is not None and self.num_steps % save_steps != 0:
++            if epoch_id is not None:
++                self.save_training_state(accelerator, epoch_id)
+             self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+         for logger in self.loggers:
+             logger.close()
+ 
++    def save_training_state(self, accelerator: Accelerator, epoch_id):
++        """Save full training state (optimizer, scheduler, model, random states) for resume."""
++        accelerator.wait_for_everyone()
++        resume_dir = os.path.join(self.output_path, f"resume-step-{self.num_steps}-epoch-{epoch_id}")
++        accelerator.save_state(output_dir=resume_dir, safe_serialization=True)
++        if accelerator.is_main_process:
++            print(f"[ModelLogger] Saved training state to {resume_dir}")
++
+     def save_model(self, accelerator: Accelerator, model: torch.nn.Module, file_name):
+         accelerator.wait_for_everyone()
+         state_dict = accelerator.get_state_dict(model)
+diff --git a/diffsynth/diffusion/runner.py b/diffsynth/diffusion/runner.py
+index 0e2c921..1e1bebe 100644
+--- a/diffsynth/diffusion/runner.py
++++ b/diffsynth/diffusion/runner.py
+@@ -1,5 +1,7 @@
+ import os, json, torch, importlib
+ from tqdm import tqdm
++from datetime import datetime
++import logging
+ from accelerate import Accelerator
+ from .training_module import DiffusionTrainingModule
+ from .logger import ModelLogger
+@@ -61,10 +63,17 @@ def launch_training_task(
+     if accelerator.is_main_process:
+         save_training_args(args)
+ 
++    # logging: each rank writes its own log file
++    log_dir = os.path.join(os.getcwd(), 'logs')
++    os.makedirs(log_dir, exist_ok=True)
++    rank = accelerator.process_index
++    log_file = os.path.join(log_dir, f'training_log_{datetime.now().strftime("%Y%m%d_%H%M%S")}_rank{rank}.log')
++    logging.basicConfig(filename=log_file, level=logging.INFO, format='%(asctime)s - %(levelname)s - rank{rank} - %(message)s', filemode='w', force=True)
++
+     optimizer_class = get_optimizer_class(customized_optimizer)
+     optimizer = optimizer_class(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
+     scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer)
+-    dataloader = torch.utils.data.DataLoader(dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=num_workers)
++    dataloader = torch.utils.data.DataLoader(dataset, shuffle=False, collate_fn=lambda x: x[0], num_workers=num_workers)
+ 
+     if enable_model_cpu_offload:
+         optimizer, dataloader, scheduler = accelerator.prepare(optimizer, dataloader, scheduler)
+@@ -75,24 +84,41 @@ def launch_training_task(
+         model, optimizer, dataloader, scheduler = accelerator.prepare(model, optimizer, dataloader, scheduler)
+ 
+     initialize_deepspeed_gradient_checkpointing(accelerator)
+-    for epoch_id in range(num_epochs):
+-        for data in tqdm(dataloader):
++
++    # ---- Resume from checkpoint ----
++    if args is not None and getattr(args, "resume_from_checkpoint", None) is not None:
++        resume_checkpoint_path = args.resume_from_checkpoint
++        accelerator.load_state(resume_checkpoint_path)
++        # Parse directory name: resume-step-{num_steps}-epoch-{epoch_id}
++        dir_name = os.path.basename(os.path.normpath(resume_checkpoint_path))
++        start_epoch = int(dir_name.split("-")[-1])
++        model_logger.num_steps = int(dir_name.split("-")[-3])
++        if accelerator.is_main_process:
++            print(f"[Resume] Loaded state from {resume_checkpoint_path}: "
++                  f"start_epoch={start_epoch}, num_steps={model_logger.num_steps}")
++    else:
++        start_epoch = 0
++
++    for epoch_id in range(start_epoch, num_epochs):
++        for i, data in enumerate(tqdm(dataloader)):
+             with accelerator.accumulate(model):
+                 if dataset.load_from_cache:
+                     loss = model({}, inputs=data)
+                 else:
+                     loss = model(data)
++                current_lr = optimizer.param_groups[0]['lr']
++                logging.info(f'Epoch {epoch_id}, Step {i} Rank{rank} - loss:{loss.item():.8f}, lr:{current_lr}')
+                 accelerator.backward(loss)
+                 if enable_model_cpu_offload:
+                     offload_manager.after_backward()
+                 optimizer.step()
+                 scheduler.step()
+                 optimizer.zero_grad()
+-                model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
++                model_logger.on_step_end(accelerator, model, save_steps, loss=loss, epoch_id=epoch_id)
+         if save_steps is None:
+             model_logger.on_epoch_end(accelerator, model, epoch_id)
+ 
+-    model_logger.on_training_end(accelerator, model, save_steps)
++    model_logger.on_training_end(accelerator, model, save_steps, epoch_id=epoch_id)
+ 
+ 
+ def launch_data_process_task(
+-- 
+2.33.0
+
