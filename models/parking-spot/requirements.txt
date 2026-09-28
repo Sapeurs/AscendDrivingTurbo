@@ -1,0 +1,4 @@
+# Parking Spot Detection Model - Dependencies
+
+torch>=2.0
+numpy
