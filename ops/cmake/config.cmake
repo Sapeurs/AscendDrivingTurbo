@@ -1,0 +1,81 @@
+set(CMAKE_CXX_FLAGS_DEBUG "")
+set(CMAKE_CXX_FLAGS_RELEASE "")
+
+if(NOT DEFINED vendor_name)
+  set(vendor_name
+      customize
+      CACHE STRING "")
+endif()
+# read ASCEND_HOME_PATH from environment variable, change
+# ASCEND_CANN_PACKAGE_PATH to ASCEND_HOME_PATH
+if(DEFINED ENV{ASCEND_AICPU_PATH})
+  set(ASCEND_CANN_PACKAGE_PATH $ENV{ASCEND_AICPU_PATH})
+endif()
+if(NOT DEFINED ASCEND_CANN_PACKAGE_PATH)
+  set(ASCEND_CANN_PACKAGE_PATH
+      /usr/local/Ascend/latest
+      CACHE PATH "")
+endif()
+# get the ${ASCEND_CANN_PACKAGE_PATH}'s parent path
+get_filename_component(ASCEND_PATH ${ASCEND_CANN_PACKAGE_PATH} DIRECTORY)
+set(CANN_PATHS "")
+# find the target pointed by the soft link
+if(EXISTS ${ASCEND_PATH}/latest/compiler)
+  file(READ_SYMLINK ${ASCEND_PATH}/latest/compiler ASCEND_COMPILER_PATH)
+  if(NOT IS_ABSOLUTE ${ASCEND_COMPILER_PATH})
+    set(ASCEND_COMPILER_PATH ${ASCEND_PATH}/latest/${ASCEND_COMPILER_PATH})
+  endif()
+  get_filename_component(CANN_PATHS ${ASCEND_COMPILER_PATH} DIRECTORY)
+endif()
+
+if(NOT CANN_PATHS)
+  message(STATUS "Use new CANN_package!")
+  set(CANN_PATHS "$ENV{ASCEND_TOOLKIT_HOME}")
+endif()
+
+if(NOT EXISTS "${CANN_PATHS}")
+  message(FATAL_ERROR "CANN path not found: ${CANN_PATHS}")
+endif()
+
+if(NOT DEFINED ASCEND_PYTHON_EXECUTABLE)
+  set(ASCEND_PYTHON_EXECUTABLE
+      python3
+      CACHE STRING "")
+endif()
+if(DEFINED ENV{BUILD_PYTHON_VERSION})
+  set(ASCEND_PYTHON_EXECUTABLE
+      python$ENV{BUILD_PYTHON_VERSION}
+      CACHE STRING "")
+endif()
+if(NOT DEFINED ASCEND_COMPUTE_UNIT)
+  message(FATAL_ERROR "ASCEND_COMPUTE_UNIT not set in CMakePreset.json !
+")
+endif()
+# find the arch of the machine
+execute_process(
+  COMMAND uname -m
+  COMMAND tr -d '\n'
+  OUTPUT_VARIABLE ARCH)
+set(ASCEND_TENSOR_COMPILER_PATH ${ASCEND_CANN_PACKAGE_PATH}/compiler)
+set(ASCEND_CCEC_COMPILER_PATH ${ASCEND_TENSOR_COMPILER_PATH}/ccec_compiler/bin)
+set(ASCEND_AUTOGEN_PATH ${CMAKE_BINARY_DIR}/autogen)
+set(ASCEND_AUTOGEN_PATH_ARCH35 ${CMAKE_BINARY_DIR}/autogen_arch35)
+set(ASCEND_FRAMEWORK_TYPE tensorflow)
+file(MAKE_DIRECTORY ${ASCEND_AUTOGEN_PATH})
+file(MAKE_DIRECTORY ${ASCEND_AUTOGEN_PATH_ARCH35})
+set(CUSTOM_COMPILE_OPTIONS "custom_compile_options.ini")
+execute_process(COMMAND rm -rf ${ASCEND_AUTOGEN_PATH}/${CUSTOM_COMPILE_OPTIONS}
+                COMMAND touch ${ASCEND_AUTOGEN_PATH}/${CUSTOM_COMPILE_OPTIONS})
+
+execute_process(COMMAND rm -rf ${ASCEND_AUTOGEN_PATH_ARCH35}/${CUSTOM_COMPILE_OPTIONS}
+                COMMAND touch ${ASCEND_AUTOGEN_PATH_ARCH35}/${CUSTOM_COMPILE_OPTIONS})
+
+# ==================== 修复 AD_DRIVING_PATH 未定义问题 ====================
+# 该变量被 func.cmake / kernels/CMakeLists.txt / mx_driving/csrc/CMakeLists.txt 使用，
+# 但项目中从未定义，导致产物被写到根目录 /packages/ 下。
+# 用 CMAKE_SOURCE_DIR 保证始终指向项目顶层目录。
+if(NOT DEFINED AD_DRIVING_PATH OR AD_DRIVING_PATH STREQUAL "")
+  set(AD_DRIVING_PATH "${CMAKE_SOURCE_DIR}")
+  message(STATUS "AD_DRIVING_PATH auto-set to: ${AD_DRIVING_PATH}")
+endif()
+# =======================================================================
