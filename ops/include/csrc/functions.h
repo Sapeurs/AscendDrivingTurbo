@@ -21,6 +21,8 @@
 at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Tensor& feat,
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);
+
+at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
  
 std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const at::Tensor& grad_out,
     const c10::optional<at::Tensor>& depth, const at::Tensor& feat, const c10::optional<at::Tensor>& ranks_depth,
