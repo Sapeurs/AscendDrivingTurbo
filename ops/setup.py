@@ -1,151 +1,249 @@
-#!/usr/bin/env python3
-"""
-setup.py - ad_driving wheel 打包配置
-
-用法:
-    python3 setup.py bdist_wheel
-    python3 setup.py clean
-
-生成的 wheel 包位于 dist/ 目录下。
-"""
-
+import multiprocessing
+import json
 import os
-import sys
+import platform
+import stat
 import subprocess
-from setuptools import setup, find_packages, Distribution
-from wheel.bdist_wheel import bdist_wheel
+import sys
+from pathlib import Path
+from typing import Union
 
-# ============================================================
-# 版本信息
-# ============================================================
-BASE_VERSION = "1.0.0"
+import torch
+from setuptools import Extension, find_packages, setup
+from setuptools.command.build_clib import build_clib
+from setuptools.command.build_ext import build_ext
+from setuptools.command.develop import develop
+from packaging.version import Version
 
-def get_git_commit():
-    """获取当前 git commit 短哈希"""
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            stderr=subprocess.DEVNULL
-        ).decode().strip()
-        return commit
-    except Exception:
-        return None
+BASE_DIR = os.path.dirname(os.path.realpath(__file__))
+VERSION = "1.0.0"
 
-_commit = get_git_commit()
-VERSION = f"{BASE_VERSION}+git{_commit}" if _commit else BASE_VERSION
-
-PACKAGE_NAME = "ad_driving"
-DESCRIPTION = "Ascend NPU operator extensions for autonomous driving (ad_driving)"
-
-# ============================================================
-# 强制 wheel 为平台特定包（非 pure Python）
-# ============================================================
-class BinaryDistribution(Distribution):
-    """标记为包含二进制扩展的发行版"""
-    def has_ext_modules(self):
-        return True
+_a5_flag = "--a5" in sys.argv or "--A5" in sys.argv
+for _flag in ("--a5", "--A5"):
+    if _flag in sys.argv:
+        sys.argv.remove(_flag)
+detect_use_arch35 = os.environ.get("USE_ARCH35", "false").lower() == "true" or _a5_flag
 
 
-class PlatformWheel(bdist_wheel):
-    """强制 wheel 使用实际 Python 版本标签（cp312-cp312 等）"""
-    def get_tag(self):
-        python, abi, plat = super().get_tag()
-        python = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        abi = python
-        return python, abi, plat
+def which(thefile):
+    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    for d in path:
+        fname = os.path.join(d, thefile)
+        fnames = [fname]
+        if sys.platform == "win32":
+            exts = os.environ.get("PATHEXT", "").split(os.pathsep)
+            fnames += [fname + ext for ext in exts]
+        for name in fnames:
+            if os.access(name, os.F_OK | os.X_OK) and not os.path.isdir(name):
+                return name
+    return None
 
 
-# ============================================================
-# 自定义 build 命令：先执行 CMake 编译
-# ============================================================
-class CMakeBuild(bdist_wheel):
-    """在打包前触发 CMake 编译（三个 stage）"""
+def get_cmake_command():
+    def _get_version(cmd):
+        for line in subprocess.check_output([cmd, "--version"]).decode("utf-8").split("\n"):
+            if "version" in line:
+                return Version(line.strip().split(" ")[2])
+        raise RuntimeError("no version found")
 
-    def run(self):
-        # 调用项目已有的 build.sh（若存在），否则报错
-        build_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.sh")
-        if not os.path.exists(build_script):
-            raise RuntimeError(
-                f"build.sh not found at {build_script}. "
-                "Please run the CMake build first, or place build.sh in project root."
-            )
+    "Returns cmake command."
+    cmake_command = "cmake"
+    if platform.system() == "Windows":
+        return cmake_command
+    cmake3 = which("cmake3")
+    cmake = which("cmake")
+    if cmake3 is not None and _get_version(cmake3) >= Version("3.19.0"):
+        cmake_command = "cmake3"
+        return cmake_command
+    elif cmake is not None and _get_version(cmake) >= Version("3.19.0"):
+        return cmake_command
+    else:
+        raise RuntimeError("no cmake or cmake3 with version >= 3.19.0 found")
 
-        # 检查关键产物是否存在
-        root = os.path.dirname(os.path.abspath(__file__))
-        required = [
-            os.path.join(root, "packages", "vendors", "customize"),
-            os.path.join(root, "ad_driving"),
+
+def record_compile_commands(build_temp: str, stage: int) -> None:
+    compile_commands = Path(build_temp) / "compile_commands.json"
+    if not compile_commands.exists():
+        return
+
+    stage_compile_commands = Path(build_temp) / f"compile_commands_stage{stage}.json"
+    stage_compile_commands.write_text(compile_commands.read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def merge_compile_commands(build_temp: str) -> None:
+    merged = []
+    seen = set()
+    for path in sorted(Path(build_temp).glob("compile_commands_stage*.json")):
+        for item in json.loads(path.read_text(encoding="utf-8")):
+            key = (item.get("file"), item.get("directory"), item.get("command") or tuple(item.get("arguments", [])))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+
+    if merged:
+        Path(BASE_DIR, "compile_commands.json").write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+
+
+class CPPLibBuild(build_clib):
+    def initialize_options(self) -> None:
+        super().initialize_options()
+        self.kernel_name = None
+
+    def run(self) -> None:
+        cmake = get_cmake_command()
+        if not cmake:
+            raise RuntimeError("CMake must be installed to build the libraries")
+        self.cmake = cmake
+
+        build_py = self.get_finalized_command("build_py")
+        ad_driving_dir = os.path.join(BASE_DIR, build_py.build_lib, build_py.get_package_dir("ad_driving"))
+        if not os.path.exists(ad_driving_dir):
+            os.makedirs(ad_driving_dir)
+
+        use_arch35 = "ON" if detect_use_arch35 else "OFF"
+        cmake_args = [
+            "--preset=default",
+            f"-DCMAKE_BUILD_TYPE={'Debug' if self.debug else 'Release'}",
+            "-B",
+            self.build_temp,
+            f"-DAD_DRIVING_PATH={ad_driving_dir}",
+            f"-DKERNEL_NAME={self.kernel_name if self.kernel_name else '*'}",
+            f"-DUSE_ARCH35={use_arch35}",
         ]
-        for p in required:
-            if not os.path.exists(p):
-                raise RuntimeError(
-                    f"Required build output not found: {p}. "
-                    "Please run 'bash build.sh' before packaging."
-                )
 
-        # 确保 _C.so 已软链到 ad_driving/
-        mx_dir = os.path.join(root, "ad_driving")
-        for f in os.listdir(root):
-            if f.startswith("_C") and f.endswith(".so"):
-                src = os.path.join(root, f)
-                dst = os.path.join(mx_dir, f)
-                if not os.path.exists(dst):
-                    os.symlink(os.path.relpath(src, mx_dir), dst)
+        max_jobs = os.getenv("MAX_JOBS") or str(multiprocessing.cpu_count())
+        build_args = ["--build", self.build_temp, f"-j{max_jobs}"]
 
-        super().run()
+        for stage in range(2):
+            subprocess.check_call(
+                [self.cmake, BASE_DIR] + cmake_args + ["-DBUILD_STAGE=" + str(stage)],
+                cwd=BASE_DIR,
+                env=os.environ,
+            )
+            subprocess.check_call(
+                [self.cmake] + build_args,
+                cwd=BASE_DIR,
+                env=os.environ,
+            )
+            record_compile_commands(self.build_temp, stage)
+            merge_compile_commands(self.build_temp)
 
 
-# ============================================================
-# setup 配置
-# ============================================================
+class ExtBuild(build_ext):
+    def run(self) -> None:
+        cmake = get_cmake_command()
+        if not cmake:
+            raise RuntimeError("CMake must be installed to build the libraries")
+        self.cmake = cmake
+
+        build_py = self.get_finalized_command("build_py")
+        ad_driving_dir = os.path.join(BASE_DIR, build_py.build_lib, build_py.get_package_dir("ad_driving"))
+        if not os.path.exists(ad_driving_dir):
+            os.makedirs(ad_driving_dir)
+
+        ext_cxx_flags = ["-std=c++17"]
+        for name in ["COMPILER_TYPE", "STDLIB", "BUILD_ABI"]:
+            val = getattr(torch._C, f"_PYBIND11_{name}", "")
+            if val:
+                ext_cxx_flags.append(f"-D_PYBIND11_{name}={val}")
+
+        use_arch35 = "ON" if detect_use_arch35 else "OFF"
+        cmake_args = [
+            "--preset=default",
+            f"-DCMAKE_BUILD_TYPE={'Debug' if self.debug else 'Release'}",
+            "-B",
+            self.build_temp,
+            f"-DAD_DRIVING_PATH={ad_driving_dir}",
+            f"-DEXT_CXX_FLAGS={' '.join(ext_cxx_flags)}",
+            f"-DPython3_EXECUTABLE={sys.executable}",
+            f"-DUSE_ARCH35={use_arch35}",
+        ]
+        if Version(torch.__version__) < Version("2.1.0"):
+            cmake_args.append("-DCOMPILE_WITH_XLA:BOOL=ON")
+
+        if torch.compiled_with_cxx11_abi():
+            cmake_args.append("-DABI=1")
+        else:
+            cmake_args.append("-DABI=0")
+
+        max_jobs = os.getenv("MAX_JOBS") or str(multiprocessing.cpu_count())
+        build_args = ["--build", self.build_temp, f"-j{max_jobs}"]
+
+        subprocess.check_call(
+            [self.cmake, BASE_DIR] + cmake_args + ["-DBUILD_STAGE=2"],
+            cwd=BASE_DIR,
+            env=os.environ,
+        )
+        subprocess.check_call(
+            [self.cmake] + build_args,
+            cwd=BASE_DIR,
+            env=os.environ,
+        )
+        record_compile_commands(self.build_temp, 2)
+        merge_compile_commands(self.build_temp)
+
+
+class DevelopBuild(develop):
+    user_options = develop.user_options + [
+        ("kernel-name=", None, "Build the single kernel with the specified name"),
+        ("release", None, "Build the release version"),
+    ]
+
+    def initialize_options(self) -> None:
+        super().initialize_options()
+        self.kernel_name = None
+        self.release = False
+
+    def install_for_development(self) -> None:
+        self.reinitialize_command("build_py", build_lib="")
+        self.reinitialize_command("build_clib", kernel_name=self.kernel_name, debug=not self.release)
+        self.reinitialize_command("build_ext", debug=not self.release)
+
+        if self.kernel_name:
+            self.run_command("build_clib")
+            return
+
+        self.run_command("egg_info")
+        self.run_command("build_clib")
+        self.run_command("build_ext")
+
+        if not self.dry_run:
+            with os.fdopen(
+                os.open(self.egg_link, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IWUSR | stat.S_IRUSR),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(self.egg_path + "\n" + self.setup_path)
+        self.process_distribution(None, self.dist, not self.no_deps)
+
+
+def get_sha(pytorch_root: Union[str, Path]) -> str:
+    try:
+        return (
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pytorch_root).decode("ascii").strip()  # nosec B607
+        )
+    except Exception:
+        return "Unknown"
+
+
+sha = get_sha(BASE_DIR)
+if not os.getenv("BUILD_WITHOUT_SHA"):
+    VERSION += "+git" + sha[:7]
+
 setup(
-    name=PACKAGE_NAME,
+    name="ad_driving",
     version=VERSION,
-    description=DESCRIPTION,
-    long_description="DrivingSDK for Ascend NPU: operator and model acceleration library.",
-    author="OmniDriveOps",
-    license="Apache-2.0",
-
-    # 包发现：ad_driving 及其子包
-    packages=find_packages(include=["ad_driving", "ad_driving.*"]),
-
-    # 包含非 Python 文件（.so、算子包、配置等）
-    package_data={
-        "ad_driving": [
-            "*.so",
-            "ops/**/*",
-            "modules/**/*",
-            "dataset/**/*",
-            "patcher/**/*",
-        ],
-    },
-    include_package_data=True,
-
-    # 平台特定包（含二进制）
-    distclass=BinaryDistribution,
+    description="A Library of acceleration for autonomous driving systems on Ascend-NPU.",
+    keywords="ad_driving",
+    ext_modules=[Extension("ad_driving._C", sources=[])],
+    author="Ascend Contributors",
+    libraries=[("ad_driving", {"sources": []})],
     cmdclass={
-        "bdist_wheel": CMakeBuild,
+        "build_clib": CPPLibBuild,
+        "build_ext": ExtBuild,
+        "develop": DevelopBuild,
     },
-    zip_safe=False,
-
-    # 运行时依赖
-    install_requires=[
-        "torch",
-        "torch_npu",
-    ],
-
-    classifiers=[
-        "Development Status :: 4 - Beta",
-        "Intended Audience :: Developers",
-        "License :: OSI Approved :: Apache Software License",
-        "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
-        "Programming Language :: Python :: 3.12",
-        "Operating System :: POSIX :: Linux",
-        "Topic :: Scientific/Engineering :: Artificial Intelligence",
-    ],
-    python_requires=">=3.8",
+    packages=find_packages(),
+    include_package_data=True,
 )

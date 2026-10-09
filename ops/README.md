@@ -1,11 +1,11 @@
-# 算子开发项目
+# QR-Empty: 算子开发空项目
 
-这是一个基于Ascend CANN的算子开发项目模板，用于快速创建和添加新的自定义算子。
+这是一个基于Ascend CANN的算子开发空项目模板，用于快速创建和添加新的自定义算子。
 
 ## 项目结构
 
 ```
-Project/
+QR-empty/
 ├── CMakeLists.txt              # 主CMake配置文件
 ├── cmake/
 │   ├── config.cmake           # 编译配置
@@ -33,7 +33,7 @@ Project/
 │   │       └── template_op.cpp
 │   └── common/                # 公共算子代码（可选）
 ├── kernel/                    # Kernel编译输出目录
-└── mx_driving/
+└── ad_driving/
     ├── __init__.py
     ├── csrc/
     │   ├── CMakeLists.txt     # Python扩展编译配置
@@ -68,15 +68,8 @@ cmake --build build
 # 阶段2：编译Python扩展
 cmake -B build -DBUILD_STAGE=2
 cmake --build build
-
-# 阶段3：编译Python扩展
-python setup.py bdist_wheel
 ```
 
-### 3. 完整编译和出包
-```bash
-bash build.sh
-```
 ## 添加新算子
 
 ### 步骤1：创建算子目录结构
@@ -168,7 +161,7 @@ extern "C" __global__ __aicore__ void your_operator_kernel_impl(...) {
 
 ### 步骤4：添加Python接口（可选）
 
-在 `mx_driving/ops/` 目录下创建Python接口：
+在 `ad_driving/ops/` 目录下创建Python接口：
 
 **your_operator.py**：
 ```python
@@ -242,3 +235,6 @@ cmake --build build
 - [Ascend C算子开发文档](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC2/apiref/opdevg-kernel-dev/kunpengatp_ngdoc_13_0001.html)
 - [CANN算子开发指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC2/apiref/opdevg-kernel-dev.html)
 
+## 许可证
+
+本项目遵循BSD 3-Clause许可证。

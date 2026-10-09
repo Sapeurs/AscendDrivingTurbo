@@ -218,12 +218,7 @@ else
 fi
 
 # ============================================================================
-# 7. 打包
-# ============================================================================
-python setup.py bdist_wheel
-
-# ============================================================================
-# 8. 结果汇总
+# 7. 结果汇总
 # ============================================================================
 log_step "编译结果"
 
@@ -249,3 +244,4 @@ log_info "如需使用，请设置环境变量:"
 echo "    source /usr/local/Ascend/ascend-toolkit/set_env.sh"
 echo "    export ASCEND_CUSTOM_OPP_PATH=${SCRIPT_DIR}/packages/vendors/${VENDOR}:\$ASCEND_CUSTOM_OPP_PATH"
 echo "    export PYTHONPATH=${SCRIPT_DIR}:\$PYTHONPATH"
+
