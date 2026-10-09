@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.19.0)
 project(ad_driving)
 
+set(CMAKE_SKIP_RPATH TRUE)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 include(cmake/config.cmake)
 include(cmake/func.cmake)
 include(cmake/intf.cmake)

@@ -19,7 +19,7 @@ if(BUILD_STAGE EQUAL 2)
 
   set(EXT_CXX_FLAGS "${EXT_CXX_FLAGS}")
   separate_arguments(EXT_CXX_FLAGS)
-  # 根据 torch 的 ABI 自动确定
+  # 根据 torch 的 ABI 自动确定（ ${ABI} 定义）
 
   execute_process(
 

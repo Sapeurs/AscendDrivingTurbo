@@ -71,11 +71,18 @@ execute_process(COMMAND rm -rf ${ASCEND_AUTOGEN_PATH_ARCH35}/${CUSTOM_COMPILE_OP
                 COMMAND touch ${ASCEND_AUTOGEN_PATH_ARCH35}/${CUSTOM_COMPILE_OPTIONS})
 
 # ==================== 修复 AD_DRIVING_PATH 未定义问题 ====================
-# 该变量被 func.cmake / kernels/CMakeLists.txt / mx_driving/csrc/CMakeLists.txt 使用，
+# 该变量被 func.cmake / kernels/CMakeLists.txt / ad_driving/csrc/CMakeLists.txt 使用，
 # 但项目中从未定义，导致产物被写到根目录 /packages/ 下。
 # 用 CMAKE_SOURCE_DIR 保证始终指向项目顶层目录。
 if(NOT DEFINED AD_DRIVING_PATH OR AD_DRIVING_PATH STREQUAL "")
-  set(AD_DRIVING_PATH "${CMAKE_SOURCE_DIR}")
+  # 必须用 CACHE 变量：普通 set() 在 include() 的根作用域里设置后，无法传到
+  # add_subdirectory(ad_driving/csrc) 子目录作用域。CACHE 变量全局可见。
+  # 指向包目录 ${CMAKE_SOURCE_DIR}/ad_driving（而非项目根），使 packages/ 与 _C.so
+  # 都落在 ad_driving/ 内，与 ad_driving/__init__.py 的 _set_env() 用
+  # dirname(__file__) 定位 opapi 库的契约一致（对齐上游 mx_driving 的 MX_DRIVING_PATH
+  # = 包目录 的设计）。否则 packages 落在项目根，_set_env 找不到 libcust_opapi.so，
+  # 回退到内置 libopapi.so，自定义算子符号缺失。
+  set(AD_DRIVING_PATH "${CMAKE_SOURCE_DIR}/ad_driving" CACHE PATH "ad_driving package dir (output dir for packages and _C.so)")
   message(STATUS "AD_DRIVING_PATH auto-set to: ${AD_DRIVING_PATH}")
 endif()
 # =======================================================================

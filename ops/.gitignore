@@ -1,0 +1,28 @@
+# Build directories
+build/
+build-*/
+
+# Compiled files
+*.so
+*.a
+*.o
+*.pyc
+__pycache__/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python
+*.egg-info/
+dist/
+*.whl
+
+# Ascend build outputs
+packages/
+autogen/
+build/
+compile_commands.json
+tests/torch/data_cache

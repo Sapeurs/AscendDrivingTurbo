@@ -1,5 +1,56 @@
-"""
-AD Driving SDK - Empty Project
-Add your custom operators here.
-"""
-version = "0.1.0"
+__all__ = [
+    "bev_pool_v3",
+]
+
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                         Built-in Dependencies                              ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+# Pre-import torch and torch_npu to ensure they are available for ad_driving.
+# This prevents errors when users forget to import these modules before using ad_driving.
+import torch  # noqa: F401
+import torch_npu  # noqa: F401
+from torch_npu.contrib import transfer_to_npu  # noqa: F401
+
+
+import os
+import warnings
+
+from .get_chip_info import Dsmi_dc_Func
+
+import ad_driving._C
+
+from .ops.bev_pool_v3 import bev_pool_v3
+
+
+def _set_env():
+    ad_driving_root = os.path.dirname(os.path.abspath(__file__))
+
+    # 默认配置
+    customize = "customize"
+    opapi_name = "libcust_opapi.so"
+
+    try:
+        dsmi = Dsmi_dc_Func()
+        soc_version = dsmi.chip_version_h()
+        # 判断是否为A5
+        if soc_version and ("95" in soc_version or soc_version == "Ascend950PR"):
+            customize = "customize_arch35"
+            opapi_name = "libcust_opapi_arch35.so"
+    except Exception:
+        warnings.warn("Failed to get chip version, falling back to default logic.")
+
+    # 根据 customize 选择路径
+    ad_driving_opp_path = os.path.join(ad_driving_root, "packages", "vendors", customize)
+
+    ascend_custom_opp_path = os.environ.get("ASCEND_CUSTOM_OPP_PATH")
+    if ascend_custom_opp_path:
+        new_path = ad_driving_opp_path + ":" + ascend_custom_opp_path
+    else:
+        new_path = ad_driving_opp_path
+    os.environ["ASCEND_CUSTOM_OPP_PATH"] = new_path
+
+    ad_driving_op_api_so_path = os.path.join(ad_driving_opp_path, "op_api", "lib", opapi_name)
+    ad_driving._C._init_op_api_so_path(ad_driving_op_api_so_path)
+
+
+_set_env()
