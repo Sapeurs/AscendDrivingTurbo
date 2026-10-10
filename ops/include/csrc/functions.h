@@ -27,4 +27,7 @@ at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
 std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const at::Tensor& grad_out,
     const c10::optional<at::Tensor>& depth, const at::Tensor& feat, const c10::optional<at::Tensor>& ranks_depth,
     const c10::optional<at::Tensor>& ranks_feat, const at::Tensor& ranks_bev);
+
+at::Tensor solve_triangular(const at::Tensor &A, const at::Tensor &B, bool upper, bool left, bool unitriangular);
+
 #endif // CSRC_FUNCTIONS_H_
