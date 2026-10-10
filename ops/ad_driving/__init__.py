@@ -1,5 +1,6 @@
 __all__ = [
     "bev_pool_v3",
+    "cloud_solve_inv",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -20,6 +21,7 @@ from .get_chip_info import Dsmi_dc_Func
 import ad_driving._C
 
 from .ops.bev_pool_v3 import bev_pool_v3
+from .ops.cloud_solve_inv import cloud_solve_inv
 
 
 def _set_env():

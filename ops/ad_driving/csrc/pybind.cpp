@@ -32,4 +32,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("npu_bev_pool_v3", &npu_bev_pool_v3, "npu_bev_pool_v3 NPU version");
     m.def("npu_bev_pool_v3_backward", &npu_bev_pool_v3_backward, "npu_bev_pool_v3_backward NPU version");
+    m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
 }

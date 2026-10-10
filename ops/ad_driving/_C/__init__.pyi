@@ -22,8 +22,10 @@ def npu_bev_pool_v3_backward(
     ranks_feat: Optional[torch.Tensor],
     ranks_bev: torch.Tensor,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]: ...
+def npu_cloud_solve_inv(x: torch.Tensor) -> torch.Tensor: ...
 
 __all__ = [
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
+    "npu_cloud_solve_inv",
 ]
