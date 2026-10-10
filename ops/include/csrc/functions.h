@@ -30,4 +30,6 @@ std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const
 
 at::Tensor solve_triangular(const at::Tensor &A, const at::Tensor &B, bool upper, bool left, bool unitriangular);
 
+at::Tensor npu_sine_positional_encoding(const at::Tensor& mask, int num_feats,
+     double temperature, double scale, double offset, double eps, bool normalize);
 #endif // CSRC_FUNCTIONS_H_

@@ -1,6 +1,7 @@
 __all__ = [
     "bev_pool_v3",
     "cloud_solve_inv",
+    "npu_sine_positional_encoding",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -23,7 +24,7 @@ import ad_driving._C
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
-
+from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

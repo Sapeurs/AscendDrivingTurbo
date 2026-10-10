@@ -30,10 +30,15 @@ def solve_triangular(
     left: bool,
     unitriangular: bool
 ) -> torch.Tensor: ...
+def npu_sine_positional_encoding(
+    mask: torch.Tensor, num_feats: int, temperature: double, scale: double,
+    offset: double, eps: double, normalize: bool
+) -> torch.Tensor: ...
 
 __all__ = [
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
     "npu_cloud_solve_inv",
     "solve_triangular",
+    "npu_sine_positional_encoding",
 ]
