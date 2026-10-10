@@ -22,6 +22,7 @@ import ad_driving._C
 
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.cloud_solve_inv import cloud_solve_inv
+from .ops.solve_triangular import solve_triangular
 
 
 def _set_env():
