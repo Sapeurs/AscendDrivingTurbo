@@ -121,7 +121,7 @@ public:
         x2AvgPoint_ = X2AvgPointPerTask > r_ ? r_ : X2AvgPointPerTask;
         x2TailPoint_ = 0;
         
-        x2PointAlign_ = AlignUp(x2AvgPoint_, 8); //B32_DATA_NUM_PER_BLOCK
+        x2PointAlign_ = AlignUp(x2AvgPoint_, 8); // B32_DATA_NUM_PER_BLOCK
 
         taskXCnt_ = x2PointAlign_ * x1AvgPoint_;    
         taskXYCnt_ = taskXCnt_ * 2;
@@ -132,52 +132,12 @@ public:
         dataCopyOutParams.dstStride = 0;
     }
     
- 
-    // __aicore__ inline void GatherX2()
-    // {
-    //     uint64_t rsvdCnt = 0;
-    //     uint8_t repeatTimes = AlignUp(x2AvgPoint_ * sizeof(DTYPE_X1), 256) / (256);
-        
-    //     WaitFlag<HardEvent::MTE2_V>(3);
-
-    //     GatherMask(x2GatherTmp_, x2Tmp_, 1, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
-    //     GatherMask(x2GatherTmp_[x2PointAlign_], x2Tmp_, 2, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
-        
-    //     SetFlag<HardEvent::V_MTE2>(3);
-
-    //     BroadCast<DTYPE_F, 2, 0>(x2_, x2GatherTmp_, {x1AvgPoint_, x2PointAlign_ * 2}, {1, x2PointAlign_ * 2});
-
-    // }
-
-    // __aicore__ inline void GatherX2()
-    // {
-    //     uint64_t rsvdCnt = 0;
-    //     uint8_t repeatTimes = AlignUp(x2AvgPoint_ * sizeof(DTYPE_X1), 256) / (256);
-        
-    //     WaitFlag<HardEvent::MTE2_V>(3);
-    //     //DumpTensor(x2Tmp_, 0, 80);
-    //     GatherMask(x2_, x2Tmp_, 1, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
-    //     GatherMask(x2_[x2PointAlign_], x2Tmp_, 2, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
-        
-    //     SetFlag<HardEvent::V_MTE2>(3);
-
-    //     if (unlikely(x1AvgPoint_ > 1)) {
-    //         uint64_t off = x2PointAlign_ * 2;
-    //         srcX2Shape_[0] = off;
-    //         srcX2Shape_[1] = off;
-    //         dstX2Shape_[0] = x1AvgPoint_ - 1;
-    //         dstX2Shape_[1] = off;
-    //         BroadCast<DTYPE_X1, 2, 0>(x2_[off], x2_, dstX2Shape_, srcX2Shape_);
-    //     }
-    // }
-
     __aicore__ inline void GatherX2()
     {
         uint64_t rsvdCnt = 0;
         uint8_t repeatTimes = AlignUp(2 * x2AvgPoint_ * sizeof(DTYPE_X1), 256) / (256);
         
         WaitFlag<HardEvent::MTE2_V>(3);
-        //DumpTensor(x2Tmp_, 0, 80);
         GatherMask(x2_, x2Tmp_, 1, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
         GatherMask(x2_[taskXCnt_], x2Tmp_, 2, false, 0, { 1, repeatTimes, 8, 0 }, rsvdCnt);
         
@@ -212,16 +172,6 @@ public:
         BroadCast<DTYPE_X1, 2, 1>(x1_, x1GatherTmp_, dstX1Shape_, srcX1Shape_);
     }
 
-
-    // __aicore__ inline void BroadCastX1(uint8_t ping, uint32_t cnt)
-    // {
-    //     srcX1Shape_[0] = cnt * 2;
-    //     srcX1Shape_[1] = 1;
-    //     dstX1Shape_[0] = cnt * 2;
-    //     dstX1Shape_[1] = x2PointAlign_;
-    //     BroadCast<DTYPE_X1, 2, 1>(x1_, x1Tmp_[ping * x1AvgPoint_], dstX1Shape_, srcX1Shape_);
-    // }
-
     __aicore__ inline void ProcessX1Batch(uint8_t ping, uint32_t tIdx, uint32_t x1Off, uint32_t x1TaskId, uint32_t cnt)
     {
         WaitFlag<HardEvent::V_MTE2>(ping);
@@ -237,25 +187,17 @@ public:
             GatherX2();
         }
 
-        //DumpTensor(x2_, 1, 80);
-
         BroadCastX1(ping, cnt);
-
-        //DumpTensor(x1_, 2, 80);
 
         Sub(x1_, x2_, x1_, batchXY_);
         
-        //DumpTensor(x1_, 3, 80);
         Mul(x1_, x1_, x1_, batchXY_);
 
-        //DumpTensor(x1_, 4, 80);
         Add(x1_, x1_, x1_[batchX_], batchX_);
 
-        //DumpTensor(x1_, 5, 80);
         WaitFlag<HardEvent::MTE3_V>(ping);
         
         Sqrt(y_[ping * taskXCnt_], x1_, batchX_);
-        //DumpTensor(y_[ping * taskXCnt_], 6, 80);
         
         SetFlag<HardEvent::V_MTE3>(ping);
         WaitFlag<HardEvent::V_MTE3>(ping);
@@ -294,15 +236,6 @@ public:
         if (blkIdx_ >= usedCoreNum_) {
             return;
         }    
-        // printf("Process1 %ld, %ld, %ld %ld \n", b_, n_, p_, r_);
-        // printf("Process2 %d, %d, %d %d, %d\n", usedCoreNum_, coreNum0_, taskNum0_, taskNum1_, tailTaskNum_);
-    
-
-        // printf("Process3 %d, %d, %d\n", x1AvgTask_, x1AvgPoint_, x1TailPoint_);
-        // printf("Process4 %d, %d, %d\n", x2AvgTask_, x2AvgPoint_, x2TailPoint_);
-        // printf("Process5 %d, %d, %d\n", x2PointAlign_, taskXCnt_, taskXYCnt_);
-
-        // printf("Process5 %d, %d\n", start_, end_);
 
         SetFlag<HardEvent::V_MTE2>(0);
         SetFlag<HardEvent::V_MTE2>(1);
