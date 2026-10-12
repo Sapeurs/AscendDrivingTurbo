@@ -34,6 +34,12 @@ def npu_sine_positional_encoding(
     mask: torch.Tensor, num_feats: int, temperature: double, scale: double,
     offset: double, eps: double, normalize: bool
 ) -> torch.Tensor: ...
+def npu_kinectics(
+    x: torch.Tensor, y: torch.Tensor, theta: torch.Tensor,
+    v_r: torch.Tensor, a_steer: torch.Tensor,
+    a_accl: torch.Tensor, dt: torch.Tensor,
+    eps: float, l_whl: float, spd_min: float, spd_max: float
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 __all__ = [
     "npu_bev_pool_v3",
@@ -41,4 +47,5 @@ __all__ = [
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
+    "npu_kinectics",
 ]
