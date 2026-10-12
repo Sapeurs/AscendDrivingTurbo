@@ -36,4 +36,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
     m.def("npu_kinectics", &npu_kinectics);
     m.def("npu_collision_segment", &npu_collision_segment, "collision_segment NPU version");
+    // npu_l2_distance
+    m.def("npu_l2_distance", &npu_l2_distance);
 }

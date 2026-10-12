@@ -40,6 +40,7 @@ def npu_kinectics(
     a_accl: torch.Tensor, dt: torch.Tensor,
     eps: float, l_whl: float, spd_min: float, spd_max: float
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+def npu_l2_distance(x1: torch.Tensor, x2: torch.Tensor,) -> torch.Tensor: ...
 
 __all__ = [
     "npu_bev_pool_v3",
@@ -48,4 +49,5 @@ __all__ = [
     "solve_triangular",
     "npu_sine_positional_encoding",
     "npu_kinectics",
+    "npu_l2_distance",
 ]
