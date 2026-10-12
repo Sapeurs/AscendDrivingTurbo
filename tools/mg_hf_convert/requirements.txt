@@ -1,0 +1,7 @@
+torch==2.5.1+cu121
+transformers==4.57.6
+numpy==1.26.4
+safetensors==0.7.0
+PyYAML==5.4.1
+psutil==5.9.8
+pytest==9.1.1
