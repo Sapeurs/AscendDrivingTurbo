@@ -1,0 +1,67 @@
+families:
+  llama_like:
+    arch: llama_like
+    formats: [legacy, sharded]
+    tp_choices: [1, 2, 4, 8]
+    pp_choices: [1, 2, 4]
+    spec:
+      make_vocab_size_divisible_by: 128
+    models:
+      - name: tiny-gqa-untied
+        num_layers: 2
+        hidden_size: 128
+        num_heads: 8
+        kv_heads: 2
+        ffn_hidden_size: 256
+        vocab_size: 1024
+        tied_embeddings: false
+      - name: tiny-mha-tied
+        num_layers: 2
+        hidden_size: 128
+        num_heads: 8
+        kv_heads: 8
+        ffn_hidden_size: 256
+        vocab_size: 1024
+        tied_embeddings: true
+      - name: Qwen2-0.5B
+        num_layers: 24
+        hidden_size: 896
+        num_heads: 14
+        kv_heads: 2
+        ffn_hidden_size: 4864
+        vocab_size: 151936
+        tied_embeddings: false
+
+  qwen3_vl:
+    arch: qwen3_vl
+    formats: [sharded]
+    tp_choices: [1, 2, 4, 8]
+    pp_choices: [1, 2, 4]
+    spec:
+      make_vocab_size_divisible_by: 128
+    models:
+      - name: Qwen3-VL-2B-Instruct
+        num_layers: 28
+        hidden_size: 2048
+        num_heads: 16
+        kv_heads: 8
+        ffn_hidden_size: 6144
+        vocab_size: 151936
+        tied_embeddings: true
+
+  qwen3_5:
+    arch: qwen3_5
+    formats: [sharded]
+    tp_choices: [1, 2, 4, 8]
+    pp_choices: [1, 2, 4]
+    spec:
+      make_vocab_size_divisible_by: 128
+    models:
+      - name: Qwen3.5-2B
+        num_layers: 24
+        hidden_size: 2048
+        num_heads: 8
+        kv_heads: 2
+        ffn_hidden_size: 6144
+        vocab_size: 248320
+        tied_embeddings: true
