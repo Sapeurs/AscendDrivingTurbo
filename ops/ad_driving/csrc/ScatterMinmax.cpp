@@ -1,0 +1,110 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd
+// Copyright (c) 2019, Facebook CORPORATION.
+// All rights reserved.
+//
+// Licensed under the BSD 3-Clause License  (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://opensource.org/licenses/BSD-3-Clause
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "csrc/OpApiCommon.h"
+#include "csrc/functions.h"
+
+using namespace std;
+
+void scatter_minmax_validate(const at::Tensor& src, const at::Tensor& index, const at::Tensor& res)
+{
+    auto indexSizes = index.sizes();
+    auto srcSizes = src.sizes();
+    auto resSizes = res.sizes();
+    int32_t indexLength = 1;
+    for (size_t i = 1; i < static_cast<size_t>(index.dim()); i++) {
+        indexLength *= indexSizes[i];
+    }
+    auto src_dims = srcSizes.size();
+    auto index_dims = indexSizes.size();
+    auto res_dims = resSizes.size();
+    TORCH_CHECK(src_dims != 0 && index_dims != 0, "src and index should not be empty.");
+    TORCH_CHECK(res_dims == src_dims, "out's dimension should be equal to src's dimension.");
+    for (size_t i = 1; i < static_cast<size_t>(res.dim()); i++) {
+        TORCH_CHECK(srcSizes[i] == resSizes[i], "src and out should have the same size except for dim 0.");
+    }
+    TORCH_CHECK(indexLength == 1,
+        "all the dims's range except the first dim of input tensor [index] should be equal to 1.");
+    TORCH_CHECK(
+        index.sizes()[0] == src.sizes()[0], "input's src size of dim 0 should be equal to index's size.");
+}
+
+std::tuple<at::Tensor, at::Tensor> scatter_minmax_internal(
+    const at::Tensor& src, const at::Tensor& index, c10::optional<at::Tensor> out, bool isMin)
+{
+    auto sizes = src.sizes().vec();
+    auto idxMaxVal = index.max().item().toLong();
+    TORCH_CHECK(idxMaxVal >= 0, "invalid index value.");
+
+    sizes[0] = idxMaxVal + 1;
+    float initVal = isMin ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity();
+    int32_t fill_num = isMin ? std::numeric_limits<int32_t>::max() : -1;
+
+    at::Tensor res = out.value_or(at::empty(sizes, src.options().dtype(at::kFloat)).fill_(initVal));
+    at::Tensor arg = at::empty(res.sizes(), res.options().dtype(at::kInt)).fill_(fill_num);
+    scatter_minmax_validate(src, index, res);
+
+    EXEC_NPU_CMD(aclnnScatterMinmaxV1, src, index, isMin, res, arg);
+    float initFill = isMin ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity();
+    res.masked_fill_(res == initFill, 0.0f);
+
+    EXEC_NPU_CMD(aclnnScatterMinmaxWithIndexV1, src, index, isMin, res, arg);
+    auto argInvalidVal = src.sizes().vec()[0];
+    arg.masked_fill_(arg == fill_num, argInvalidVal);
+
+    return std::tie(res, arg);
+}
+
+std::tuple<at::Tensor, at::Tensor> scatter_max(
+    const at::Tensor& src, const at::Tensor& index, c10::optional<at::Tensor> out)
+{
+    return scatter_minmax_internal(src, index, out, false);
+}
+
+std::tuple<at::Tensor, at::Tensor> scatter_min(
+    const at::Tensor& src, const at::Tensor& index, c10::optional<at::Tensor> out)
+{
+    return scatter_minmax_internal(src, index, out, true);
+}
+
+at::Tensor scatter_max_backward(const at::Tensor& x, const at::Tensor& segment_ids, const at::Tensor& num_segments)
+{
+    c10::SmallVector<int64_t, SIZE> output_size;
+
+    auto num_segments_value = num_segments.item().toLong();
+    output_size.push_back(num_segments_value);
+
+    auto x_sizes = x.sizes();
+    auto segment_ids_dims = segment_ids.dim();
+
+    copy(x_sizes.begin() + segment_ids_dims, x_sizes.end(), std::back_inserter(output_size));
+
+    at::Tensor out = at::empty(output_size, x.options());
+    at_npu::native::OpCommand cmd;
+    cmd.Name("UnsortedSegmentSum")
+        .Input(x)
+        .Input(segment_ids)
+        .Input(num_segments)
+        .Output(out)
+        .Attr("check_ids", true)
+        .Run();
+    return out;
+}
+
+at::Tensor scatter_min_backward(const at::Tensor& x, const at::Tensor& segment_ids, const at::Tensor& num_segments)
+{
+    return scatter_max_backward(x, segment_ids, num_segments);
+}
