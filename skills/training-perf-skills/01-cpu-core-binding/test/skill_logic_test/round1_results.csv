@@ -1,0 +1,4 @@
+scheme,reserved,npu,dl,python,avg_step_time,avg_data_time
+baseline_A,4,4,6,6,2.27284,0.0884033
+scheme_B,4,4,4,8,2.28538,0.0929611
+scheme_C,4,4,8,4,2.33038,0.08942
