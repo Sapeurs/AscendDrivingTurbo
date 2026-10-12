@@ -3,6 +3,26 @@ from typing import List, Optional, Tuple
 import torch
 
 def _init_op_api_so_path(so_path: str) -> None: ...
+def npu_dvr(
+    sigma: torch.Tensor,
+    origin: torch.Tensor,
+    points: torch.Tensor,
+    tindex: torch.Tensor,
+    phase_name: str,
+) -> Tuple[torch.Tensor, torch.Tensor]:...
+def npu_dvr_render(
+    sigma: torch.Tensor,
+    origin: torch.Tensor,
+    points: torch.Tensor,
+    tindex: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:...
+def npu_dvr_render_grad(
+    sigma: torch.Tensor,
+    path_buf: torch.Tensor,
+    pred_dist: torch.Tensor,
+    gt_dist: torch.Tensor,
+    loss_name: str,
+) -> torch.Tensor:...
 def npu_bev_pool_v3(
     depth: Optional[torch.Tensor],
     feat: torch.Tensor,
@@ -43,6 +63,8 @@ def npu_kinectics(
 def npu_l2_distance(x1: torch.Tensor, x2: torch.Tensor,) -> torch.Tensor: ...
 
 __all__ = [
+    "dvr",
+    "dvr_render",
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
     "npu_cloud_solve_inv",

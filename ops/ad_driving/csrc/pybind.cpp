@@ -30,6 +30,11 @@ void init_op_api_so_path(const std::string &path) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("_init_op_api_so_path", &init_op_api_so_path);
 
+    // npu_dvr
+    m.def("npu_dvr", &npu_dvr, "npu_dvr NPU version");
+    // npu_dvr_render
+    m.def("npu_dvr_render", &npu_dvr_render, "npu_dvr_render NPU version");
+    m.def("npu_dvr_render_grad", &npu_dvr_render_grad, "npu_dvr_render_grad NPU version");
     m.def("npu_bev_pool_v3", &npu_bev_pool_v3, "npu_bev_pool_v3 NPU version");
     m.def("npu_bev_pool_v3_backward", &npu_bev_pool_v3_backward, "npu_bev_pool_v3_backward NPU version");
     m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
