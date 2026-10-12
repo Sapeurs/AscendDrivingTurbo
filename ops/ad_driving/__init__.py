@@ -2,6 +2,7 @@ __all__ = [
     "bev_pool_v3",
     "cloud_solve_inv",
     "npu_sine_positional_encoding",
+    "kinectics",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗

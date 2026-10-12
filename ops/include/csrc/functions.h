@@ -32,4 +32,10 @@ at::Tensor solve_triangular(const at::Tensor &A, const at::Tensor &B, bool upper
 
 at::Tensor npu_sine_positional_encoding(const at::Tensor& mask, int num_feats,
      double temperature, double scale, double offset, double eps, bool normalize);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const at::Tensor& x,
+    const at::Tensor& y, const at::Tensor& theta,
+    const at::Tensor& v_r, const at::Tensor& a_steer,
+    const at::Tensor& a_accl, const at::Tensor& dt,
+    double eps, double l_whl, double spd_min, double spd_max);
 #endif // CSRC_FUNCTIONS_H_
