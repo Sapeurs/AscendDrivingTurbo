@@ -6,6 +6,7 @@ __all__ = [
     "collision_segment",
     "collision_segment_lane",
     "collision_segment_occ",
+    "l2_distance",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -30,6 +31,7 @@ from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
 from .ops.collision_segment import collision_segment, collision_segment_lane, collision_segment_occ
+from .ops.l2_distance import l2_distance
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

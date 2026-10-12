@@ -41,5 +41,5 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const a
     
 at::Tensor npu_collision_segment(const at::Tensor &ego_traj, const at::Tensor &seg_pack, const at::Tensor &mask,
     double zero_compat_m, double default_value, bool latch_after_zero);
-
+at::Tensor npu_l2_distance(const at::Tensor& x1, const at::Tensor& x2);
 #endif // CSRC_FUNCTIONS_H_
