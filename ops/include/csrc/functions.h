@@ -18,6 +18,20 @@
  
 #include <ATen/ATen.h>
 
+std::tuple<at::Tensor, at::Tensor> npu_dvr(
+    const at::Tensor &sigma, const at::Tensor &origin,
+    const at::Tensor &points, const at::Tensor &tindex,
+    const std::string &phase_name);
+ 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_dvr_render(
+    const at::Tensor &sigma, const at::Tensor &origin,
+    const at::Tensor &points, const at::Tensor &tindex);
+ 
+at::Tensor npu_dvr_render_grad(
+    const at::Tensor &sigma, const at::Tensor &path_buf,
+    const at::Tensor &pred_dist, const at::Tensor &gt_dist,
+    const std::string &loss_name);
+
 at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Tensor& feat,
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);
