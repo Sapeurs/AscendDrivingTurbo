@@ -38,4 +38,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const a
     const at::Tensor& v_r, const at::Tensor& a_steer,
     const at::Tensor& a_accl, const at::Tensor& dt,
     double eps, double l_whl, double spd_min, double spd_max);
+    
+at::Tensor npu_collision_segment(const at::Tensor &ego_traj, const at::Tensor &seg_pack, const at::Tensor &mask,
+    double zero_compat_m, double default_value, bool latch_after_zero);
+
 #endif // CSRC_FUNCTIONS_H_
