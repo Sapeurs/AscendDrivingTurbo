@@ -44,6 +44,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("scatter_min_backward", &scatter_min_backward);
     m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
+    m.def("npu_sine_positional_encoding", &npu_sine_positional_encoding);
+    m.def("npu_farthest_point_sampling", &npu_farthest_point_sampling, "npu_farthest_point_sampling NPU version");
     m.def("npu_kinectics", &npu_kinectics);
     // npu_knn_query: pad_start defaults to false for v1 backward compatibility (v2 padding = batch start index, queryandgroup D4)
     m.def("npu_knn_query", &npu_knn_query, "npu_knn_query NPU version", py::arg("xyz"), py::arg("new_xyz"),

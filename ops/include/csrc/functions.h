@@ -47,7 +47,9 @@ std::tuple<at::Tensor, at::Tensor> scatter_min(
 at::Tensor scatter_min_backward(const at::Tensor &x, const at::Tensor &segment_ids, const at::Tensor &num_segments);
 
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
- 
+
+at::Tensor npu_farthest_point_sampling(const at::Tensor& xyz, const at::Tensor& offset, const at::Tensor& new_offset);
+
 std::tuple<at::Tensor, at::Tensor> npu_knn_query(const at::Tensor& xyz, const at::Tensor& new_xyz,
     const at::Tensor& offset, const at::Tensor& new_offset, int64_t nsample, bool pad_start = false);
 std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const at::Tensor& grad_out,
