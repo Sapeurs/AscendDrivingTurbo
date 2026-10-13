@@ -44,7 +44,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
     m.def("npu_kinectics", &npu_kinectics);
-    // npu_knn_query: pad_start ȱʡ false = v1 �����ݣ�v2 padding=��������, queryandgroup D4��
+    // npu_knn_query: pad_start 缺省 false = v1 向后兼容（v2 padding=批首索引, queryandgroup D4）
     m.def("npu_knn_query", &npu_knn_query, "npu_knn_query NPU version", py::arg("xyz"), py::arg("new_xyz"),
         py::arg("offset"), py::arg("new_offset"), py::arg("nsample"), py::arg("pad_start") = false);
     m.def("npu_collision_segment", &npu_collision_segment, "collision_segment NPU version");
