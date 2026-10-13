@@ -37,6 +37,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_dvr_render_grad", &npu_dvr_render_grad, "npu_dvr_render_grad NPU version");
     // npu_bbox_overlaps
     m.def("npu_bbox_overlaps", &npu_bbox_overlaps, "bbox_overlaps NPU version");
+    m.def("npu_rotate", &npu_rotate);
     m.def("npu_bev_pool_v3", &npu_bev_pool_v3, "npu_bev_pool_v3 NPU version");
     m.def("npu_bev_pool_v3_backward", &npu_bev_pool_v3_backward, "npu_bev_pool_v3_backward NPU version");
     m.def("scatter_min", &scatter_min);

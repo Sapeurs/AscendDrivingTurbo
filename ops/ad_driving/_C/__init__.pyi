@@ -30,6 +30,11 @@ def npu_bbox_overlaps(
     is_aligned: bool,
     eps: float
 ) -> torch.Tensor: ...
+def npu_rotate(
+    x: torch.Tensor, 
+    y: torch.Tensor, 
+    angle: float
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
 def npu_bev_pool_v3(
     depth: Optional[torch.Tensor],
     feat: torch.Tensor,
@@ -94,6 +99,7 @@ __all__ = [
     "dvr",
     "dvr_render",
     "npu_bbox_overlaps",
+    "npu_rotate",
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
     "scatter_min",
