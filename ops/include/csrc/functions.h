@@ -36,6 +36,11 @@ at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Ten
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);
 
+std::tuple<at::Tensor, at::Tensor> scatter_min(
+    const at::Tensor &src, const at::Tensor &index, c10::optional<at::Tensor> out);
+
+at::Tensor scatter_min_backward(const at::Tensor &x, const at::Tensor &segment_ids, const at::Tensor &num_segments);
+
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
  
 std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const at::Tensor& grad_out,

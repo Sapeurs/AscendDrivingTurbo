@@ -42,6 +42,12 @@ def npu_bev_pool_v3_backward(
     ranks_feat: Optional[torch.Tensor],
     ranks_bev: torch.Tensor,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]: ...
+def scatter_min_backward(
+    x: torch.Tensor, segment_ids: torch.Tensor, num_segments: torch.Tensor
+) -> torch.Tensor: ...
+def scatter_min(
+    src: torch.Tensor, index: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
 def npu_cloud_solve_inv(x: torch.Tensor) -> torch.Tensor: ...
 def solve_triangular(
     A: torch.Tensor,
@@ -67,6 +73,8 @@ __all__ = [
     "dvr_render",
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
+    "scatter_min",
+    "scatter_min_backward",
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
