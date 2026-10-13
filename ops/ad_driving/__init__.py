@@ -14,6 +14,7 @@ __all__ = [
     "collision_segment_lane",
     "collision_segment_occ",
     "l2_distance",
+    "nms_rotated_dist",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -45,6 +46,7 @@ from .ops.knn_query import knn_query
 from .ops.grouping import grouping
 from .ops.collision_segment import collision_segment, collision_segment_lane, collision_segment_occ
 from .ops.l2_distance import l2_distance
+from .ops.nms_rotated_dist import nms_rotated_dist, NmsRotatedDistModel
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

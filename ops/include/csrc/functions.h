@@ -68,4 +68,6 @@ at::Tensor npu_collision_segment(const at::Tensor &ego_traj, const at::Tensor &s
 at::Tensor npu_l2_distance(const at::Tensor& x1, const at::Tensor& x2);
 at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10::optional<at::Tensor> &xyz,
     const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
+
+std::tuple<at::Tensor, at::Tensor> nms_rotated_dist(const at::Tensor &boxes, double threshold);
 #endif // CSRC_FUNCTIONS_H_
