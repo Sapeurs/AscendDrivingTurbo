@@ -67,6 +67,14 @@ def npu_sine_positional_encoding(
     mask: torch.Tensor, num_feats: int, temperature: double, scale: double,
     offset: double, eps: double, normalize: bool
 ) -> torch.Tensor: ...
+def npu_knn_query(
+    xyz: torch.Tensor,
+    new_xyz: torch.Tensor,
+    offset: torch.Tensor,
+    new_offset: torch.Tensor,
+    nsample: int,
+    pad_start: bool = ...,
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
 def npu_kinectics(
     x: torch.Tensor, y: torch.Tensor, theta: torch.Tensor,
     v_r: torch.Tensor, a_steer: torch.Tensor,
@@ -74,6 +82,13 @@ def npu_kinectics(
     eps: float, l_whl: float, spd_min: float, spd_max: float
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 def npu_l2_distance(x1: torch.Tensor, x2: torch.Tensor,) -> torch.Tensor: ...
+def npu_grouping(
+    idx: torch.Tensor,
+    feat: torch.Tensor,
+    xyz: Optional[torch.Tensor],
+    new_xyz: Optional[torch.Tensor],
+    with_xyz: bool,
+) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -86,6 +101,8 @@ __all__ = [
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
+    "npu_knn_query",
     "npu_kinectics",
     "npu_l2_distance",
+    "npu_grouping",
 ]
