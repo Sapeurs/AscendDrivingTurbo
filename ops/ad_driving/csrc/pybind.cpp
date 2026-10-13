@@ -55,4 +55,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_grouping", &npu_grouping, "npu_grouping NPU version");
     // nms_rotated_dist
     m.def("nms_rotated_dist", &nms_rotated_dist);
+    // npu_pad_replicate
+    m.def("npu_pad_replicate", &npu_pad_replicate);
+    m.def("npu_pad_replicate_backward", &npu_pad_replicate_backward);
 }
