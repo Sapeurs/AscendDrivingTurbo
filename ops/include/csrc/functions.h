@@ -32,6 +32,9 @@ at::Tensor npu_dvr_render_grad(
     const at::Tensor &pred_dist, const at::Tensor &gt_dist,
     const std::string &loss_name);
 
+at::Tensor npu_bbox_overlaps(
+    const at::Tensor &boxes_a, const at::Tensor &boxes_b, int32_t mode_flag, bool aligned, double margin);
+
 at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Tensor& feat,
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);

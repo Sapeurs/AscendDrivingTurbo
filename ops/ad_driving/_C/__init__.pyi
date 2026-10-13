@@ -23,6 +23,13 @@ def npu_dvr_render_grad(
     gt_dist: torch.Tensor,
     loss_name: str,
 ) -> torch.Tensor:...
+def npu_bbox_overlaps(
+    boxes_a: torch.Tensor,
+    boxes_b: torch.Tensor,
+    mode_flag: int,
+    is_aligned: bool,
+    eps: float
+) -> torch.Tensor: ...
 def npu_bev_pool_v3(
     depth: Optional[torch.Tensor],
     feat: torch.Tensor,
@@ -64,6 +71,7 @@ def npu_kinectics(
 __all__ = [
     "dvr",
     "dvr_render",
+    "npu_bbox_overlaps",
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
     "npu_cloud_solve_inv",
