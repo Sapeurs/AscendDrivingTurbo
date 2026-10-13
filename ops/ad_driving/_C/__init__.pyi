@@ -94,6 +94,24 @@ def npu_grouping(
     new_xyz: Optional[torch.Tensor],
     with_xyz: bool,
 ) -> torch.Tensor: ...
+def npu_pad_replicate(
+    x: torch.Tensor,
+    pad_h_l: int,
+    pad_h_r: int,
+    pad_w_l: int,
+    pad_w_r: int,
+) -> torch.Tensor: ...
+def npu_pad_replicate_backward(
+    grad_y: torch.Tensor,
+    N: int,
+    C1: int,
+    H: int,
+    W: int,
+    pad_h_l: int,
+    pad_h_r: int,
+    pad_w_l: int,
+    pad_w_r: int,
+) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -110,5 +128,7 @@ __all__ = [
     "npu_knn_query",
     "npu_kinectics",
     "npu_l2_distance",
-    "npu_grouping",
+    "npu_grouping",,
+    "npu_pad_replicate",
+    "npu_pad_replicate_backward",
 ]

@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from torch.autograd import Function
 import math
-import mx_driving._C
+import ad_driving._C
 
 VEHICLES = 4
 MAX_LOG_AREA = 3.218876
@@ -27,7 +27,7 @@ class NmsRotatedDistFunction(Function):
 
         order = scores.sort(0, descending=True)[1]
         boxes = boxes[order].contiguous()
-        keep, num_out = mx_driving._C.nms_rotated_dist(boxes, iou_threshold)  # pylint: disable=c-extension-no-member
+        keep, num_out = ad_driving._C.nms_rotated_dist(boxes, iou_threshold)  # pylint: disable=c-extension-no-member
         return order[keep[:num_out].long()].contiguous()
 
 

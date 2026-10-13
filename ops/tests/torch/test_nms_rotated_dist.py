@@ -3,8 +3,8 @@ import torch
 import torch_npu
 from torch_npu.testing.common_utils import create_common_tensor
 from torch_npu.testing.testcase import TestCase, run_tests
-import mx_driving
-from mx_driving import NmsRotatedDistModel
+import ad_driving
+from ad_driving import NmsRotatedDistModel
 
 torch.npu.config.allow_internal_format = False
 torch_npu.npu.set_compile_mode(jit_compile=False)
@@ -229,7 +229,7 @@ def _build_default_nms_cfg(iou_threshold=0.2):
 
 class TestNmsRotatedDistFilter(TestCase):
     def driving_npu_to_exec(self, boxes, scores, threshold):
-        keep = mx_driving.nms_rotated_dist(boxes, scores, threshold)
+        keep = ad_driving.nms_rotated_dist(boxes, scores, threshold)
         return keep.cpu()
 
     def cpu_reference_exec(self, boxes, scores, threshold):

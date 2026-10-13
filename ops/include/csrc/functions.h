@@ -72,4 +72,11 @@ at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10
     const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
 
 std::tuple<at::Tensor, at::Tensor> nms_rotated_dist(const at::Tensor &boxes, double threshold);
+
+at::Tensor npu_pad_replicate(const at::Tensor &x, int64_t pad_h_l, int64_t pad_h_r,
+    int64_t pad_w_l, int64_t pad_w_r);
+    
+at::Tensor npu_pad_replicate_backward(const at::Tensor &grad_y, int64_t N, int64_t C1,
+    int64_t H, int64_t W, int64_t pad_h_l, int64_t pad_h_r,
+    int64_t pad_w_l, int64_t pad_w_r);
 #endif // CSRC_FUNCTIONS_H_
