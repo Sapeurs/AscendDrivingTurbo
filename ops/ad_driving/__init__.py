@@ -5,6 +5,7 @@ __all__ = [
     "bev_pool_v3",
     "scatter_min",
     "cloud_solve_inv",
+    "solve_triangular",
     "npu_sine_positional_encoding",
     "kinectics",
     "collision_segment",
