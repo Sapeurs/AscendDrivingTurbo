@@ -2,6 +2,8 @@ __all__ = [
     "bev_pool_v3",
     "cloud_solve_inv",
     "npu_sine_positional_encoding",
+    "knn_query",
+    "grouping",
     "kinectics",
     "collision_segment",
     "collision_segment_lane",
@@ -30,6 +32,8 @@ from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
+from .ops.knn_query import knn_query
+from .ops.grouping import grouping
 from .ops.collision_segment import collision_segment, collision_segment_lane, collision_segment_occ
 from .ops.l2_distance import l2_distance
 

@@ -24,6 +24,8 @@ at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Ten
 
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
  
+std::tuple<at::Tensor, at::Tensor> npu_knn_query(const at::Tensor& xyz, const at::Tensor& new_xyz,
+    const at::Tensor& offset, const at::Tensor& new_offset, int64_t nsample, bool pad_start = false);
 std::tuple<c10::optional<at::Tensor>, at::Tensor> npu_bev_pool_v3_backward(const at::Tensor& grad_out,
     const c10::optional<at::Tensor>& depth, const at::Tensor& feat, const c10::optional<at::Tensor>& ranks_depth,
     const c10::optional<at::Tensor>& ranks_feat, const at::Tensor& ranks_bev);
@@ -42,4 +44,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const a
 at::Tensor npu_collision_segment(const at::Tensor &ego_traj, const at::Tensor &seg_pack, const at::Tensor &mask,
     double zero_compat_m, double default_value, bool latch_after_zero);
 at::Tensor npu_l2_distance(const at::Tensor& x1, const at::Tensor& x2);
+at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10::optional<at::Tensor> &xyz,
+    const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
 #endif // CSRC_FUNCTIONS_H_
