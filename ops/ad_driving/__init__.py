@@ -2,6 +2,7 @@ __all__ = [
     "dvr",
     "dvr_render",
     "npu_bbox_overlaps",
+    "npu_rotate",
     "bev_pool_v3",
     "scatter_min",
     "cloud_solve_inv",
@@ -36,6 +37,7 @@ import ad_driving._C
 from .ops.dvr import dvr
 from .ops.dvr_render import dvr_render
 from .ops.npu_bbox_overlaps import npu_bbox_overlaps
+from .ops.npu_rotate import npu_rotate
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.scatter_min import scatter_min
 from .ops.cloud_solve_inv import cloud_solve_inv

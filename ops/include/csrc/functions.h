@@ -35,6 +35,8 @@ at::Tensor npu_dvr_render_grad(
 at::Tensor npu_bbox_overlaps(
     const at::Tensor &boxes_a, const at::Tensor &boxes_b, int32_t mode_flag, bool aligned, double margin);
 
+std::tuple<at::Tensor, at::Tensor> npu_rotate(const at::Tensor &x, const at::Tensor &y, float angle);
+
 at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Tensor& feat,
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);
