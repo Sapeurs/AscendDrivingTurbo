@@ -128,7 +128,7 @@ __all__ = [
     "npu_knn_query",
     "npu_kinectics",
     "npu_l2_distance",
-    "npu_grouping",,
+    "npu_grouping",
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
 ]
