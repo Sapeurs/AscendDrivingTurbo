@@ -138,6 +138,15 @@ def npu_in_group_inds(
     N: int,
     max_group_id: int
 ) -> torch.Tensor: ...
+def gauss_focal_loss(
+    pred: torch.Tensor,
+    gaussian_target: torch.Tensor,
+    alpha: float,
+    gamma: float,
+    pos_weight: float,
+    neg_weight: float,
+    eps: float,
+) -> torch.Tensor:...
 
 __all__ = [
     "dvr",
@@ -160,4 +169,5 @@ __all__ = [
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
     "npu_in_group_inds",
+    "gauss_focal_loss",
 ]

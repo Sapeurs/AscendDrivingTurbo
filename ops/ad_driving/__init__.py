@@ -21,6 +21,7 @@ __all__ = [
     "NmsRotatedDistModel",
     "npu_pad_replicate",
     "in_group_inds",
+    "gauss_focal_loss",
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -57,6 +58,7 @@ from .ops.l2_distance import l2_distance
 from .ops.nms_rotated_dist import nms_rotated_dist, NmsRotatedDistModel
 from .ops.pad_replicate import pad_replicate
 from .ops.in_group_inds import in_group_inds
+from .ops.gauss_focal_loss import gauss_focal_loss
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))
