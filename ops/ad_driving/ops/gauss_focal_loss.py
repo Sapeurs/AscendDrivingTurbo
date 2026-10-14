@@ -1,5 +1,4 @@
 """
-Copyright (c) OpenMMLab. All rights reserved.
 Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 Modification by: Huawei Developers
 Modification date: 2026-07-06
@@ -53,6 +52,17 @@ class GaussFocalLossFunction(Function):
         )
         ctx.save_for_backward(pred, gaussian_target)
         return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor) -> tuple:
+        pred, gaussian_target = ctx.saved_tensors
+        grad_pred = ad_driving._C.gauss_focal_loss_grad(
+            pred, gaussian_target, grad_output.contiguous(),
+            ctx.alpha, ctx.gamma, ctx.pos_weight, ctx.neg_weight, ctx.eps
+        )
+        return grad_pred, None, None, None, None, None
+
 
 def gauss_focal_loss(
     pred: torch.Tensor,

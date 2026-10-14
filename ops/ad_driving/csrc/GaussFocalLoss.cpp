@@ -18,3 +18,14 @@ at::Tensor gauss_focal_loss(const at::Tensor &pred, const at::Tensor &gaussian_t
     return output;
 }
 
+at::Tensor gauss_focal_loss_grad(const at::Tensor &pred, const at::Tensor &gaussian_target,
+    const at::Tensor &grad_output, double alpha, double gamma, double pos_weight, double neg_weight, double eps) {
+    TORCH_CHECK(pred.sizes() == gaussian_target.sizes(),
+        "pred and gaussian_target must have the same shape");
+
+    at::Tensor grad_pred = at::empty_like(pred);
+
+    EXEC_NPU_CMD(aclnnGaussFocalLossGrad, pred, gaussian_target, grad_output, alpha, gamma, pos_weight, neg_weight, eps, grad_pred);
+
+    return grad_pred;
+}
