@@ -46,6 +46,18 @@ std::tuple<at::Tensor, at::Tensor> scatter_min(
 
 at::Tensor scatter_min_backward(const at::Tensor &x, const at::Tensor &segment_ids, const at::Tensor &num_segments);
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gru_forward(
+        const at::Tensor &input, const at::Tensor &h0, const at::Tensor &ih_weight, 
+        const at::Tensor &hh_weight, const at::Tensor &ih_bias, const at::Tensor &hh_bias
+    );
+ 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gru_backward(
+        const at::Tensor &grad_output, const at::Tensor &grad_hn, 
+        const at::Tensor &input, const at::Tensor &h0, const at::Tensor &ih_weight, 
+        const at::Tensor &hh_weight, const at::Tensor &ih_bias, const at::Tensor &hh_bias,
+        const at::Tensor &h_prev, const at::Tensor &z, const at::Tensor &r, const at::Tensor &n, const at::Tensor &n2
+    );
+
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
 
 at::Tensor npu_farthest_point_sampling(const at::Tensor& xyz, const at::Tensor& offset, const at::Tensor& new_offset);

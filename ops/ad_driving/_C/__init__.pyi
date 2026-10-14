@@ -61,6 +61,25 @@ def scatter_min_backward(
 def scatter_min(
     src: torch.Tensor, index: torch.Tensor, out: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def gru_forward(
+    input: torch.Tensor,
+    h0: torch.Tensor,
+    ih_weight: torch.Tensor,
+    hh_weight: torch.Tensor,
+    ih_bias: torch.Tensor,
+    hh_bias: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def gru_backward(
+    grad_output: torch.Tensor,
+    grad_hn: torch.Tensor,
+    input: torch.Tensor,
+    h0: torch.Tensor,
+    ih_weight: torch.Tensor,
+    hh_weight: torch.Tensor,
+    ih_bias: torch.Tensor,
+    hh_bias: torch.Tensor,
+    h_prev: torch.Tensor, z: torch.Tensor, r: torch.Tensor, n: torch.Tensor,n2: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 def npu_cloud_solve_inv(x: torch.Tensor) -> torch.Tensor: ...
 def solve_triangular(
     A: torch.Tensor,
@@ -129,6 +148,8 @@ __all__ = [
     "npu_bev_pool_v3_backward",
     "scatter_min",
     "scatter_min_backward",
+    "gru_forward",
+    "gru_backward",
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
