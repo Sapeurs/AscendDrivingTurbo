@@ -98,4 +98,12 @@ at::Tensor npu_in_group_inds(const at::Tensor &group_inds, int N, int max_group_
 
 at::Tensor gauss_focal_loss(const at::Tensor &pred, const at::Tensor &gaussian_target,
    double alpha, double gamma, double pos_weight, double neg_weight, double eps);
-#endif // CSRC_FUNCTIONS_H_
+
+at::Tensor gauss_focal_loss_grad(const at::Tensor &pred, const at::Tensor &gaussian_target,
+   const at::Tensor &grad_output, double alpha, double gamma, double pos_weight, double neg_weight, double eps);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gru_forward(
+        const at::Tensor &input, const at::Tensor &h0, const at::Tensor &ih_weight, 
+        const at::Tensor &hh_weight, const at::Tensor &ih_bias, const at::Tensor &hh_bias
+    );
+
+#endif  // CSRC_FUNCTIONS_H_
