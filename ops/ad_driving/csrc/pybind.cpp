@@ -60,4 +60,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_pad_replicate
     m.def("npu_pad_replicate", &npu_pad_replicate);
     m.def("npu_pad_replicate_backward", &npu_pad_replicate_backward);
+    // npu_in_group_inds
+    m.def("npu_in_group_inds", &npu_in_group_inds, "in_group_inds NPU version");
 }
