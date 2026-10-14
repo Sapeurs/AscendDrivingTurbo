@@ -163,6 +163,13 @@ def gauss_focal_loss_grad(
     neg_weight: float,
     eps: float,
 ) -> torch.Tensor:...
+def npu_scatter_add(
+    src: torch.Tensor,
+    indices: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    dim: Optional[int] = None,
+    dim_size: Optional[int] = None,
+) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -187,4 +194,5 @@ __all__ = [
     "npu_in_group_inds",
     "gauss_focal_loss",
     "gauss_focal_loss_grad",
+    "npu_scatter_add",
 ]

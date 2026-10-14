@@ -110,3 +110,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     );
 
 #endif  // CSRC_FUNCTIONS_H_
+at::Tensor npu_scatter_add(at::Tensor& src, at::Tensor& indices, c10::optional<at::Tensor> out,
+    c10::optional<int> dim, c10::optional<int> dim_size);
+#endif // CSRC_FUNCTIONS_H_
