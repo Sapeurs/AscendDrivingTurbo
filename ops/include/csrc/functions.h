@@ -95,4 +95,7 @@ at::Tensor npu_pad_replicate_backward(const at::Tensor &grad_y, int64_t N, int64
     int64_t pad_w_l, int64_t pad_w_r);
 
 at::Tensor npu_in_group_inds(const at::Tensor &group_inds, int N, int max_group_id);
+
+at::Tensor gauss_focal_loss(const at::Tensor &pred, const at::Tensor &gaussian_target,
+   double alpha, double gamma, double pos_weight, double neg_weight, double eps);
 #endif // CSRC_FUNCTIONS_H_
