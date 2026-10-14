@@ -5,6 +5,7 @@ __all__ = [
     "npu_rotate",
     "bev_pool_v3",
     "scatter_min",
+    "npu_gru_forward",
     "cloud_solve_inv",
     "solve_triangular",
     "farthest_point_sampling",
@@ -45,6 +46,7 @@ from .ops.npu_bbox_overlaps import npu_bbox_overlaps
 from .ops.npu_rotate import npu_rotate
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.scatter_min import scatter_min
+from .ops.gru import npu_gru_forward
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
