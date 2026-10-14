@@ -1,11 +1,11 @@
-# QR-Empty: 算子开发空项目
+# 算子开发项目
 
-这是一个基于Ascend CANN的算子开发空项目模板，用于快速创建和添加新的自定义算子。
+这是一个基于Ascend CANN的算子开发项目，用于快速创建和添加新的自定义算子。
 
 ## 项目结构
 
 ```
-QR-empty/
+Project/
 ├── CMakeLists.txt              # 主CMake配置文件
 ├── cmake/
 │   ├── config.cmake           # 编译配置
