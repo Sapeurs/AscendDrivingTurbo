@@ -65,6 +65,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_pad_replicate_backward", &npu_pad_replicate_backward);
     // npu_in_group_inds
     m.def("npu_in_group_inds", &npu_in_group_inds, "in_group_inds NPU version");
+    // npu_dot_prod_with_idx
+    m.def("npu_dot_prod_with_idx", &npu_dot_prod_with_idx, "npu_dot_prod_with_idx NPU version");
 
     m.def("gauss_focal_loss", &gauss_focal_loss);
     m.def("gauss_focal_loss_grad", &gauss_focal_loss_grad);
