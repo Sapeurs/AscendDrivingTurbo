@@ -1,3 +1,4 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 from typing import List, Optional, Tuple
 
 import torch
@@ -72,6 +73,7 @@ def npu_sine_positional_encoding(
     mask: torch.Tensor, num_feats: int, temperature: double, scale: double,
     offset: double, eps: double, normalize: bool
 ) -> torch.Tensor: ...
+def npu_farthest_point_sampling(xyz: torch.Tensor, offset: torch.Tensor, new_offset: torch.Tensor) -> torch.Tensor: ...
 def npu_knn_query(
     xyz: torch.Tensor,
     new_xyz: torch.Tensor,

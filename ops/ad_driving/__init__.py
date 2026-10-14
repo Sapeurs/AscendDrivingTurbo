@@ -7,6 +7,7 @@ __all__ = [
     "scatter_min",
     "cloud_solve_inv",
     "solve_triangular",
+    "farthest_point_sampling",
     "npu_sine_positional_encoding",
     "knn_query",
     "grouping",
