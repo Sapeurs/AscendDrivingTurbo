@@ -114,6 +114,11 @@ def npu_pad_replicate_backward(
     pad_w_l: int,
     pad_w_r: int,
 ) -> torch.Tensor: ...
+def npu_in_group_inds(
+    group_inds: torch.Tensor,
+    N: int,
+    max_group_id: int
+) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -133,4 +138,5 @@ __all__ = [
     "npu_grouping",
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
+    "npu_in_group_inds",
 ]
