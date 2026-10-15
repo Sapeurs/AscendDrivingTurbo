@@ -70,4 +70,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("gauss_focal_loss", &gauss_focal_loss);
     m.def("gauss_focal_loss_grad", &gauss_focal_loss_grad);
+    // npu_scatter_add
+    m.def("npu_scatter_add", &npu_scatter_add, "scatter_add NPU version");
 }
