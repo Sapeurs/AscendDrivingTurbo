@@ -3,6 +3,9 @@ __all__ = [
     "dvr_render",
     "npu_bbox_overlaps",
     "npu_rotate",
+    "SparseConv3d",
+    "SparseMaxPool3d",
+    "unique_voxel",
     "bev_pool_v3",
     "scatter_min",
     "npu_gru_forward",
@@ -50,6 +53,8 @@ from .ops.dvr import dvr
 from .ops.dvr_render import dvr_render
 from .ops.npu_bbox_overlaps import npu_bbox_overlaps
 from .ops.npu_rotate import npu_rotate
+from .modules.sparse_pool import SparseMaxPool3d
+from .modules.sparse_modules import SparseConvTensor, SparseModule, SparseSequential
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.scatter_min import scatter_min
 from .ops.gru import npu_gru_forward

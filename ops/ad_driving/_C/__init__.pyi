@@ -36,6 +36,22 @@ def npu_rotate(
     y: torch.Tensor, 
     angle: float
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def unique_voxel(voxels: torch.Tensor) -> Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+def npu_sparse_conv3d(
+    indices: torch.Tensor,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
+    out_channel: int,
+    outSpatialShape: Tuple[int, int, int],
+    batch_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def npu_sparse_max(
+    features: torch.Tensor,
+    unique_indices_offset: torch.Tensor,
+    sorted_idx_to_former_indices: torch.Tensor,
+    kernel_size: Tuple[int, int, int],
+) -> torch.Tensor:...
 def npu_bev_pool_v3(
     depth: Optional[torch.Tensor],
     feat: torch.Tensor,
@@ -189,6 +205,9 @@ __all__ = [
     "dvr_render",
     "npu_bbox_overlaps",
     "npu_rotate",
+    "npu_sparse_conv3d",
+    "npu_sparse_max",
+    "unique_voxel",
     "npu_bev_pool_v3",
     "npu_bev_pool_v3_backward",
     "scatter_min",

@@ -37,6 +37,14 @@ at::Tensor npu_bbox_overlaps(
 
 std::tuple<at::Tensor, at::Tensor> npu_rotate(const at::Tensor &x, const at::Tensor &y, float angle);
 
+std::tuple<int32_t, at::Tensor, at::Tensor, at::Tensor, at::Tensor> unique_voxel(const at::Tensor &voxels);
+ 
+at::Tensor npu_sparse_max(const at::Tensor &features, const at::Tensor &unique_indices_offset,
+    const at::Tensor &sorted_idx_to_former_indices, at::IntArrayRef kernel_size);
+ 
+std::tuple<at::Tensor, at::Tensor> npu_sparse_conv3d(const at::Tensor &indices, at::IntArrayRef kernel_size,
+    at::IntArrayRef stride, at::IntArrayRef padding, int out_channel, at::IntArrayRef outSpatialShape, int batch_size);
+
 at::Tensor npu_bev_pool_v3(const c10::optional<at::Tensor>& depth, const at::Tensor& feat,
     const c10::optional<at::Tensor>& ranks_depth, const c10::optional<at::Tensor>& ranks_feat,
     const at::Tensor& ranks_bev, int64_t b, int64_t d, int64_t h, int64_t w);
@@ -118,7 +126,6 @@ at::Tensor npu_fake_tensor_quant_inplace(const at::Tensor& inputs, const at::Ten
 at::Tensor npu_fake_tensor_quant_with_axis(const at::Tensor& inputs, const at::Tensor& amax,
     int axis, int num_bits, bool is_unsigned, bool narrow_range);
 
-#endif  // CSRC_FUNCTIONS_H_
 at::Tensor npu_scatter_add(at::Tensor& src, at::Tensor& indices, c10::optional<at::Tensor> out,
     c10::optional<int> dim, c10::optional<int> dim_size);
 #endif // CSRC_FUNCTIONS_H_
