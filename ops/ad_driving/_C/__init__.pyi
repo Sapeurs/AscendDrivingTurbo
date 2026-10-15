@@ -198,6 +198,7 @@ __all__ = [
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
+    "npu_farthest_point_sampling",
     "npu_knn_query",
     "npu_kinectics",
     "npu_l2_distance",

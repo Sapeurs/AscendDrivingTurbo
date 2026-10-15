@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2024. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  */
 #ifndef SINE_POSITIONAL_ENCODING_TILING_H
 #define SINE_POSITIONAL_ENCODING_TILING_H
