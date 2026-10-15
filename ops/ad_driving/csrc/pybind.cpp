@@ -72,4 +72,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gauss_focal_loss_grad", &gauss_focal_loss_grad);
     // npu_scatter_add
     m.def("npu_scatter_add", &npu_scatter_add, "scatter_add NPU version");
+    // fake_tensor_quant
+    m.def("npu_fake_tensor_quant", &npu_fake_tensor_quant, "fake_tensor_quant NPU version");
+    m.def("npu_fake_tensor_quant_inplace", &npu_fake_tensor_quant_inplace, "fake_tensor_quant_inplace NPU version");
+    m.def("npu_fake_tensor_quant_with_axis", &npu_fake_tensor_quant_with_axis, "fake_tensor_quant_with_axis NPU version");
 }
