@@ -181,6 +181,18 @@ elseif(BUILD_STAGE EQUAL 1)
     endif()
   endif()
 
+  # 给 kernel 编译传 CANN 版本宏
+  file(READ "${ASCEND_CANN_PACKAGE_PATH}/include/version/cann_version.h" _cann_ver_content)
+  string(REGEX MATCH "CANN_VERSION_STR \"([0-9]+)" _ "${_cann_ver_content}")
+  set(CANN_MAJOR_DETECTED ${CMAKE_MATCH_1})
+  message(STATUS "Detected CANN major version: ${CANN_MAJOR_DETECTED}")
+
+  if(USE_ARCH35)
+    add_ops_compile_options_arch35(ALL OPTIONS -DCANN_VERSION_MAJOR=${CANN_MAJOR_DETECTED})
+  else()
+    add_ops_compile_options(ALL OPTIONS -DCANN_VERSION_MAJOR=${CANN_MAJOR_DETECTED})
+  endif()
+
   foreach(compute_unit ${COMPUTE_UNITS})
     if(EXISTS ${AUTOGEN_PATH}/aic-${compute_unit}-ops-info.ini)
       # generate aic-${compute_unit}-ops-info.json

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2024. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  */
 #include "kernel_operator.h"
 using namespace AscendC;
@@ -7,16 +7,18 @@ using namespace AscendC;
 namespace {
 constexpr uint32_t ALIGN_NUM = 8; // 32B / 4B (float)
 constexpr uint32_t BIG_TILE_NUM = 3; // E(embed), M(mul), S(sin/cos output)
-
-//notes: cann 8.5.0 surpport 4 parameters,while cann 9.0.0 surpport more than 4 parameters
-// constexpr AscendC::CumSumConfig kCumSumLastAxisCfg{
-//     true, false, true, AscendC::CumSumAlgorithm::CUMSUM_ALGORITHM_LINEBYLINE
-// };
-// constexpr AscendC::CumSumConfig kCumSumFirstAxisCfg{
-//     false, false, true, AscendC::CumSumAlgorithm::CUMSUM_ALGORITHM_LINEBYLINE
-// };
-constexpr AscendC::CumSumConfig kCumSumLastAxisCfg{true, false, true, false};
-constexpr AscendC::CumSumConfig kCumSumFirstAxisCfg{false, false, true, false};
+// Compatible with CANN 8.x and CANN 9.0+
+#if !defined(CANN_VERSION_MAJOR ) || (CANN_VERSION_MAJOR  < 9)
+constexpr AscendC::CumSumConfig kCumSumLastAxisCfg{true, false, true};
+constexpr AscendC::CumSumConfig kCumSumFirstAxisCfg{false, false, true};
+#else // In CANN 9.0+, kCumSumLastAxisCfg surpport more than 4 parameters
+constexpr AscendC::CumSumConfig kCumSumLastAxisCfg{
+    true, false, true, AscendC::CumSumAlgorithm::CUMSUM_ALGORITHM_LINEBYLINE
+};
+constexpr AscendC::CumSumConfig kCumSumFirstAxisCfg{
+    false, false, true, AscendC::CumSumAlgorithm::CUMSUM_ALGORITHM_LINEBYLINE
+};
+#endif
 }
 
 class KernelSinePositionalEncoding {
