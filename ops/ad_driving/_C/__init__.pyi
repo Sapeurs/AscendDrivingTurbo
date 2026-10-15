@@ -138,6 +138,12 @@ def npu_in_group_inds(
     N: int,
     max_group_id: int
 ) -> torch.Tensor: ...
+def npu_dot_prod_with_idx(
+    q: torch.Tensor,
+    index: torch.Tensor,
+    table: torch.Tensor,
+    rel_idx: torch.Tensor,
+) -> torch.Tensor: ...
 def gauss_focal_loss(
     pred: torch.Tensor,
     gaussian_target: torch.Tensor,

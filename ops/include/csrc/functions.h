@@ -93,6 +93,9 @@ at::Tensor npu_pad_replicate(const at::Tensor &x, int64_t pad_h_l, int64_t pad_h
 at::Tensor npu_pad_replicate_backward(const at::Tensor &grad_y, int64_t N, int64_t C1,
     int64_t H, int64_t W, int64_t pad_h_l, int64_t pad_h_r,
     int64_t pad_w_l, int64_t pad_w_r);
+	
+at::Tensor npu_dot_prod_with_idx(const at::Tensor &q, const at::Tensor &index, const at::Tensor &table,
+    const at::Tensor &rel_idx);
 
 at::Tensor npu_in_group_inds(const at::Tensor &group_inds, int N, int max_group_id);
 
