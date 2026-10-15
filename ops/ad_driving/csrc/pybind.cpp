@@ -38,6 +38,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_bbox_overlaps
     m.def("npu_bbox_overlaps", &npu_bbox_overlaps, "bbox_overlaps NPU version");
     m.def("npu_rotate", &npu_rotate);
+    // npu_sparse_max
+    m.def("npu_sparse_max", &npu_sparse_max);
+    m.def("unique_voxel", &unique_voxel);
+    // npu_sparse_conv3d
+    m.def("npu_sparse_conv3d", &npu_sparse_conv3d);
     m.def("npu_bev_pool_v3", &npu_bev_pool_v3, "npu_bev_pool_v3 NPU version");
     m.def("npu_bev_pool_v3_backward", &npu_bev_pool_v3_backward, "npu_bev_pool_v3_backward NPU version");
     m.def("scatter_min", &scatter_min);
