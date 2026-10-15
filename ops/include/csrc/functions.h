@@ -118,7 +118,6 @@ at::Tensor npu_fake_tensor_quant_inplace(const at::Tensor& inputs, const at::Ten
 at::Tensor npu_fake_tensor_quant_with_axis(const at::Tensor& inputs, const at::Tensor& amax,
     int axis, int num_bits, bool is_unsigned, bool narrow_range);
 
-#endif  // CSRC_FUNCTIONS_H_
 at::Tensor npu_scatter_add(at::Tensor& src, at::Tensor& indices, c10::optional<at::Tensor> out,
     c10::optional<int> dim, c10::optional<int> dim_size);
 #endif // CSRC_FUNCTIONS_H_
