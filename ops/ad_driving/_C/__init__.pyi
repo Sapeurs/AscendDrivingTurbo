@@ -154,6 +154,11 @@ def npu_in_group_inds(
     N: int,
     max_group_id: int
 ) -> torch.Tensor: ...
+def npu_interpolation_forward(
+    feat: torch.Tensor,
+    idx: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor: ...
 def npu_dot_prod_with_idx(
     q: torch.Tensor,
     index: torch.Tensor,
@@ -229,8 +234,5 @@ __all__ = [
     "npu_dot_prod_with_idx_backward",
     "gauss_focal_loss",
     "gauss_focal_loss_grad",
-    "npu_scatter_add",
-    "npu_fake_tensor_quant",
-    "npu_fake_tensor_quant_inplace",
-    "npu_fake_tensor_quant_with_axis",
+    "npu_interpolation_forward",
 ]

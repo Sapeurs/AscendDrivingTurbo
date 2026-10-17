@@ -30,6 +30,7 @@ __all__ = [
     "npu_fake_tensor_quant",
     "npu_fake_tensor_quant_inplace",
     "npu_fake_tensor_quant_with_axis",
+	"interpolation"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -69,9 +70,8 @@ from .ops.nms_rotated_dist import nms_rotated_dist, NmsRotatedDistModel
 from .ops.pad_replicate import pad_replicate
 from .ops.in_group_inds import in_group_inds
 from .ops.gauss_focal_loss import gauss_focal_loss
-from .ops.dot_prod_with_idx import npu_dot_prod_with_idx
-from .ops.bincount import bincount
-from .ops.fake_tensor_quant import npu_fake_tensor_quant, npu_fake_tensor_quant_inplace, npu_fake_tensor_quant_with_axis
+from .ops.npu_dot_prod_with_idx import npu_dot_prod_with_idx
+from .interpolation import Interpolation, interpolation
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))
