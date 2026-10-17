@@ -159,6 +159,12 @@ def npu_interpolation_forward(
     idx: torch.Tensor,
     weight: torch.Tensor,
 ) -> torch.Tensor: ...
+def npu_interpolation_backward(
+    grad_out: torch.Tensor,
+    idx: torch.Tensor,
+    weight: torch.Tensor,
+    m: int,
+) -> torch.Tensor: ...
 def npu_dot_prod_with_idx(
     q: torch.Tensor,
     index: torch.Tensor,
@@ -234,5 +240,9 @@ __all__ = [
     "npu_dot_prod_with_idx_backward",
     "gauss_focal_loss",
     "gauss_focal_loss_grad",
+    "npu_scatter_add",
+    "npu_fake_tensor_quant",
+    "npu_fake_tensor_quant_inplace",
+    "npu_fake_tensor_quant_with_axis",
     "npu_interpolation_forward",
 ]

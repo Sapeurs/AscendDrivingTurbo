@@ -47,4 +47,29 @@ at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &i
     return out;
 }
 
-
+at::Tensor npu_interpolation_backward(const at::Tensor &grad_out, const at::Tensor &idx, const at::Tensor &weight,
+    int64_t m) {
+    TORCH_CHECK_NPU(grad_out);
+    TORCH_CHECK_NPU(idx);
+    TORCH_CHECK_NPU(weight);
+    TORCH_CHECK(grad_out.scalar_type() == at::kFloat, "grad_out must be float32.");
+    TORCH_CHECK(idx.scalar_type() == at::kInt, "idx must be int32 (knn_query output).");
+    TORCH_CHECK(weight.scalar_type() == at::kFloat, "weight must be float32.");
+    TORCH_CHECK(grad_out.dim() == 2 && idx.dim() == 2 && weight.dim() == 2,
+        "grad_out/idx/weight must be 2D (n, c)/(n, k)/(n, k).");
+    TORCH_CHECK(idx.sizes() == weight.sizes(), "idx and weight must have the same shape (n, k).");
+    TORCH_CHECK(grad_out.size(0) == idx.size(0), "grad_out and idx must agree on n (dim0).");
+    auto k = idx.size(1);
+    auto c = grad_out.size(1);
+    TORCH_CHECK(k >= MIN_K && k <= MAX_K, "k must be in [1, 128].");
+    TORCH_CHECK(c % C_ALIGN == 0, "channel c must be divisible by 8 (pad at python layer).");
+    TORCH_CHECK(c > 0 && c <= MAX_C, "channel c must be in (0, 512].");
+    TORCH_CHECK(m >= 0, "m (grad_input rows) must be >= 0.");
+    // GM 预零化（api-atomic §3.2 前置条件「GM 不会自动清零」——kernel 侧 SetAtomicAdd 原子累加
+    // 依赖预零底板; 与 CUDA 载体 torch.zeros 同构; m==0 时全 idx 必无效 → 零散射全零输出）
+    auto grad_input = at::zeros({m, c}, grad_out.options());
+    // OD-15: 实参序 = 输入张量(grad_out/idx/weight) → Attr 标量(m, int64_t 形参) → 输出张量(grad_input)
+    //（≠ OpDef 声明序 Input→Output→Attr; EXEC_NPU_CMD 错位无编译期报错, 逐位核对）
+    EXEC_NPU_CMD(aclnnInterpolationGrad, grad_out, idx, weight, m, grad_input);
+    return grad_input;
+}

@@ -73,6 +73,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_interpolation: D1 忠实形态——kernel 为纯 gather/scatter 载体, 权重三步在 torch 侧（TL-1）
     m.def("npu_interpolation_forward", &npu_interpolation_forward, "npu_interpolation_forward NPU version",
         py::arg("feat"), py::arg("idx"), py::arg("weight"));
+    m.def("npu_interpolation_backward", &npu_interpolation_backward, "npu_interpolation_backward NPU version",
+        py::arg("grad_out"), py::arg("idx"), py::arg("weight"), py::arg("m"));
     // npu_dot_prod_with_idx
     m.def("npu_dot_prod_with_idx", &npu_dot_prod_with_idx, "npu_dot_prod_with_idx NPU version");
 	m.def("npu_dot_prod_with_idx_backward", &npu_dot_prod_with_idx_backward, "npu_dot_prod_with_idx_backward NPU version");
