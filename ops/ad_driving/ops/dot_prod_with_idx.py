@@ -51,7 +51,7 @@ class DotProdWithIdx(torch.autograd.Function):
         return grad_q, None, grad_table, None
 
 
-def dot_prod_with_idx(
+def npu_dot_prod_with_idx(
     q: torch.Tensor,
     index: torch.Tensor,
     table: torch.Tensor,
