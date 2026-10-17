@@ -104,10 +104,13 @@ at::Tensor npu_pad_replicate_backward(const at::Tensor &grad_y, int64_t N, int64
 	
 at::Tensor npu_dot_prod_with_idx(const at::Tensor &q, const at::Tensor &index, const at::Tensor &table,
     const at::Tensor &rel_idx);
-
 std::tuple<at::Tensor, at::Tensor> npu_dot_prod_with_idx_backward(const at::Tensor &grad_out, const at::Tensor &q,
     const at::Tensor &index, const at::Tensor &table, const at::Tensor &rel_idx);
+
 at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
+at::Tensor npu_interpolation_backward(const at::Tensor &grad_out, const at::Tensor &idx, const at::Tensor &weight,
+    int64_t m);
+
 at::Tensor npu_in_group_inds(const at::Tensor &group_inds, int N, int max_group_id);
 
 at::Tensor gauss_focal_loss(const at::Tensor &pred, const at::Tensor &gaussian_target,

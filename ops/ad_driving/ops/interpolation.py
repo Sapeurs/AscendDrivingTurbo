@@ -81,7 +81,19 @@ class Interpolation(torch.autograd.Function):
         ctx.m, ctx.c_real = m, c_real
         return out[..., :c_real]
 
-   
+    @staticmethod
+    def backward(ctx, grad_output):
+        idx, weight = ctx.saved_tensors
+        m, c_real = ctx.m, ctx.c_real
+        if c_real == 0:
+            # D6: c==0 早退域（forward 未 launch）——梯度为空 (m, 0)
+            return (None, None, grad_output.new_zeros((m, 0)), None, None, None)
+        # grad_output 可能为切片视图, 先收敛 contiguous 再 pad
+        g_p, _ = _pad_channels(grad_output.contiguous())
+        # kernel 侧 SetAtomicAdd 原子散射累加, grad_input 由桥接 at::zeros 预零化
+        grad_input = ad_driving._C.npu_interpolation_backward(g_p, idx, weight, m)
+        return (None, None, grad_input[..., :c_real], None, None, None)  # 规格 grad_tuple 六元组
+
 
 def interpolation(xyz, new_xyz, input, offset, new_offset, k=None):
     """v1 便捷函数（Pointcept 双轨表面对齐; k 缺省 3）: 见 Interpolation docstring。"""

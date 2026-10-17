@@ -159,7 +159,12 @@ def npu_interpolation_forward(
     idx: torch.Tensor,
     weight: torch.Tensor,
 ) -> torch.Tensor: ...
-
+def npu_interpolation_backward(
+    grad_out: torch.Tensor,
+    idx: torch.Tensor,
+    weight: torch.Tensor,
+    m: int,
+) -> torch.Tensor: ...
 def npu_dot_prod_with_idx(
     q: torch.Tensor,
     index: torch.Tensor,
