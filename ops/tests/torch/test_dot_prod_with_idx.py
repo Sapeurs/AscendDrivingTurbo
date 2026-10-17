@@ -61,6 +61,7 @@ from torch_npu.testing.testcase import TestCase, run_tests
 import ad_driving
 import ad_driving.ops  # noqa: F401  (dot_prod_with_idx 导出于 ops 层；顶层 __init__ 非本任务写入领地)
 from ad_driving.ops.dot_prod_with_idx import DotProdWithIdx
+from ad_driving import npu_dot_prod_with_idx
 
 # 容差分档：fwd 紧 / bwd 宽（累加顺序不确定性；golden 为确定性 CPU 参考）
 TOL_FWD = 1e-5
@@ -434,7 +435,7 @@ class TestDotProdWithIdx(TestCase):
         return q, index, table, rel_idx
 
     def check_common(self, q, index, table, rel_idx, grad_out=None):
-        out = ad_driving.ops.dot_prod_with_idx(q.npu(), index.npu(), table.npu(), rel_idx.npu())
+        out = npu_dot_prod_with_idx(q.npu(), index.npu(), table.npu(), rel_idx.npu())
         # A1 dtype/shape
         self.assertEqual(out.shape, (index.shape[0], q.shape[1]))
         self.assertEqual(out.dtype, torch.float32)
@@ -446,7 +447,7 @@ class TestDotProdWithIdx(TestCase):
         # A3 反向：NPU autograd 反传（自定义 grad_out 注入）
         q_npu = q.npu().requires_grad_(True)
         table_npu = table.npu().requires_grad_(True)
-        out2 = ad_driving.ops.dot_prod_with_idx(q_npu, index.npu(), table_npu, rel_idx.npu())
+        out2 = npu_dot_prod_with_idx(q_npu, index.npu(), table_npu, rel_idx.npu())
         go = (torch.ones_like(out2) if grad_out is None else grad_out.npu())
         out2.backward(go)
         go_cpu = go.detach().cpu()
@@ -503,7 +504,7 @@ class TestDotProdWithIdx(TestCase):
     def test_tc7_large_m_multicore(self):
         # TC7: 大 M（>=4096，多核负载与任务均匀分配口径）
         q, index, table, rel_idx = self.make_inputs(128, 4096, 2, 16, 64)
-        out = ad_driving.ops.dot_prod_with_idx(q.npu(), index.npu(), table.npu(), rel_idx.npu())
+        out = npu_dot_prod_with_idx(q.npu(), index.npu(), table.npu(), rel_idx.npu())
         golden_out = golden_dot_prod_with_idx_fwd(q, index, table, rel_idx)
         self.assertEqual(out.shape, (4096, 2))
         self.assertTrue(torch.allclose(out.detach().cpu(), golden_out, atol=TOL_FWD, rtol=TOL_FWD))
