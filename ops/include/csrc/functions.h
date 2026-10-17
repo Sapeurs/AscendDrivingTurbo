@@ -130,4 +130,5 @@ at::Tensor npu_fake_tensor_quant_with_axis(const at::Tensor& inputs, const at::T
 
 at::Tensor npu_scatter_add(at::Tensor& src, at::Tensor& indices, c10::optional<at::Tensor> out,
     c10::optional<int> dim, c10::optional<int> dim_size);
+at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
 #endif // CSRC_FUNCTIONS_H_
