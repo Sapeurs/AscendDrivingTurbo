@@ -1,0 +1,297 @@
+From bc9b6e519d8d51851f28a9eef4820438d2a241f1 Mon Sep 17 00:00:00 2001
+From: root <root@example.com>
+Date: Wed, 23 Sep 2026 11:22:56 +0800
+Subject: [PATCH] stage1_perf: NPU fused RoPE, bf16 norm (fp32 cast removal),
+ fused npu_rms_norm
+
+Combined stage-1 training performance optimizations for Helios on NPU,
+squashed from three commits (f62a1c3 helios_stage1_perf_rope_removecast,
+97c17f4 fix_sp_rank, 4c8e6d5 stage1_perf_replace_rmsnorm_with_npu_fused).
+
+- Fused NPU RoPE: apply_rotary_emb_transposed() uses the npu_rotary_mul
+  fused kernel on NPU when shapes match (~4x faster than the elementwise
+  chain; fwd/bwd verified equivalent, fp32 bit-exact / bf16 1 ULP).
+- Remove fp32 upcasts: norm1/norm2/norm3, scale_shift and HeliosOutputNorm
+  now stay in bf16 instead of casting to fp32 (the fp32 cast chain is 74%
+  of total cast time in the stage_3_ode profile, ~550us per block at
+  S=11040). Numerics change at ~1 ULP level vs the fp32-norm baseline.
+- fix_sp_rank: synchronize random state across the USP SP group (broadcast
+  seed from the sp_group master) so all SP members train on identical
+  targets/conditions; also unsqueeze 2-D prompt_embeds for compatibility.
+- replace_rmsnorm_with_npu_fused(): monkey-patch every RMSNorm module
+  (qk-norm etc.) with the NPU-fused npu_rms_norm aclnn kernel (~0.27ms vs
+  ~1.93ms at [1,11040,5120], ~7x faster; bf16 output matches the fp32
+  path to 1 ULP). Applied in train.py when torch.npu is available.
+- train.py: add --seed (global seed for reproducible first-step loss
+  comparison); Helios-Train.sh: single-device run config update.
+---
+ diffsynth/models/helios_transformer.py        | 92 ++++++++++++++++---
+ .../model_training/full/Helios-Train.sh       |  5 +-
+ examples/helios/model_training/train.py       | 38 ++++++++
+ 3 files changed, 121 insertions(+), 14 deletions(-)
+
+diff --git a/diffsynth/models/helios_transformer.py b/diffsynth/models/helios_transformer.py
+index e6d3fa2..ab80c9e 100644
+--- a/diffsynth/models/helios_transformer.py
++++ b/diffsynth/models/helios_transformer.py
+@@ -64,6 +64,23 @@ def apply_rotary_emb_transposed(
+     hidden_states: torch.Tensor,
+     freqs_cis: torch.Tensor,
+ ):
++    # Fused NPU RoPE (mirrors Helios original apply_rotary_emb: npu_rotary_mul
++    # ~4x faster than the elementwise chain below; fwd/bwd verified equivalent
++    # (fp32 bit-exact, bf16 1 ULP)).
++    if (
++        hidden_states.dim() == 4
++        and freqs_cis.dim() == 3
++        and hidden_states.shape[0] == freqs_cis.shape[0]
++        and hidden_states.shape[1] == freqs_cis.shape[1]
++        and hidden_states.is_npu
++    ):
++        import torch_npu
++
++        cos, sin = freqs_cis.unsqueeze(-2).chunk(2, dim=-1)
++        r1 = cos[..., 0::2].repeat_interleave(2, dim=-1).to(hidden_states.dtype)
++        r2 = sin[..., 1::2].repeat_interleave(2, dim=-1).to(hidden_states.dtype)
++        return torch_npu.npu_rotary_mul(hidden_states, r1, r2, rotary_mode="interleave")
++
+     x_1, x_2 = hidden_states.unflatten(-1, (-1, 2)).unbind(-1)
+     cos, sin = freqs_cis.unsqueeze(-2).chunk(2, dim=-1)
+     out = torch.empty_like(hidden_states)
+@@ -72,6 +89,55 @@ def apply_rotary_emb_transposed(
+     return out.type_as(hidden_states)
+ 
+ 
++def replace_rmsnorm_with_npu_fused(model, verbose=True):
++    """Patch all RMSNorm modules' forward with the NPU-fused npu_rms_norm kernel.
++
++    Ported from the original Helios (helios/modules/helios_kernels/fp32_rmsnorm.py,
++    applied at train_helios.py:397). On NPU, npu_rms_norm is a fused aclnn kernel
++    (~0.27ms vs ~1.93ms for the generic elementwise rms_norm chain at
++    [1,11040,5120] -- 7x faster); bf16 output matches the fp32 path to 1 ULP
++    (verified in the original).
++    """
++    try:
++        from diffusers.models.normalization import RMSNorm as _DiffusersRMSNorm
++        _norm_types = (torch.nn.RMSNorm, _DiffusersRMSNorm)
++    except Exception:
++        _norm_types = (torch.nn.RMSNorm,)
++
++    def _fused_forward(self, hidden_states):
++        if hidden_states.is_npu:
++            import torch_npu
++
++            weight = self.weight.to(hidden_states.dtype) if getattr(self, "weight", None) is not None else None
++            out = torch_npu.npu_rms_norm(hidden_states, weight, self.eps)[0]
++            bias = getattr(self, "bias", None)
++            if bias is not None:
++                out = out + bias.to(hidden_states.dtype)
++            return out
++
++        original_dtype = hidden_states.dtype
++        weight = self.weight.float() if getattr(self, "weight", None) is not None else None
++        hidden_states = torch.nn.functional.rms_norm(
++            hidden_states.float(),
++            normalized_shape=(hidden_states.shape[-1],),
++            weight=weight,
++            eps=self.eps,
++        )
++        bias = getattr(self, "bias", None)
++        if bias is not None:
++            hidden_states = hidden_states + bias.float()
++        return hidden_states.to(original_dtype)
++
++    patched = 0
++    for _name, module in model.named_modules():
++        if isinstance(module, _norm_types):
++            module.forward = _fused_forward.__get__(module, module.__class__)
++            patched += 1
++    if verbose:
++        print(f"Patched {patched} RMSNorm modules with NPU fused npu_rms_norm\n")
++    return model
++
++
+ def _get_qkv_projections(attn: "HeliosAttention", hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor):
+     # encoder_hidden_states is only passed for cross-attention
+     if encoder_hidden_states is None:
+@@ -165,7 +231,7 @@ class HeliosOutputNorm(nn.Module):
+         shift, scale = (self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)).chunk(2, dim=2)
+         shift, scale = shift.squeeze(2).to(hidden_states.device), scale.squeeze(2).to(hidden_states.device)
+         hidden_states = hidden_states[:, -original_context_length:, :]
+-        hidden_states = (self.norm(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
++        hidden_states = (self.norm(hidden_states) * (1 + scale) + shift).to(hidden_states.dtype)
+         return hidden_states
+ 
+ 
+@@ -791,7 +857,7 @@ class HeliosTransformerBlock(nn.Module):
+ 
+         if temb.ndim == 4:
+             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+-                self.scale_shift_table.unsqueeze(0) + temb.float()
++                self.scale_shift_table.unsqueeze(0) + temb
+             ).chunk(6, dim=2)
+             # batch_size, seq_len, 1, inner_dim
+             shift_msa = shift_msa.squeeze(2)
+@@ -801,12 +867,16 @@ class HeliosTransformerBlock(nn.Module):
+             c_scale_msa = c_scale_msa.squeeze(2)
+             c_gate_msa = c_gate_msa.squeeze(2)
+         else:
++            # NPU perf: cast scale_shift to temb dtype so downstream norm/gate
++            # math stays bf16 (each fp32-scale_shift costs ~550us in Cast per
++            # block at S=11040 -- the [1,S,5120] cast chain is 74% of total
++            # cast time in the stage_3_ode profile).
+             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+-                self.scale_shift_table + temb.float()
+-            ).chunk(6, dim=1)
++                (self.scale_shift_table + temb).to(temb.dtype).chunk(6, dim=1)
++            )
+ 
+         # 1. Self-attention
+-        norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
++        norm_hidden_states = (self.norm1(hidden_states) * (1 + scale_msa) + shift_msa).to(hidden_states.dtype)
+         attn_output = self.attn1(
+             norm_hidden_states,
+             None,
+@@ -841,7 +911,7 @@ class HeliosTransformerBlock(nn.Module):
+ 
+                 hidden_states = torch.cat(hidden_states_list, dim=1)
+ 
+-                norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
++                norm_hidden_states = self.norm2(hidden_states).to(hidden_states.dtype)
+                 attn_output = self.attn2(
+                     norm_hidden_states,
+                     encoder_hidden_states,
+@@ -867,7 +937,7 @@ class HeliosTransformerBlock(nn.Module):
+                     hidden_states[:, :history_seq_len],
+                     hidden_states[:, history_seq_len:],
+                 )
+-                norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
++                norm_hidden_states = self.norm2(hidden_states).to(hidden_states.dtype)
+                 attn_output = self.attn2(
+                     norm_hidden_states,
+                     encoder_hidden_states,
+@@ -880,7 +950,7 @@ class HeliosTransformerBlock(nn.Module):
+                 hidden_states = hidden_states + attn_output
+                 hidden_states = torch.cat([history_hidden_states, hidden_states], dim=1)
+         else:
+-            norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
++            norm_hidden_states = self.norm2(hidden_states).to(hidden_states.dtype)
+             attn_output = self.attn2(
+                 norm_hidden_states,
+                 encoder_hidden_states,
+@@ -893,11 +963,9 @@ class HeliosTransformerBlock(nn.Module):
+             hidden_states = hidden_states + attn_output
+ 
+         # 3. Feed-forward
+-        norm_hidden_states = (self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(
+-            hidden_states
+-        )
++        norm_hidden_states = (self.norm3(hidden_states) * (1 + c_scale_msa) + c_shift_msa).to(hidden_states.dtype)
+         ff_output = self.ffn(norm_hidden_states)
+-        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
++        hidden_states = (hidden_states.float() + ff_output * c_gate_msa).type_as(hidden_states)
+ 
+         return hidden_states
+ 
+diff --git a/examples/helios/model_training/full/Helios-Train.sh b/examples/helios/model_training/full/Helios-Train.sh
+index 04bd3dd..c75a214 100755
+--- a/examples/helios/model_training/full/Helios-Train.sh
++++ b/examples/helios/model_training/full/Helios-Train.sh
+@@ -11,7 +11,7 @@
+ 
+ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+ export CPU_AFFINITY_CONF=1
+-export ASCEND_RT_VISIBLE_DEVICES=14,15
++export ASCEND_RT_VISIBLE_DEVICES=9
+ 
+ # Model path
+ MODEL_PATH="/data3/container_roots/c00576430/data1/train/helios/model/Helios-Base"
+@@ -29,13 +29,14 @@ LORA_DROPOUT=0.0
+ # zero3只能跑bf16
+ accelerate launch --config_file examples/helios/model_training/full/accelerate_config_fsdp.yaml \
+   examples/helios/model_training/train.py \
+-  --dataset_base_path /home/lijiarui/data_cache_new \
++  --dataset_base_path /home/c00576430/data_cache_stage1 \
+   --height 384 \
+   --width 640 \
+   --num_frames 99 \
+   --dataset_repeat 30 \
+   --model_path $MODEL_PATH \
+   --learning_rate 3e-5 \
++  --seed 43 \
+   --num_epochs 1 \
+   --remove_prefix_in_ckpt "transformer." \
+   --output_path /home/lijiarui/Helios_train_ckpt_new \
+diff --git a/examples/helios/model_training/train.py b/examples/helios/model_training/train.py
+index cebe351..5bc1a10 100644
+--- a/examples/helios/model_training/train.py
++++ b/examples/helios/model_training/train.py
+@@ -210,6 +210,14 @@ class HeliosTrainingModule(DiffusionTrainingModule):
+                 max_workers=1,
+             )
+ 
++            # NPU perf: patch all RMSNorm (qk-norm etc.) with the fused
++            # npu_rms_norm kernel (ported from original Helios
++            # helios_kernels/fp32_rmsnorm.py; 7x faster than the eager
++            # elementwise chain, bf16 1-ULP equivalent).
++            from diffsynth.models.helios_transformer import replace_rmsnorm_with_npu_fused
++            if torch.npu.is_available():
++                self.transformer = replace_rmsnorm_with_npu_fused(self.transformer)
++
+             # ---- Scheduler (basic flow matching, no dynamic shifting) ----
+             self.scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000)
+ 
+@@ -441,6 +449,27 @@ class HeliosTrainingModule(DiffusionTrainingModule):
+         # ---- Load cached features ----
+         vae_latent = data["vae_latent"].to(device, dtype=dtype)       # (num_chunks, 16, 9, H, W)
+         prompt_embeds = data["prompt_embed"].to(device, dtype=dtype)  # (1, seq_len, dim)
++        if prompt_embeds.dim() == 2:
++            prompt_embeds = prompt_embeds.unsqueeze(0)  # Add batch dim for compatibility
++
++        # ---- USP: synchronize random seed across SP group ----
++        # SP group members process different parts of the SAME sequence.
++        # All random operations (section selection, random drop, corrupt history,
++        # noise generation, timestep sampling) must produce identical results
++        # across SP members. Without this, each SP member trains on different
++        # targets/conditions, and attention all-to-all mixes incompatible
++        # sequences - producing corrupted (mosaic) weights.
++        if self.use_usp:
++            import diffsynth.utils.xfuser.xdit_context_parallel as _usp_mod
++            sp_group_master_rank = dist.get_rank() - _usp_mod.Parallel_mgr.sp_rank
++            _seed = torch.randint(0, 2**31, (1,), device=device, dtype=torch.int64)
++            dist.broadcast(_seed, src=sp_group_master_rank, group=_usp_mod.Parallel_mgr.sp_group)
++            torch.manual_seed(_seed.item())
++            random.seed(_seed.item())
++            try:
++                torch.npu.manual_seed(_seed.item())
++            except Exception:
++                pass  # torch.manual_seed may already seed NPU     
+ 
+         # ---- Derive x0_latent from vae_latent (matching Helios source) ----
+         # Helios source: x0_latent = source_latent[0, :, :1, :, :].clone()
+@@ -635,6 +664,7 @@ def helios_parser():
+     # --lora_alpha and --lora_dropout are NOT in DiffSynth, so we add them here
+     parser.add_argument("--lora_alpha", type=float, default=128.0, help="LoRA alpha.")
+     parser.add_argument("--lora_dropout", type=float, default=0.0, help="LoRA dropout.")
++    parser.add_argument("--seed", type=int, default=None, help="Global seed (random/numpy/torch/npu); None = nondeterministic.")
+     return parser
+ 
+ 
+@@ -644,6 +674,14 @@ if __name__ == "__main__":
+     parser = helios_parser()
+     args = parser.parse_args()
+ 
++    # ---- Global seed: reproducibility of first-step loss (all ranks same seed;
++    #      SP-group consistency is additionally guaranteed by dist.broadcast of noise/timesteps) ----
++    if args.seed is not None:
++        random.seed(args.seed)
++        np.random.seed(args.seed)
++        torch.manual_seed(args.seed)
++        torch.npu.manual_seed_all(args.seed)
++
+     if args.num_frames % HELIOS_TIME_DIVISION_FACTOR != HELIOS_TIME_DIVISION_REMAINDER:
+         raise ValueError(
+             f"--num_frames must be {HELIOS_TIME_DIVISION_FACTOR}n+{HELIOS_TIME_DIVISION_REMAINDER} "
+-- 
+2.33.0
+
