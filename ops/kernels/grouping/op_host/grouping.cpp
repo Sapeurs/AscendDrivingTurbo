@@ -2,16 +2,16 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  *
  * Grouping AscendC op_host (Vector/AIV_ONLY).
- * 语义基准: Pointcept pointops 复合 grouping()（T1 operator_spec.yaml, T2 design_plan §c/§d）。
+ * 语义基准: 参考实现复合 grouping()。
  * - 单 OpDef 融合: gather + 无效 idx 置零 +（with_xyz）相对坐标（邻居−中心）与通道拼接（坐标前特征后）
  * - 输入 idx(m,nsample) int32 REQUIRED / feat(n,c) float32 REQUIRED / xyz(n,3) OPTIONAL /
  *   new_xyz(m,3) OPTIONAL（bev_pool_v3 先例: OPTIONAL + Bool Attr 实证可用）
  * - attr with_xyz Bool（SetTilingKey 同 with_depth 先例）
  * - 分核: 中心 m 全核分配 usedCoreNum=min(coreNum,m)；mPerCore=floor(m/usedCoreNum)，
- *   前 mTail 核多分 1 个中心（design §d 字段语义；DivCeil 直除写法代数不自洽，已修正并记 manifest）
+ *   前 mTail 核多分 1 个中心（字段语义；DivCeil 直除写法代数不自洽，已修正）
  * - tileRows: UB 预算推导 R=AlignDown((ub-10KB-6KB)/(8*(cAlign+cPrimeAlign)),8)，≤min(nsample,128)
- *   （128 上限=T8 iter1 M2 kernel 栈缓存容量约束）；
- *   R=0 → GRAPH_FAILED（§g: c 超 UB 容量显式报错不静默）
+ *   （128 上限=kernel 栈缓存容量约束）；
+ *   R=0 → GRAPH_FAILED（c 超 UB 容量显式报错不静默）
  * - nsample/c/m 均须 ≥1；with_xyz=true 时 xyz/new_xyz OPTIONAL 输入须存在
  */
 #include <algorithm>
@@ -77,7 +77,7 @@ static ge::graphStatus TilingForGrouping(gert::TilingContext *context) {
         return ge::GRAPH_FAILED;
     }
 
-    // tile_rows: UB 预算推导（design §a 公式，8 对齐联动 OD-34 与 UB 行 32B 对齐）
+    // tile_rows: UB 预算推导公式（8 对齐联动 V 指令 count≥8 约束与 UB 行 32B 对齐）
     uint64_t cAlign = (c + 7) / 8 * 8;
     uint64_t cPrimeAlign = (c + (withXyz ? 3 : 0) + 7) / 8 * 8;
     if (ubSize <= RESERVE_UB + STATIC_UB) {
@@ -88,17 +88,17 @@ static ge::graphStatus TilingForGrouping(gert::TilingContext *context) {
     uint64_t tileRows = (ubSize - RESERVE_UB - STATIC_UB) / rowBytes;
     tileRows = tileRows / 8 * 8; // AlignDown 8
     tileRows = std::min(tileRows, nsample);
-    // M2 (T8 iter1): kernel 侧 idx 单遍扫描用 TILE_ROWS_CACHE=128 栈缓存, host 侧同步收紧上限;
+    // kernel 侧 idx 单遍扫描用 TILE_ROWS_CACHE=128 栈缓存, host 侧同步收紧上限;
     // bench 3 组 shape tileRows=16/32/32 不受影响; 大 nsample 场景仅增加每中心 tile 数, 语义不变
     tileRows = std::min<uint64_t>(tileRows, 128);
     if (tileRows == 0) {
         AD_DRIVING_LOGE("Grouping tiling: channel c=%lu exceeds UB feasibility (rowBytes=%lu), "
-                        "reject instead of silent zero (design §g).",
+                        "reject instead of silent zero.",
             c, rowBytes);
         return ge::GRAPH_FAILED;
     }
 
-    // 全核分配（OD-39）: usedCoreNum=min(coreNum,m)；前 mTail 核多分 1 个中心
+    // 全核分配: usedCoreNum=min(coreNum,m)；前 mTail 核多分 1 个中心
     uint64_t usedCoreNum = std::min(static_cast<uint64_t>(coreNum), m);
     uint64_t mPerCore = m / usedCoreNum;
     uint64_t mTail = m % usedCoreNum;
@@ -115,8 +115,8 @@ static ge::graphStatus TilingForGrouping(gert::TilingContext *context) {
     tiling.set_nTotal(static_cast<uint32_t>(nTotal));
     tiling.set_withXyz(withXyz ? 1U : 0U);
     tiling.set_invalidMode(0); // 0=分支置零（当前唯一实现；预留其他策略枚举）
-    tiling.set_reserve0(0);    // OD-44: backward 复用预留
-    tiling.set_reserve1(0);    // OD-44: 对齐填充预留
+    tiling.set_reserve0(0);    // backward 复用预留
+    tiling.set_reserve1(0);    // 对齐填充预留
     AD_DRIVING_LOGI("Grouping tiling: m=%lu, nsample=%lu, n=%lu, c=%lu, with_xyz=%d, usedCoreNum=%lu, mPerCore=%lu, "
                     "mTail=%lu, tileRows=%lu.",
         m, nsample, nTotal, c, static_cast<int>(withXyz), usedCoreNum, mPerCore, mTail, tileRows);
@@ -149,7 +149,7 @@ static ge::graphStatus InferShapeForGrouping(gert::InferShapeContext *context) {
     auto c = featShape->GetDim(1);
     gert::Shape *outShape = context->GetOutputShape(0);
     CHECK_NULLPTR(outShape);
-    // 通道序: with_xyz=true → 相对坐标 3 通道在前、特征 c 通道在后（T1 §with_xyz_semantics.channel_order）
+    // 通道序: with_xyz=true → 相对坐标 3 通道在前、特征 c 通道在后
     *outShape = withXyz ? gert::Shape({m, nsample, c + 3}) : gert::Shape({m, nsample, c});
     return ge::GRAPH_SUCCESS;
 }

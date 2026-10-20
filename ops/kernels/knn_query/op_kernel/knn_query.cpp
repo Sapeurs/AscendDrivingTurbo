@@ -2,29 +2,29 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  *
  * KnnQuery AscendC kernel (Vector/AIV_ONLY, template<PAD_START> 双实例).
- * 语义基准: Pointcept pointops knnquery_cuda_kernel（v1: 哨兵 idx=-1/dist2=1e10）。
+ * 语义基准: 参考实现 knnquery_cuda_kernel（v1: 哨兵 idx=-1/dist2=1e10）。
  * - v2 扩展（queryandgroup D4）: PAD_START=true 时未满位 idx 哨兵 = 批首全局索引 start
  *   （float 索引跟踪 <2^24 精确，host 已校验；dist2 哨兵 1e10 不变）——仅改堆初始化常量，
  *   M1-M6 位级优化路径全保留；双实例经 TILING_KEY_IS(0)/(1) 分发（grouping 先例），
- *   两实例共用全部执行路径（守卫逐路径一致，OD-63：v2 无新增早退路径）
- * - 每查询点: offset/new_offset UB 线性扫描 batch 边界（与源码 get_bt_idx 同构，扫描有界）
+ *   两实例共用全部执行路径（守卫逐路径一致：v2 无新增早退路径）
+ * - 每查询点: offset/new_offset UB 线性扫描 batch 边界（与参考实现 get_bt_idx 同构，扫描有界）
  *   → chunk 向量化距离计算 + S 管线标量大根堆 top-k → heap_sort 升序输出；
- *   d2 = Sub→Mul→Add 逐 op 对应源码公式（无 FMA，T5 位级对拍基础）
+ *   d2 = Sub→Mul→Add 逐 op 对应参考实现公式（无 FMA，位级对拍基础）
  * - 输入 xyz/new_xyz 为 (3, n)/(3, m) 转置布局（python 侧 t().contiguous()，同 farthest_point_sampling）
- * - GM 数据访问一律 DataCopyPad（OD-8，输入 4 参/输出 3 参）；所有 GetValue/SetValue 均作用于 UB LocalTensor
- * - 向量指令 count 恒为 CHUNK(2048) 或 AlignUp8(nsample)（均 >=8，OD-34）；尾块 padding lane 经
+ * - GM 数据访问一律 DataCopyPad（输入 4 参/输出 3 参）；所有 GetValue/SetValue 均作用于 UB LocalTensor
+ * - 向量指令 count 恒为 CHUNK(2048) 或 AlignUp8(nsample)（均 >=8）；尾块 padding lane 经
  *   Compare+Select 整块哨兵化（1e10 严格 < 永不入堆）
  * - 主数据流 TQue<VECIN/VECOUT,2> 双缓冲；offset/new_offset 载入一次全程只读走 TBuf + MTE2_S 事件
- *   （OD-36 允许路线）；跨管线过渡 PipeBarrier<PIPE_ALL>（OD-23）
- * - 堆驻留 UB TBuf（修复源码栈数组 128 越界缺陷）；索引以 float 跟踪（全局索引 <2^24 精确，host 已校验）
- * - iter1 优化（OD-39② 标量扫描向量化）:
- *   M1 门控扫描——V 阶段每 SCAN_BLOCK(128) 子块 ReduceMin 求块最小值（count=128≥8，OD-34），
+ *   （TQue 纪律允许路线）；跨管线过渡 PipeBarrier<PIPE_ALL>
+ * - 堆驻留 UB TBuf（修复参考实现栈数组 128 越界缺陷）；索引以 float 跟踪（全局索引 <2^24 精确，host 已校验）
+ * - iter1 优化（标量扫描向量化）:
+ *   M1 门控扫描——V 阶段每 SCAN_BLOCK(128) 子块 ReduceMin 求块最小值（count=128≥8），
  *     S 阶段仅对"块最小 < 当前堆根"的子块做标量堆扫描；堆根单调不增 ⇒ 跳过块与逐点扫描
- *     插入序列位级一致（哨兵化 padding=1e10 只抬高块最小值，方向保守正确；NaN 域外，见 card 契约）
+ *     插入序列位级一致（哨兵化 padding=1e10 只抬高块最小值，方向保守正确；NaN 域外契约不变）
  *     （iter3 M6 将门控细化为 32 宽首候选定位并取代 M1 的 128 宽全块扫描，见 iter3 节）
  *   M2 堆根寄存器化——heapMax_ 镜像 bestDist.GetValue(0)（插入 Reheap 后刷新），消除逐元素重复 UB 标量读
  *   满块免哨兵化——valid==CHUNK 无 padding，跳过 Compare+Select 整块 V 指令
- * - iter2 优化（T8 建议①③，插入密集期 Reheap S 成本主导 + 逐点微 DMA 开销）:
+ * - iter2 优化（插入密集期 Reheap S 成本主导 + 逐点微 DMA 开销）:
  *   M4 Reheap 寄存器下沉（hold-and-sink）——待插值驻留 S 寄存器逐层下沉，逐层读孩子选较大者
  *     上移入洞（≤3 读 + 2 写/层），终止一次性写回；与逐层交换版（每层 SwapHeap 8 写 + 2~3 读）决策序列
  *     完全一致（holdD 即原 root 值，比较谓词相同；洞填充为标准 sift-down 等价变换），
@@ -32,15 +32,15 @@
  *   M5 查询点坐标按段批量预取——(3,m) 转置布局各分量段连续，每 Q_SEG(512) 点段 3 次 DataCopyPad
  *     载入（替代逐点 3 次 4B 微 DMA + 逐点 MTE2_S 事件等待），点内仅 3 次 UB 标量读；
  *     纯数据搬运重构（同值载入无变换）→ 输出位级一致
- * - iter3 优化（T9 建议①，门控扫描读向量化再压缩）:
+ * - iter3 优化（门控扫描读向量化再压缩）:
  *   M6 候选首元定位门控——V 阶段以 chunk 入口堆根 heapMax0 为基准全 chunk Compare(d2<heapMax0)
  *     + Select(候选?lane:NO_CAND)，每 SCAN_BLOCK(iter5=16) 子块 ReduceMin 取首候选 lane（无候选=NO_CAND）；
  *     S 阶段仅对"有候选"子块从首候选 lane 起逐点扫描（替代 iter1 M1 的 128 宽块最小值门控+全块扫描）。
  *     等价性：堆根单调不增 ⇒ 首候选前元素 d2>=heapMax0>=当前堆根 ⇒ 逐点判 d2<当前堆根 恒假无插入
  *     ⇒ 跳过前缀/无候选整块与逐点全扫描插入序列位级一致（子块间/内均升序）；padding 哨兵 1e10>=
  *     heapMax0 恒非候选（fill 期 heapMax0=1e10 时 1e10<1e10 亦假）；NaN 域外契约不变（域内位级一致）
- * - iter4 优化（T8 建议 P0-1，填充 chunk 标量管线减压——本 workload n_batch<=CHUNK 恒单 chunk
- *   且入口堆空 ⇒ M6 门控不激活、逐点全量标量扫描 1024 元素为 scalar 94% 主因（T7 实测））:
+ * - iter4 优化（填充 chunk 标量管线减压——本 workload n_batch<=CHUNK 恒单 chunk
+ *   且入口堆空 ⇒ M6 门控不激活、逐点全量标量扫描 1024 元素为 scalar 94% 主因）:
  *   M7a 填充 chunk 32 宽块最小值门控——V 阶段每 SCAN_BLOCK(iter5=16) 子块 ReduceMin 求块内 d2 最小值
  *     （M1 机制从 128 细化到 32 宽，槽位布局与 M6 同构复用 gateBuf/GATE_STRIDE/redTmpBuf）；
  *     S 阶段仅对"块最小值 < 当前堆根"子块从块首逐点扫描。等价性：填充期 root=1e10 ⇒ 真点
@@ -51,16 +51,16 @@
  *     heap_sort=被换下旧根值），消除每插入"UB 写→读回→终止回写"4 次 UB 往返与 heapMax_ 刷新读
  *     （返回值=新堆根=首层上移孩子或 holdD，与终止后 GetValue(0) 位级一致）；决策序列与 M4 版
  *     逐位一致（严格 > 早退、等值取左孩子、dist/idx 同步移动）→ 最终堆内容逐位一致
- * - iter5 优化（T9 opt2, T8 交付候选①门控块宽细化）:
- *   M8 门控子块 32→16 宽细化——SCAN_BLOCK 32→16（ReduceMin count=16≥8 满足 OD-34 下限；
+ * - iter5 优化（门控块宽细化）:
+ *   M8 门控子块 32→16 宽细化——SCAN_BLOCK 32→16（ReduceMin count=16≥8 满足向量 count 下限；
  *     gateBuf 64→128 槽 2KB→4KB，UB 总量 ~101.3KB/192KB 预算内）。等价性=M7a/M1 机制同源：
  *     块最小值门控只省扫描不改判定，块更小 ⇒ bmin 单调更大（min 集合缩小）⇒ 跳过更保守
  *     （跳过块元素 d2>=bmin16>=root(块入口)>=root(扫描期) 恒无插入）⇒ 插入序列位级一致
  *     → 输出位级一致；M6 候选首元定位路径同宽细化（同一常量，等价性同源）
- *   M10 Reheap 链 UB 访问压缩（T8 交付候选②）——已实证否决（B2 二分定位）：双子 8B 合并读要求
+ *   M10 Reheap 链 UB 访问压缩——已实证否决（二分定位）：双子 8B 合并读要求
  *     堆节点线性映射偏移 c 为偶（f(2j)≡0 mod 2），而对齐输出要求 f(1)≡0 mod 8（c 为奇），
  *     线性布局两约束数学不相容；1-based 实测（c=1）输出 Cast/Adds src=[1] 槽（+4B 非 32B 对齐）
- *     触发 507035 向量核异常（B2: 回 0 偏移 trap 即消）——UB 向量指令 src/dst 必须 32B 对齐，
+ *     触发 507035 向量核异常（回 0 偏移 trap 即消）——UB 向量指令 src/dst 必须 32B 对齐，
  *     标量 GetValue/SetValue 仅需 4B 对齐。方案回滚，Reheap/HeapSort 保持 v1 0-based 原样
  * - UB 核算 ~101.3KB/192KB（CHUNK=2048 双缓冲 + qBuf 按段 6KB 固定 + gateBuf 4KB(iter5 M8 16 宽 128 槽)
  *   + redTmpBuf 8KB，见 InitBuffer 各项；iter3 M6 gateBuf 512B→2KB 子块细化 64 槽；iter4 零新增缓冲；
@@ -69,12 +69,14 @@
 #include "kernel_operator.h"
 using namespace AscendC;
 
-// 兼容 CANN 8.x（仅 CompareScalar）与 CANN 9.0+（原生 Compares）
-// CANN 8.x 的 cann_version.h 中 CANN_VERSION < 10^9，Compares 不存在，
-// 用 CompareScalar（Level 2，5 参数签名完全一致）宏替代；
-// CANN 9.0+ CANN_VERSION >= 10^9，宏不生效，直接调用原生 Compares 函数。
-#if !defined(CANN_VERSION) || CANN_VERSION < 1000000000
+// 多版本 CANN 兼容（统一 CANN_VERSION_MAJOR 判断模式）：
+// CANN_VERSION_MAJOR 未定义或 < 9 时无 Compares 接口，用 CompareScalar（Level 2，
+// 5 参数签名完全一致）宏替代，调用点统一只写 Compares，不直接调用 CompareScalar；
+// CANN >= 9 直接使用原生 Compares。
+#if !defined(CANN_VERSION_MAJOR) || (CANN_VERSION_MAJOR < 9)
 #define Compares(dst, src, scalar, mode, count) CompareScalar(dst, src, scalar, mode, count)
+#else
+// CANN >= 9：原生 Compares，无需处理
 #endif
 
 namespace {
@@ -82,10 +84,10 @@ constexpr uint32_t CHUNK = 2048;        // 单 chunk 向量宽度（2 的幂，>
 constexpr uint32_t DOUBLE_BUFFER = 2;
 constexpr uint32_t HEAP_FLOATS = 128;   // 堆容量 = nsample 上限（与 nsample 无关恒满配）
 constexpr uint32_t OFF_SLOT_INTS = 512; // offBuf 单 slot int32 容量（host 已校验 b ≤ 512）
-constexpr float SENTINEL_DIST = 1e10f;  // 未满位距离哨兵（源码 1e10，fp32 精确可表示）
+constexpr float SENTINEL_DIST = 1e10f;  // 未满位距离哨兵（参考实现 1e10，fp32 精确可表示）
 constexpr float SENTINEL_IDX = -1.0f;   // 未满位索引哨兵（float 跟踪，cast 后 = -1）
 // iter1 M1 门控扫描 → iter3 M6 候选首元定位 → iter5 M8 块宽细化参数
-constexpr uint32_t SCAN_BLOCK = 16;     // 门控子块宽度 = ReduceMin count（2048%16==0，count=16>=8 OD-34；iter5 M8: 32→16 细化）
+constexpr uint32_t SCAN_BLOCK = 16;     // 门控子块宽度 = ReduceMin count（2048%16==0，count=16>=8 满足向量 count 下限；iter5 M8: 32→16 细化）
 constexpr float NO_CAND = 1.0e9f;       // iter3 M6: 无候选标记（> chunk 内最大 lane 2047，与哨兵/NaN 域隔离）
 constexpr uint32_t GATE_STRIDE = 8;     // 门控结果槽距（32B 对齐，防 reduce 多值写越槽）
 constexpr uint32_t Q_SEG = 512;         // iter2 M5 查询点坐标段宽（qBuf 3×512×4=6KB 固定，512%8==0 32B 对齐）
@@ -196,7 +198,7 @@ template <bool PAD_START> class KnnQueryKernel {
 
     __aicore__ inline void ProcessPoint(uint64_t pt, uint64_t local) {
         auto offUb = offBuf_.Get<int32_t>();
-        // batch 边界 UB 线性扫描（与源码 get_bt_idx 同构；有界扫描，pt 越界契约破坏时整行哨兵不越界读）
+        // batch 边界 UB 线性扫描（与参考实现 get_bt_idx 同构；有界扫描，pt 越界契约破坏时整行哨兵不越界读）
         uint32_t bt = 0;
         while (bt < batchNum_ && pt >= static_cast<uint64_t>(offUb.GetValue(OFF_SLOT_INTS + bt))) {
             ++bt;
@@ -211,7 +213,7 @@ template <bool PAD_START> class KnnQueryKernel {
         auto heap = heapBuf_.Get<float>();
         auto bestDist = heap[HEAP_DIST_SLOT];
         auto bestIdxF = heap[HEAP_IDX_SLOT];
-        // 堆重置（V 置位 count=128 >=8，OD-34）；dist2 哨兵 1e10 双模式不变；
+        // 堆重置（V 置位 count=128 >=8）；dist2 哨兵 1e10 双模式不变；
         // idx 哨兵分支: v1=-1（未满位哨兵, 下游 grouping 无效 idx 置零域）/ v2=批首全局索引 start
         // （queryandgroup D4 padding=start；float 索引跟踪 <2^24 精确，host 已校验）。
         // v2 仅改本初始化常量：真点插入判定 d2<堆根 严格小于、heap_sort 升序不变 →
@@ -256,7 +258,7 @@ template <bool PAD_START> class KnnQueryKernel {
         auto wUb = wBuf_.Get<float>();
 
         // MTE2: 三坐标分量数组各 1D 连续搬运（(3, n) 转置布局，FPS ProcessChunk 同款；
-        // 对照 knn 源码 (n,3) 行主布局需 UB 内 stride-3 重排，本机无实证机制故取转置）
+        // 对照参考实现 (n,3) 行主布局需 UB 内 stride-3 重排，本机无实证机制故取转置）
         LocalTensor<float> xyzUb = xyzQue_.AllocTensor<float>();
         DataCopyPad(xyzUb[0], xyzGm_[chunkBase], {1, static_cast<uint32_t>(valid * sizeof(float)), 0, 0, 0},
             {true, 0, 0, 0});
@@ -267,7 +269,7 @@ template <bool PAD_START> class KnnQueryKernel {
         xyzQue_.EnQue(xyzUb);
         xyzUb = xyzQue_.DeQue<float>(); // MTE2→V 序守卫
 
-        // V: d2 = dx*dx + dy*dy + dz*dz（与源码同序同精度，无 FMA；(x-q)^2 与 (q-x)^2 位级一致）
+        // V: d2 = dx*dx + dy*dy + dz*dz（与参考实现同序同精度，无 FMA；(x-q)^2 与 (q-x)^2 位级一致）
         LocalTensor<float> xSeg = xyzUb[0];
         LocalTensor<float> ySeg = xyzUb[CHUNK];
         LocalTensor<float> zSeg = xyzUb[CHUNK * 2];
@@ -293,11 +295,11 @@ template <bool PAD_START> class KnnQueryKernel {
         }
         xyzQue_.FreeTensor(xyzUb);
 
-        // iter3 M6（T9 建议①，替代 iter1 M1 的 128 宽块最小值门控）: V 阶段候选首元定位——
+        // iter3 M6（替代 iter1 M1 的 128 宽块最小值门控）: V 阶段候选首元定位——
         // 以 chunk 入口堆根 heapMax0 为基准（S 循环未跑，heapMax_ 即入口值；扫描期堆根只降不升），
         // 全 chunk Compare(d2 < heapMax0) + Select(候选?lane:NO_CAND)，每 SCAN_BLOCK(iter5=16) 子块
         // ReduceMin 取首候选 lane；wBuf 分量平方在末次 Add 后已死，复用为 flag 缓冲（零新增 UB）。
-        // 空堆/未满堆退化分支（iter3 修复，见 faults T10#2）：heapMax0==SENTINEL（root=哨兵 1e10，
+        // 空堆/未满堆退化分支（iter3 修复）：heapMax0==SENTINEL（root=哨兵 1e10，
         // 堆未满）时全部元素为候选 ⇒ 门控零收益纯开销（单 chunk 小 shape 实测 +3.1%）⇒ 跳过 V 门控，
         // S 侧全量直扫（插入决策与门控版逐位一致——门控只省扫描不改判定，iter1 M1 等价性同源）
         float heapMax0 = heapMax_; // chunk 入口堆根快照（S 循环未跑，此即入口值）
@@ -314,8 +316,8 @@ template <bool PAD_START> class KnnQueryKernel {
                     static_cast<int32_t>(SCAN_BLOCK));
             }
         } else {
-            // iter4 M7a（T8 P0-1）V 侧: 填充 chunk 块最小值门控——每 SCAN_BLOCK(iter5=16) 子块对 d2
-            // ReduceMin 求块最小值（count=16>=8, OD-34；尾块越界 lane 已被哨兵化 1e10 只抬高
+            // iter4 M7a V 侧: 填充 chunk 块最小值门控——每 SCAN_BLOCK(iter5=16) 子块对 d2
+            // ReduceMin 求块最小值（count=16>=8；尾块越界 lane 已被哨兵化 1e10 只抬高
             // 块最小值方向保守正确）。空堆 chunk（本 workload n_batch<=CHUNK 恒单 chunk 入口堆空，
             // M6 门控不激活）由此获得块级跳过；门控结果落 gateBuf 与 M6 槽位布局同构
             auto gate = gateBuf_.Get<float>();
@@ -326,7 +328,7 @@ template <bool PAD_START> class KnnQueryKernel {
             }
         }
 
-        PipeBarrier<PIPE_ALL>(); // V→S: 距离(+候选首元定位)算完才能标量读（OD-23）
+        PipeBarrier<PIPE_ALL>(); // V→S: 距离(+候选首元定位)算完才能标量读
 
         // S 管线候选扫描（iter3 M6，M2 堆根寄存器镜像保持；iter4 M7b 插入走寄存器 hold）：
         // 仅对"有候选"（首候选 lane < NO_CAND）子块，从首候选 lane 起逐点扫描插入
@@ -353,13 +355,13 @@ template <bool PAD_START> class KnnQueryKernel {
                 }
             }
         } else {
-            // iter4 M7a（T8 P0-1）: 填充 chunk 32 宽块最小值门控扫描——V 阶段已按 SCAN_BLOCK(iter5=16)
+            // iter4 M7a: 填充 chunk 32 宽块最小值门控扫描——V 阶段已按 SCAN_BLOCK(iter5=16)
             // 子块 ReduceMin 求块内 d2 最小值（M1 机制从 128 细化到 32 宽，槽位布局与 M6 同构，
             // gateBuf/GATE_STRIDE/redTmpBuf 复用零新增缓冲）。S 侧仅对"块最小值 < 当前堆根"子块
             // 从块首逐点扫描；填充期（root=1e10）真点 d2<1e10 恒真 ⇒ 门控自然退化为全块扫描
             // （valid<nsample 未满路径零特判同精度）；堆满后 root 单调不增 ⇒ 跳过块元素
             // d2 >= bmin >= root(块入口) >= root(扫描期) 恒无插入 ⇒ 插入序列与原全量直扫位级一致
-            // → 输出位级一致（M1 等价性同源；尾块边界 subEnd=min(sub+32, valid) 与 M6 守卫同构，OD-63）
+            // → 输出位级一致（M1 等价性同源；尾块边界 subEnd=min(sub+32, valid) 与 M6 守卫同构）
             auto gate = gateBuf_.Get<float>();
             for (int32_t sub = 0; sub < valid; sub += static_cast<int32_t>(SCAN_BLOCK)) {
                 if (gate.GetValue(sub / static_cast<int32_t>(SCAN_BLOCK) * GATE_STRIDE) < heapMax_) {
@@ -380,7 +382,7 @@ template <bool PAD_START> class KnnQueryKernel {
         PipeBarrier<PIPE_ALL>(); // S→V: 标量读写完成后下一 chunk 的 V 才能复用 d2Buf
     }
 
-    // 大根堆下沉——iter2 M4 hold-and-sink + iter4 M7b 寄存器化（T8 P0-1）:
+    // 大根堆下沉——iter2 M4 hold-and-sink + iter4 M7b 寄存器化:
     // 待下沉值(holdD/holdI)改由调用方寄存器传入（插入=新候选值、heap_sort=被换下旧根值，
     // 调用方持有同值寄存器），消除"UB 写入→Reheap 读回→终止回写"每插入 4 次 UB 往返；
     // 返回值=新堆根（首层上移孩子值或 holdD），调用方免 bestDist.GetValue(0) 刷新读。
@@ -388,8 +390,7 @@ template <bool PAD_START> class KnnQueryKernel {
     // 等值取左孩子、dist/idx 同步移动、终止回写不变）→ 最终堆内容逐位一致 → 输出位级一致；
     // 槽 0 陈旧值安全性：下沉发生时首层上移写覆盖槽 0，无下沉时终止回写覆盖槽 0，
     // 两情形前均无槽 0 读（循环只读当前洞的孩子，孩子序号 ≥ 1）
-    // （iter5 M10 8B 双子合并读方案已实证否决：UB 向量指令 src 非 32B 对齐触发 507035，
-    // 见 output/faults.md Fault#T9-2）
+    // （iter5 M10 8B 双子合并读方案已实证否决：UB 向量指令 src 非 32B 对齐触发 507035）
     __aicore__ inline float Reheap(LocalTensor<float> &dist, LocalTensor<float> &idxF, int32_t k,
         float holdD, float holdI) {
         int32_t root = 0;
@@ -420,7 +421,7 @@ template <bool PAD_START> class KnnQueryKernel {
         return newRoot;
     }
 
-    // 原地堆排序升序（逐行对照源码 heap_sort；root↔i 交换内联展开，语义与原 SwapHeap(0,i) 一致；
+    // 原地堆排序升序（逐行对照参考实现 heap_sort；root↔i 交换内联展开，语义与原 SwapHeap(0,i) 一致；
     // iter4 M7b: 被换下旧根值经寄存器传入 Reheap（旧叶值 leafD/leafI 即待下沉 hold 值），
     // 槽 0 不再预写——首层上移写或终止回写覆盖陈旧旧根，最终堆内容逐位一致）
     __aicore__ inline void HeapSort(LocalTensor<float> &dist, LocalTensor<float> &idxF) {

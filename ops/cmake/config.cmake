@@ -79,7 +79,7 @@ if(NOT DEFINED AD_DRIVING_PATH OR AD_DRIVING_PATH STREQUAL "")
   # add_subdirectory(ad_driving/csrc) 子目录作用域。CACHE 变量全局可见。
   # 指向包目录 ${CMAKE_SOURCE_DIR}/ad_driving（而非项目根），使 packages/ 与 _C.so
   # 都落在 ad_driving/ 内，与 ad_driving/__init__.py 的 _set_env() 用
-  # dirname(__file__) 定位 opapi 库的契约一致（对齐上游 mx_driving 的 MX_DRIVING_PATH
+  # dirname(__file__) 定位 opapi 库的契约一致（对齐上游 ad_driving 的 AD_DRIVING_PATH
   # = 包目录 的设计）。否则 packages 落在项目根，_set_env 找不到 libcust_opapi.so，
   # 回退到内置 libopapi.so，自定义算子符号缺失。
   set(AD_DRIVING_PATH "${CMAKE_SOURCE_DIR}/ad_driving" CACHE PATH "ad_driving package dir (output dir for packages and _C.so)")

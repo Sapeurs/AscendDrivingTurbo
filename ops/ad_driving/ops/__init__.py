@@ -12,3 +12,23 @@ from .collision_segment import collision_segment, collision_segment_lane, collis
 from .grouping import grouping  # noqa: F401
 from .queryandgroup import queryandgroup  # noqa: F401
 from .fake_tensor_quant import npu_fake_tensor_quant, npu_fake_tensor_quant_inplace, npu_fake_tensor_quant_with_axis  # noqa: F401
+
+# 修复记录：函数与子模块同名——原 `from .dot_prod_with_idx_v3 import dot_prod_with_idx_v3`
+# 以函数覆盖包属性、遮蔽同名子模块，使调用方 `ad_driving.ops.dot_prod_with_idx_v3.DotProdWithIdxV3`
+# （tests/torch/test_dot_prod_with_idx_v3.py）抛 AttributeError。现保留子模块为包属性（类可达），
+# 并以别名导出原函数 + 子模块 __call__ 委托，兼容既有两种姿势：
+#   函数调用 ad_driving.ops.dot_prod_with_idx_v3(...)（同脚本 L78/L91）与别名 dot_prod_with_idx_v3_fn。
+# knn_query 为同名函数/子模块，同款处理（clean code P0：补齐导出，两种访问姿势均可用）。
+def _make_module_callable(mod, fn):
+    class _CallableOpModule(type(mod)):
+        """同名子模块可调用化：__call__ 委托原函数，保持 `ad_driving.ops.<mod>(...)` 调用姿势不变。"""
+
+        def __call__(self, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+    mod.__class__ = _CallableOpModule
+
+
+from .knn_query import knn_query as knn_query_fn  # noqa: F401
+from . import knn_query as _knn_query_mod
+_make_module_callable(_knn_query_mod, knn_query_fn)
