@@ -2,38 +2,40 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  *
  * Grouping AscendC kernel (Vector/AIV_ONLY, template<WITH_XYZ> 双实例).
- * 语义基准: Pointcept pointops 复合 grouping()（T1 operator_spec.yaml / T2 design_plan §e）。
+ * 语义基准: 参考实现复合 grouping()。
  * - 形态 A 融合: gather + 无效 idx 置零 +（with_xyz）相对坐标（邻居−中心）+ 通道拼接（坐标前特征后）
  * - 无效 idx 判定 j<0 ∨ j>=n_total 双侧覆盖（-1 哨兵主路径 / idx<=-2 防御域 / idx>=n 越界域
- *   静默置零——R2 裁决安全超集口径，design §g）；以分支置零实现 mask 乘语义（弃 sign(idx+1) 反号缺陷）
+ *   静默置零——安全超集口径）；以分支置零实现 mask 乘语义（弃 sign(idx+1) 反号缺陷）
  * - 输出行号 r = mi*nsample + (row0+k) 恰为 idx 平铺偏移 → idx 按中心连续段一次 DataCopyPad
  * - gather 按行组织: feat 行内 c 维连续（行距 cAlign 32B 对齐）; xyz/相对坐标行 12B 有效 + pad 至 32B 槽
- * - GM 数据访问一律 DataCopyPad（OD-8: GM→UB 4 参 / UB→GM 3 参），禁 GlobalTensor 标量访问;
+ * - GM 数据访问一律 DataCopyPad（GM→UB 4 参 / UB→GM 3 参），禁 GlobalTensor 标量访问;
  *   GetValue/SetValue 仅作用于 UB LocalTensor（idx 有效性扫描）
- * - V 指令 count 恒 >=8（OD-34）: Sub/Duplicate = 8 或 AlignUp(c,8)
- * - 同步（OD-23/OD-36）: 主数据流 TQue<VECIN/VECOUT,2> 双缓冲（idx/feat/xyz 入队, 相对坐标出队,
+ * - V 指令 count 恒 >=8: Sub/Duplicate = 8 或 AlignUp(c,8)
+ * - 同步: 主数据流 TQue<VECIN/VECOUT,2> 双缓冲（idx/feat/xyz 入队, 相对坐标出队,
  *   bcast 中心行小队列）; idx 扫描前 / 写回前 / 释放前显式 PipeBarrier<PIPE_ALL> 兜底跨管线序
- * - 无裸 AllocTensor 循环（OD-32）: 全部经 TQue Alloc/EnQue/DeQue/Free 逐 tile 配对
+ * - 无裸 AllocTensor 循环: 全部经 TQue Alloc/EnQue/DeQue/Free 逐 tile 配对
  * - UB 核算（tiling 公式）: 双缓冲流式 8*R*(cAlign+cPrimeAlign) + 静态(bcast 32B 队列槽*2 + 常量)
- *   ≤ ubSize-10KB-6KB（design §a, host 侧已核算 R=0 即 GRAPH_FAILED）
+ *   ≤ ubSize-10KB-6KB（host 侧已核算 R=0 即 GRAPH_FAILED）
  */
 #include "kernel_operator.h"
 using namespace AscendC;
 
-// 兼容 CANN 8.x（仅 CompareScalar）与 CANN 9.0+（原生 Compares）
-// CANN 8.x 的 cann_version.h 中 CANN_VERSION < 10^9，Compares 不存在，
-// 用 CompareScalar（Level 2，5 参数签名完全一致）宏替代；
-// CANN 9.0+ CANN_VERSION >= 10^9，宏不生效，直接调用原生 Compares 函数。
-#if !defined(CANN_VERSION) || CANN_VERSION < 1000000000
+// 多版本 CANN 兼容（统一 CANN_VERSION_MAJOR 判断模式）：
+// CANN_VERSION_MAJOR 未定义或 < 9 时无 Compares 接口，用 CompareScalar（Level 2，
+// 5 参数签名完全一致）宏替代，调用点统一只写 Compares，不直接调用 CompareScalar；
+// CANN >= 9 直接使用原生 Compares。
+#if !defined(CANN_VERSION_MAJOR) || (CANN_VERSION_MAJOR < 9)
 #define Compares(dst, src, scalar, mode, count) CompareScalar(dst, src, scalar, mode, count)
+#else
+// CANN >= 9：原生 Compares，无需处理
 #endif
 
 namespace {
 constexpr uint32_t DOUBLE_BUFFER = 2;
-constexpr uint32_t XYZ_UB_ROW = 8; // xyz/相对坐标行 UB 槽宽（8 float = 32B 对齐, count=8 满足 OD-34）
+constexpr uint32_t XYZ_UB_ROW = 8; // xyz/相对坐标行 UB 槽宽（8 float = 32B 对齐, count=8 满足 V 指令 count 下限）
 constexpr uint32_t XYZ_DIM = 3;    // 坐标维（相对坐标 3 通道在前）
 constexpr uint32_t IDX_BYTES = sizeof(int32_t);
-constexpr uint32_t TILE_ROWS_CACHE = 128; // M2: idx 单次扫描栈缓存容量（host tiling 保证 tileRows ≤ 此上限）
+constexpr uint32_t TILE_ROWS_CACHE = 128; // idx 单次扫描栈缓存容量（host tiling 保证 tileRows ≤ 此上限）
 } // namespace
 
 template <bool WITH_XYZ> class GroupingKernel {
@@ -85,7 +87,7 @@ template <bool WITH_XYZ> class GroupingKernel {
             }
             ProcessCenter(mi);
             if (WITH_XYZ) {
-                PipeBarrier<PIPE_ALL>(); // 末 tile 的 V-Sub 读 bcast 完成后方可释放槽位（OD-23）
+                PipeBarrier<PIPE_ALL>(); // 末 tile 的 V-Sub 读 bcast 完成后方可释放槽位
                 bcastQue_.FreeTensor(bcastUb_);
             }
         }
@@ -125,9 +127,9 @@ template <bool WITH_XYZ> class GroupingKernel {
         DataCopyPad(idxUb, idxGm_[mi * nsample_ + row0], {1, rows * IDX_BYTES, 0, 0, 0}, {true, 0, 0, 0});
         idxQue_.EnQue(idxUb);
         idxUb = idxQue_.DeQue<int32_t>();
-        PipeBarrier<PIPE_ALL>(); // MTE2→S: 标量有效性扫描前确认 idx 就绪（OD-23）
+        PipeBarrier<PIPE_ALL>(); // MTE2→S: 标量有效性扫描前确认 idx 就绪
 
-        // ② idx 单次扫描缓存（M2, T8 iter1: 基线 S 管线 70.9% bound——原实现每行 4 次 GetValue 扫描
+        // ② idx 单次扫描缓存（基线 S 管线 70.9% bound——原实现每行 4 次 GetValue 扫描
         //    (feat gather/置零/xyz gather/Sub 各一遍), 改为单遍扫描入栈缓存, 后续循环零 GetValue 复用）
         int32_t jCache[TILE_ROWS_CACHE];
         for (uint32_t k = 0; k < rows; ++k) {
@@ -147,7 +149,7 @@ template <bool WITH_XYZ> class GroupingKernel {
         featUb = featQue_.DeQue<float>();
 
         // ④ 无效行 V 置零 +（with_xyz）xyz gather + 相对坐标（合并循环; 分支置零 ≡ mask 乘语义,
-        //    纠正 sign(idx+1) 对 idx<=-2 反号缺陷; count=AlignUp(c,8)/8 >=8 满足 OD-34）
+        //    纠正 sign(idx+1) 对 idx<=-2 反号缺陷; count=AlignUp(c,8)/8 >=8）
         LocalTensor<float> gxyzUb;
         if (WITH_XYZ) {
             auto xyzUb = xyzQue_.AllocTensor<float>();
@@ -165,7 +167,7 @@ template <bool WITH_XYZ> class GroupingKernel {
                 int32_t j = jCache[k];
                 if (j >= 0 && j < static_cast<int32_t>(nTotal_)) {
                     Sub(gxyzUb[static_cast<uint64_t>(k) * XYZ_UB_ROW], xyzUb[static_cast<uint64_t>(k) * XYZ_UB_ROW],
-                        bcastUb_, XYZ_UB_ROW); // count=8>=8（OD-34）; lane3-7 无效不写出
+                        bcastUb_, XYZ_UB_ROW); // count=8>=8; lane3-7 无效不写出
                 } else {
                     Duplicate(gxyzUb[static_cast<uint64_t>(k) * XYZ_UB_ROW], 0.0f, XYZ_UB_ROW); // 坐标段 mask 置零
                     Duplicate(featUb[static_cast<uint64_t>(k) * cAlign_], 0.0f, cAlign_);       // 特征段 mask 置零
@@ -183,10 +185,10 @@ template <bool WITH_XYZ> class GroupingKernel {
             }
         }
 
-        PipeBarrier<PIPE_ALL>(); // V（无效行置零/相对坐标）→ MTE3 写回; 兼兜纯搬运段 MTE2→MTE3（OD-23）
+        PipeBarrier<PIPE_ALL>(); // V（无效行置零/相对坐标）→ MTE3 写回; 兼兜纯搬运段 MTE2→MTE3
 
-        // ⑤ 写回（MTE3, 3 参 UB→GM; iter1 M1 收敛版: 2D 块化仅在 MTE3 UB 侧 stride 32B 对齐安全域启用
-        //    （ Fault#2 实测: 12B/20B 字节步长数据错位）; 坐标段 UB 槽 32B stride vs 12B blockLen 无法 2D → per-row;
+        // ⑤ 写回（MTE3, 3 参 UB→GM; 2D 块化仅在 MTE3 UB 侧 stride 32B 对齐安全域启用
+        //    （实测: 12B/20B 字节步长数据错位）; 坐标段 UB 槽 32B stride vs 12B blockLen 无法 2D → per-row;
         //    bench 3 组 shape c=32/64/80 全命中 feat 2D 路径, MTE3 事务 feat 段 1/行→1/tile）
         uint64_t r0 = mi * nsample_ + row0;
         if (WITH_XYZ) {
@@ -219,7 +221,7 @@ template <bool WITH_XYZ> class GroupingKernel {
             }
         }
 
-        PipeBarrier<PIPE_ALL>(); // MTE3 读完成后方可释放槽位（防双缓冲槽复用竞态, OD-23）
+        PipeBarrier<PIPE_ALL>(); // MTE3 读完成后方可释放槽位（防双缓冲槽复用竞态）
         featQue_.FreeTensor(featUb);
         if (WITH_XYZ) {
             gxyzQue_.FreeTensor(gxyzUb);

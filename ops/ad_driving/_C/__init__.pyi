@@ -233,6 +233,7 @@ __all__ = [
     "npu_kinectics",
     "npu_l2_distance",
     "npu_grouping",
+    "npu_grouping_grad",
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
     "npu_in_group_inds",

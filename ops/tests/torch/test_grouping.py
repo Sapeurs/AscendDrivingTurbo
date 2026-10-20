@@ -12,48 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""grouping NPU kernel 精度测试（T6 交付: 内嵌 T5 冻结 golden 对拍, ≥7 用例 NPU 实跑）。
+"""grouping NPU kernel 精度测试（内嵌 golden 对拍, ≥7 用例 NPU 实跑）。
 
-对拍契约（card T6 + T1 operator_spec.yaml + T2 design_plan §e/§g + T5 冻结锚点）:
-  - 参考实现 = T5 冻结 golden grouping_golden, 已内嵌于本文件
-    （原 tests/torch/golden_grouping.py 合并交付, 单文件自包含, 零外部 golden 副本）;
+对拍契约:
+  - 参考实现 = golden grouping_golden, 已内嵌于本文件
+    （单文件自包含, 零外部 golden 副本）;
     其函数源码 md5 由 test_golden_fingerprint_frozen 每轮机械哨兵校验
     （指纹漂移 = 本轮对比无效）;
-    golden 强制 CPU 张量确定性执行（OD-2/OD-5）, 禁被测路径反推期望值（OD-19）,
+    golden 强制 CPU 张量确定性执行, 禁被测路径反推期望值,
     手工推导已知解字面量锚点保留于 test_golden_known_answers。
-  - golden 公式（语义真源 T1 operator_spec.yaml; 上游 master @1342eda3
-    Pointcept libs/pointops functions/grouping.py:36-60）:
+  - golden 公式（语义真源 = 参考实现）:
       j = idx[mi, si]
       grouped_feat[mi, si, :] = feat[j, :]                  (j 有效: 0 <= j < n)
                               = 0                           (j 无效: j < 0 或 j >= n;
-                                                             R2 裁决静默置零, 对齐 NPU kernel)
+                                                             静默置零, 对齐 NPU kernel)
       with_xyz=True:
         grouped_xyz[mi, si, :] = (xyz[j, :] - new_xyz[mi, :]) * mask    (方向 = 邻居 − 中心)
         mask = 1.0 if j 有效 else 0.0
         输出 = cat((grouped_xyz, grouped_feat), dim=-1)  → (m, nsample, 3+c)，坐标前特征后
       with_xyz=False:
         输出 = grouped_feat                               → (m, nsample, c)
-    载体 = torch gather + 显式 valid mask（(idx>=0)&(idx<n)）, 等价复现上游复合层
-    "补零行 + torch 负索引 + sign(idx+1) einsum" 技巧而非逐行复刻（T5 golden_design.md
-    等价性论证; T5 交付时已与上游复合载体在合法定义域 {idx>=0}∪{idx=-1} 逐位相等交叉核对）。
+    载体 = torch gather + 显式 valid mask（(idx>=0)&(idx<n)）, 等价复现参考复合载体
+    "补零行 + torch 负索引 + sign(idx+1) einsum" 技巧而非逐行复刻（等价性论证;
+    已在合法定义域 {idx>=0}∪{idx=-1} 逐位相等交叉核对）。
   - 本算子 idx 为输入、无 tie-break 歧义 → 全部逐元素确定型比对
-    （禁以任何"顺序差异"理由放宽判据, card OD-5）。
+    （禁以任何"顺序差异"理由放宽判据）。
   - 无效 idx（j<0 ∨ j>=n）双侧防御置零（R2 裁决口径）; 相对坐标方向 = 邻居 − 中心;
     通道序 = 坐标前(3) 特征后(c)。
-  - 容差（OD-11: gather 为精确搬运, 取紧容差; 非零即查非精确搬运路径, 禁放宽）:
+  - 容差（gather 为精确搬运, 取紧容差; 非零即查非精确搬运路径, 禁放宽）:
     rtol=1e-6 / atol=1e-7; 逐用例打印 max_abs_err/max_rel_err/bitwise_equal 供精度报告。
-  - 检出力（OD-11）: feat 用非平凡随机值; 无效 idx 用例零块位置精确断言
+  - 检出力: feat 用非平凡随机值; 无效 idx 用例零块位置精确断言
     （invalid 槽位全零 + valid 槽位非零）+ 全零巧合防护（输出绝对和 > 0）。
 
-基类说明: 本环境离线缺 expecttest（torch_npu.testing.testcase 基类硬依赖, OD-31 垫片
-前置条件不成立——testcase.py:23/54 真实符号引用），故用 stdlib unittest.TestCase;
+基类说明: 本环境离线缺 expecttest（torch_npu.testing.testcase 基类硬依赖,
+前置条件不成立——testcase.py 真实符号引用），故用 stdlib unittest.TestCase;
 pytest 8.3.2 原生收集, 标准断言外零 expecttest 专有 API（grep assertExpected = 0）。
 
-运行（OD-3/OD-35③: /tmp 中立 cwd + PYTHONPATH 仅含仓根, NPU 实跑收尾 OD-20）:
-  cd /tmp/opencode
+运行（中立 cwd + PYTHONPATH 仅含仓根, NPU 实跑收尾）:
+  cd <中立临时目录>
   export ASCEND_CUSTOM_OPP_PATH=<仓根>/ad_driving/packages/vendors/customize
-  PYTHONPATH=<仓根> /usr/local/python3.12.13/bin/python3 -m pytest \
-      <仓根>/tests/torch/test_grouping.py -v -s
+  PYTHONPATH=<仓根> python3 -m pytest \
+      tests/torch/test_grouping.py -v -s
 """
 import hashlib
 import inspect
@@ -67,24 +66,24 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import ad_driving  # noqa: E402,F401  # PYTHONPATH=<仓根>（OD-3 中立 cwd）, 包初始化 _set_env
-from ad_driving.ops import grouping as grouping_op  # noqa: E402  # kernel 入口（T4 冒烟姿势）
+import ad_driving  # noqa: E402,F401  # PYTHONPATH=<仓根>（中立 cwd）, 包初始化 _set_env
+from ad_driving.ops import grouping as grouping_op  # noqa: E402  # kernel 入口
 
 RTOL = 1e-6
 ATOL = 1e-7
-GOLDEN_MD5_FROZEN = "94b541a0f9f30d80f8bdcd33ca0b5283"  # T5 交付指纹（内嵌 grouping_golden 函数源码冻结锚点）
+GOLDEN_MD5_FROZEN = "ebab4eff618eb5fd52826b3c8f2a7d42"  # 内嵌 grouping_golden 函数源码指纹锚点
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# T5 冻结 golden 参考实现（原 tests/torch/golden_grouping.py 合并内嵌）。
-# ⛔ OD-2/OD-5: 计算本体强制 CPU 张量确定性执行（bwd scatter-add 在 NPU 上原子
+# golden 参考实现（合并内嵌）。
+# ⛔ 计算本体强制 CPU 张量确定性执行（bwd scatter-add 在 NPU 上原子
 # 非确定, 参考路径禁 NPU）; 输入任意设备自动迁移 CPU, 返回 CPU 张量。
-# 无随机性（纯 gather/减法/mask/cat）, 置信度高——语义逐条锚定 T1 operator_spec.yaml
-# 并与上游源码逐行核验一致, 4 组手工推导已知解自测全过（test_golden_known_answers）。
+# 无随机性（纯 gather/减法/mask/cat）, 置信度高——语义逐条锚定参考实现,
+# 4 组手工推导已知解自测全过（test_golden_known_answers）。
 # ─────────────────────────────────────────────────────────────────────────
 
 def grouping_golden(idx, feat, xyz=None, new_xyz=None, with_xyz=False):
-    """grouping 冻结 golden 参考实现（CPU 确定性, OD-2/OD-5）。
+    """grouping golden 参考实现（CPU 确定性）。
 
     Args:
         idx: (m, nsample) 整型张量（int32/int64）, 邻居索引; 哨兵 -1 = 无效邻居;
@@ -97,7 +96,7 @@ def grouping_golden(idx, feat, xyz=None, new_xyz=None, with_xyz=False):
     Returns:
         CPU 张量: (m, nsample, c) 或 with_xyz=True 时 (m, nsample, 3+c), 连续, dtype=feat.dtype。
     """
-    # ⛔ OD-2/OD-5: 参考实现强制 CPU 张量——任意设备输入统一迁移 CPU, 计算确定性
+    # ⛔ 参考实现强制 CPU 张量——任意设备输入统一迁移 CPU, 计算确定性
     idx_c = idx.detach().to(device="cpu")
     feat_c = feat.detach().to(device="cpu")
     if idx_c.dtype.is_floating_point or idx_c.dtype == torch.bool:
@@ -127,23 +126,23 @@ def grouping_golden(idx, feat, xyz=None, new_xyz=None, with_xyz=False):
     if tuple(xyz_c.shape) != (n, 3):
         raise ValueError(f"xyz 须为 ({n}, 3), 实际 shape={tuple(xyz_c.shape)}")
     if new_xyz is None:
-        new_xyz_c = xyz_c  # 自分组（上游 functions/grouping.py:37-38）
+        new_xyz_c = xyz_c  # 自分组回退
     else:
         new_xyz_c = new_xyz.detach().to(device="cpu")
         if tuple(new_xyz_c.shape) != (m, 3):
             raise ValueError(f"new_xyz 须为 ({m}, 3), 实际 shape={tuple(new_xyz_c.shape)}")
 
-    # 相对坐标方向 = 邻居 − 中心（上游 :50-54; 方向符号陷阱, 禁中心 − 邻居）
+    # 相对坐标方向 = 邻居 − 中心（方向符号陷阱, 禁中心 − 邻居）
     grouped_xyz = xyz_c[safe_idx.reshape(-1), :].reshape(m, nsample, 3) - new_xyz_c.unsqueeze(1)
-    # mask: 合法定义域内 ≡ sign(idx+1)（上游 :49）; 此处以 valid 分支实现,
-    # 同时纠正 sign 对 idx<=-2 的反号缺陷并覆盖 idx>=n 防御（T1 migration_notes）
+    # mask: 合法定义域内 ≡ sign(idx+1); 此处以 valid 分支实现,
+    # 同时纠正 sign 对 idx<=-2 的反号缺陷并覆盖 idx>=n 防御
     grouped_xyz = grouped_xyz * valid.unsqueeze(-1).to(grouped_xyz.dtype)
-    # 通道序 = 坐标前(3) 特征后(c)（上游 :58; 下游 v2m1:149 切片实证）
+    # 通道序 = 坐标前(3) 特征后(c)
     return torch.cat((grouped_xyz, grouped_feat), dim=-1)
 
 
 def _make_idx(seed, m, nsample, n, mode="mixed"):
-    """固定种子 idx 构造（CPU, OD-20 参数化, 跨运行确定）。
+    """固定种子 idx 构造（CPU, 参数化, 跨运行确定）。
 
     mode: clean=全合法 | sentinel=含 -1 哨兵 | mixed=含 -1/越界/防御域/重复混合
     """
@@ -163,7 +162,7 @@ def _make_idx(seed, m, nsample, n, mode="mixed"):
 
 
 class TestGroupingAccuracy(unittest.TestCase):
-    """card 用例 ①-⑦（G2: def test_ >= 7）+ G4 golden 冻结指纹哨兵。"""
+    """用例 ①-⑦ + golden 源码指纹哨兵。"""
 
     seed = 1024
 
@@ -181,7 +180,7 @@ class TestGroupingAccuracy(unittest.TestCase):
             with_xyz)
 
     def _check(self, name, idx, feat, xyz=None, new_xyz=None, with_xyz=False):
-        """NPU kernel vs 冻结 golden 逐元素确定型比对（报告 [METRIC] 数据源）。"""
+        """NPU kernel vs golden 逐元素确定型比对（报告 [METRIC] 数据源）。"""
         out = self._run_kernel(idx, feat, xyz, new_xyz, with_xyz).cpu()
         expect = grouping_golden(idx, feat, xyz, new_xyz, with_xyz)
         self.assertEqual(tuple(out.shape), tuple(expect.shape), f"{name}: shape")
@@ -202,7 +201,7 @@ class TestGroupingAccuracy(unittest.TestCase):
               f"bitwise_equal={bitwise}")
         self.assertTrue(bool(torch.allclose(out, expect, rtol=RTOL, atol=ATOL)),
                         f"{name}: value mismatch beyond rtol={RTOL}/atol={ATOL}")
-        # OD-11 全零巧合防护（非平凡随机 feat 下输出绝对和必非零）
+        # 全零巧合防护（非平凡随机 feat 下输出绝对和必非零）
         self.assertGreater(float(out.abs().sum()), 0.0, f"{name}: all-zero output")
         if n_invalid:
             rows = out.view(idx.shape[0], idx.shape[1], -1)
@@ -217,15 +216,15 @@ class TestGroupingAccuracy(unittest.TestCase):
     # ---------- 用例 ----------
 
     def test_golden_fingerprint_frozen(self):
-        # G4 冻结锚点哨兵（每轮回归前校验内嵌 golden 函数源码指纹, 指纹漂移=本轮对比无效）
+        # 指纹哨兵（每轮回归前校验内嵌 golden 函数源码指纹, 指纹漂移=本轮对比无效）
         source = inspect.getsource(grouping_golden)
         digest = hashlib.md5(source.encode("utf-8")).hexdigest()
         self.assertEqual(digest, GOLDEN_MD5_FROZEN,
                          f"golden fingerprint drifted: {digest}")
-        print(f"[METRIC] case=golden_fingerprint md5={digest} (frozen anchor OK)")
+        print(f"[METRIC] case=golden_fingerprint md5={digest} (fingerprint OK)")
 
     def test_golden_known_answers(self):
-        # OD-19: golden 本体已知解自测（期望值全部手工独立推导, 字面量嵌入, 禁被测实现反推）
+        # golden 本体已知解自测（期望值全部手工独立推导, 字面量嵌入, 禁被测实现反推）
         # H1: idx=-1 哨兵 + with_xyz=True（方向/掩码/通道序/置零四合一手工数值推导）:
         #     行0中心(10,20,30): j=1→xyz[1]-c=(-9,-19,-29),feat=(3,4); j=-1→全零;
         #     j=0→(0-10,0-20,0-30)=(-10,-20,-30),feat=(1,2)。
@@ -279,7 +278,7 @@ class TestGroupingAccuracy(unittest.TestCase):
         self._check("basic_gather_clean", idx, feat)
 
     def test_invalid_idx_minus1_zero_fill(self):
-        # ② 无效 idx=-1 零填充（with_xyz=False; 零块恰落 -1 槽位, OD-11 检出力锚定）
+        # ② 无效 idx=-1 零填充（with_xyz=False; 零块恰落 -1 槽位, 检出力锚定）
         g = torch.Generator().manual_seed(13)
         feat = torch.randn(10, 7, generator=g).contiguous()
         idx = _make_idx(3, 3, 6, 10, "sentinel")
@@ -291,7 +290,7 @@ class TestGroupingAccuracy(unittest.TestCase):
                         "valid slots must stay non-zero (zero-block placement precise)")
 
     def test_out_of_range_idx_ge_n_silent_zero(self):
-        # ③ idx>=n 越界防御置零 + idx<=-2 防御域（T2 §g R2 裁决: 静默置零安全超集,
+        # ③ idx>=n 越界防御置零 + idx<=-2 防御域（静默置零安全超集,
         #    不报错、不越界读; with_xyz 双载体核对坐标段/特征段同时置零）
         feat = torch.randn(8, 3, generator=torch.Generator().manual_seed(14)).contiguous()
         xyz = torch.randn(8, 3, generator=torch.Generator().manual_seed(15)).contiguous()
@@ -311,7 +310,7 @@ class TestGroupingAccuracy(unittest.TestCase):
         new_xyz = torch.tensor([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
         idx = torch.tensor([[0, 1, 2, 3], [3, -1, 1, 0]], dtype=torch.int64)
         out = self._check("direction_mask_with_xyz", idx, feat, xyz, new_xyz, with_xyz=True)
-        # 方向字面量（OD-19 手工独立推导）: xyz[0]-center(1,1,1) = (-1,-1,-1); 写反则符号翻转必炸
+        # 方向字面量（手工独立推导）: xyz[0]-center(1,1,1) = (-1,-1,-1); 写反则符号翻转必炸
         self.assertTrue(torch.equal(out[0, 0, :3], torch.tensor([-1.0, -1.0, -1.0])),
                         f"direction must be neighbor-center, got {out[0, 0, :3]}")
         # 通道序: 特征段 == feat[idx]（坐标前 3 通道、特征后 c 通道）

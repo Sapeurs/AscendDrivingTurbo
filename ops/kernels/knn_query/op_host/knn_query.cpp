@@ -2,7 +2,7 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  *
  * KnnQuery AscendC op_host (Vector/AIV_ONLY).
- * 语义基准: Pointcept pointops knn_query（v1: 哨兵 idx=-1/dist2=1e10）。
+ * 语义基准: 参考实现 knn_query（v1: 哨兵 idx=-1/dist2=1e10）。
  * - v2 扩展（queryandgroup D4）: attr pad_start（optional Bool, 缺省 false=v1 向后兼容）——
  *   true 时未满位 idx padding = 批首全局索引 start（dist2 哨兵 1e10 不变），经 TilingKey 0/1
  *   双实例分发（op_kernel TILING_KEY_IS, grouping 先例）+ tiling.reserve0 传递（原预留字段兑现）
