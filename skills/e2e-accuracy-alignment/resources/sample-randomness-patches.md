@@ -103,19 +103,35 @@ grep -rn "drop_out\|dropout\|attn_drop\|drop_path" --include="*.py" --include="*
 
 > **原理**：GridMask 是数据增强方法，在输入图像上叠加网格遮罩。内部使用随机偏移和角度，NPU 与 GPU 的随机参数不一致 → 输入数据不一致。关闭后消除该随机性；也可用 `GridMaskCPU` 将随机参数生成转 CPU（见 `resources/grid_mask_fix.py`）。
 
-## §6 torch.floor 转CPU — 浮点除法设备差异
+## §6 torch.floor(a / b) 转CPU — 除法是跨平台发散源（必查）
 
-**定位**：所有使用 `torch.floor(a / b)` 的位置（坐标计算 / 体素化 / 量化映射）
+**定位**：所有 `torch.floor(<tensor> / <tensor或参数>)` 位置（坐标计算 / **点云体素化** / BEV 坐标映射 / 量化离散化）。典型如 `torch.floor(points_for_coor / voxel_size[:2])`。
 
-**grep 定位**：`grep -rn "torch.floor(" --include="*.py" <项目根> | grep -v test`
+> ⚠ **关键**：发散源是 **floor 里的除法 `a / b`**，不是 `floor` 本身。浮点除法在 NPU(CANN) 与 GPU(cuDNN/cuBLAS) 上即便 fp32 也可能差到 1e-3 量级（远大于 conv2d 的 ~2e-5 地板），经 `floor` 离散化后**整数量化坐标直接不同** → 体素归属 / 索引错位 → 下游逐层放大。`floor(x)`（无除法）本身确定，无需改；只有含除法的 `floor(a/b)` 必须把**除法**挪到 CPU。
 
-```python
-# === AFTER ===
-torch.floor(a.cpu() / b.cpu()).to(device)
+**grep 定位**（含除法的 floor）：
+```bash
+grep -rn "torch.floor(" --include="*.py" <项目根> | grep -v test | grep "/"
+# 也查 .floor( 与 floor_divide
+grep -rn "\.floor(" --include="*.py" <项目根> | grep -v test | grep "/"
+grep -rn "floor_divide\|torch.div(.*floor" --include="*.py" <项目根> | grep -v test
 ```
-BEFORE: `torch.floor(a / b)`
 
-> **原理**：浮点除法在 NPU 和 GPU 上的运算结果可能有微小差异（浮点精度差异），转 CPU 执行再 `.to(device)` 搬回原设备，消除设备依赖。常见于点云体素化坐标计算、BEV 坐标映射、量化/离散化操作。
+BEFORE → AFTER（把除法整体挪到 CPU，再搬回原设备；标量参数 `.cpu()` no-op 但保持张量一致）：
+```python
+# BEFORE
+torch.floor(points_for_coor / voxel_size[:2])
+torch.floor(coords[:, :2] / stride)
+torch.floor((xyz - offset) / voxel_size)
+
+# AFTER
+torch.floor(points_for_coor.cpu() / voxel_size[:2].cpu()).to(points_for_coor.device)
+torch.floor(coords[:, :2].cpu() / stride.cpu()).to(coords.device)
+torch.floor((xyz - offset).cpu() / voxel_size.cpu()).to(xyz.device)
+```
+> 标量 Python 常量（如 `torch.floor(x / 0.5)` 里 `0.5`）无需 `.cpu()`，只把张量操作数挪 CPU：`torch.floor(x.cpu() / 0.5).to(x.device)`。注意 `voxel_size[:2]` 是切片张量，要 `.cpu()`。若 `b` 是 list/numpy，先 `torch.as_tensor(b)` 或直接 CPU 算。
+
+> **原理**：浮点除法 NPU≠GPU 差异可达 1e-3，远超 conv2d 地板；经 `floor` 离散化把连续差变成整数量化错位 → 体素/索引/BEV 栅格错位 → 下游放大。转 CPU 执行除法再 `.to(device)` 搬回，消除设备依赖。常见于点云体素化（`points_for_coor / voxel_size`）、BEV 坐标映射、量化操作——**这是比 conv2d 地板更"硬"的发散源**，漏掉会让随机性固定看起来"全做了但还对不齐"。
 
 ## §7 new_tensor 广播缺失 — 设备依赖差异
 
@@ -179,7 +195,54 @@ BEFORE: `x.new_tensor([-1.5, -1.5])`
 
 > **原理**：shuffle=False 保证两端按相同顺序加载样本。即使种子相同，数据管线实现差异也可能导致 shuffle 顺序不一致。仅关闭 train 的 shuffle，val/test 保留。
 
-## §V grep 复核（两端跑完各执行）
+## §11b 数据集内部 shuffle / 起始帧随机性（shuffle=False 覆盖不到，必查）
+
+> ⚠ **`train_dataloader shuffle=False` 只控 DataLoader 采样器，不碰数据集类自己在 `__init__` / `*DatasetHook` 里对 clip group 顺序与每 clip 起始帧的随机化**。这是最易漏的盲区：即便两端 seed=1234，seed 后到数据集构造之间模型构建/msprobe/NPU patch 消耗 RNG 不一致 → 两端 RNG 状态不同 → 首步 clip 或起始帧不同 → 前向 cls loss 偏大、反向梯度**近正交**（各张量范数相近但 rel≈100%，远超 fp 噪声的保方向 ~7%；实测 126%）。
+
+**分析 dataloader 代码流程（必做）**：
+1. `grep -rn "class .*Dataset" --include="*.py" <项目根>` 找训练用的数据集类，读 `__init__`：
+   - `np.random.shuffle(<group/snippet/clip_list>)` / `random.shuffle(...)` 打乱 group 顺序
+   - `relative_offset`、`random.randint(`、`np.random.choice(` 设置每 clip 随机起始帧/采样
+2. `grep -rn "DatasetHook\|Shuffle.*Hook" <配置目录> <项目根>` 找 `custom_hooks` 里的 hook，读其 `_after_epoch`/`_before_epoch` 是否调 `dataset.shuffle_groups()` 再 shuffle（epoch0 首步受构造期 shuffle 影响；hook 影响 epoch1+）。
+3. 确认用的是**全局** `np.random`/`random`（受 seed 控制但跨平台 RNG 消耗不等价）还是隔离 RNG。
+
+**修法 — 隔离 seeded RNG**（构造函数 + `shuffle_groups()` 两处都改）：
+
+BEFORE（构造函数，全局 RNG）：
+```python
+        for group_id in self.rank_group_ids:
+            snippet_list = self.grouped_clip_list[group_id]
+            if self.dataset_mode == "train":
+                np.random.shuffle(snippet_list)          # 全局 RNG，跨平台发散
+            for snippet in snippet_list:
+                ...
+                self.relative_offset[snippet] = random.randint(   # 全局 RNG
+                    0, all_frame_num - cur_clip_frame)
+```
+AFTER（隔离 RNG）：
+```python
+        _align_nprng = np.random.RandomState(1234)        # 隔离 seeded RNG
+        _align_rng = random.Random(1234)
+        for group_id in self.rank_group_ids:
+            snippet_list = self.grouped_clip_list[group_id]
+            if self.dataset_mode == "train":
+                _align_nprng.shuffle(snippet_list)        # 跨平台确定
+            for snippet in snippet_list:
+                ...
+                self.relative_offset[snippet] = _align_rng.randint(   # 跨平台确定
+                    0, all_frame_num - cur_clip_frame)
+```
+> `shuffle_groups()` 方法里**同样**新建一份 `_align_nprng`/`_align_rng`（每个调用点新建，保证每 epoch 确定序列 + 跨平台一致）。`np.random.shuffle(x)`→`_align_nprng.shuffle(x)`，`random.randint(a,b)`→`_align_rng.randint(a,b)`。
+
+**验证 — 注入 env-gated 打印**（`__getitem__` 首次调用打印 clip_id + relative_offset）：
+```python
+            index, relative_id, grouped_clip, group_id, is_padding_frame = self.get_group_id(idx)
+            if os.environ.get("ALIGN_PROBE") == "1":
+                print(f"[ALIGN_PROBE] rank={getattr(self,'rank',0)} idx={idx} clip={grouped_clip} rel_id={relative_id} rel_offset={self.relative_offset.get(grouped_clip)}", flush=True)
+```
+两端首步 `ALIGN_PROBE` 的 `clip=` 与 `rel_offset=` 一致才算固定成功。无把握时直接用 §4(a) dump 首步数据法绕过全部 dataset 内部随机。
+
+
 ```bash
 # 1. seed 块已插入
 grep -rn "manual_seed(1234)\|np.random.seed(1234)\|random.seed(1234)" <训练入口文件>
@@ -198,10 +261,11 @@ grep -rn "drop_out=0.0\|dropout=0.0\|attn_drop=0.0\|drop_path=0" <项目根> --i
 # 4. grid_mask 已关闭
 grep -rn "use_grid_mask=False\|use_grid_mask.*False" <项目根> --include="*.py" --include="*.yaml"
 
-# 5. torch.floor 已 cpu 化
+# 5. torch.floor(含除法) 已 cpu 化（发散源=除法，见 §6）
 grep -rn "torch.floor(.*cpu" <项目根> --include="*.py" | grep -v test
-# 确认无残留的未 cpu 化的 floor
-grep -rn "torch.floor(" <项目根> --include="*.py" | grep -v cpu | grep -v test
+# 确认无残留的含除法但未 cpu 化的 floor（漏掉的就是发散源）
+grep -rn "torch.floor(" <项目根> --include="*.py" | grep "/" | grep -v cpu | grep -v test
+grep -rn "\.floor(" <项目根> --include="*.py" | grep "/" | grep -v cpu | grep -v test
 
 # 6. new_tensor 已 expand_as
 grep -rn "new_tensor(.*expand_as" <项目根> --include="*.py" | grep -v test
@@ -217,6 +281,14 @@ grep -rn "workers_per_gpu=0\|workers_per_gpu.*0" <项目根> --include="*.py" --
 
 # 10. shuffle 已关闭（仅 train）
 grep -rn "shuffle=False\|shuffle.*False" <项目根> --include="*.py" --include="*.yaml"
+
+# 10b. 数据集内部 shuffle / 起始帧随机性已隔离（shuffle=False 覆盖不到的盲区，见 §11b）
+# 找数据集类 __init__ / hook 里的全局 np.random.shuffle / random.randint（relative_offset）
+grep -rn "np.random.shuffle\|random.shuffle" <项目根> --include="*.py" | grep -iv "test\|__pycache__"
+grep -rn "relative_offset.*randint\|random.randint" <项目根>/qcraft/datasets --include="*.py" | grep -iv test
+grep -rn "DatasetHook\|shuffle_groups\|ShufflePerception" <项目根> --include="*.py" --include="*.yaml" | grep -iv test
+# 确认已改成隔离 RNG（_align_nprng / _align_rng），无残留全局 np.random.shuffle 在数据集类
+grep -rn "_align_nprng\|_align_rng" <项目根>/qcraft/datasets --include="*.py"
 
 # 11. FocalLoss gamma 已设为0
 grep -rn "gamma=0.0\|gamma=0," <项目根> --include="*.py" --include="*.yaml"

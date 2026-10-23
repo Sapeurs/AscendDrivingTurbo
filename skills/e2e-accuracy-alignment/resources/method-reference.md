@@ -50,7 +50,7 @@ python3 <用户提供的启动入口> --config <用户提供的 config> \
 ### 配置 find/replace
 7. **训练配置**：`max_epochs→1`（首步对齐时）；`log_interval→1`；`load_from 两端设为同一 checkpoint（路径由用户提供）`。
 8. **模型配置 `load_from`**：两端设为同一 checkpoint（用户提供）。
-9. **数据管线配置**：`rand_mask True→False`；`samples_per_gpu→1`；`workers_per_gpu→0`；train sampler `shuffle True→False`。
+9. **数据管线配置**：`rand_mask True→False`；`samples_per_gpu→1`；`workers_per_gpu→0`；train sampler `shuffle True→False`。**⚠ `shuffle=False` 只控 DataLoader 采样器，不覆盖数据集类 `__init__`/`*DatasetHook` 内部对 clip group 顺序的 `np.random.shuffle` 与每 clip 起始帧 `relative_offset=random.randint(...)`**——必须单独分析 dataloader 代码流程并用隔离 seeded RNG（`np.random.RandomState(1234)`/`random.Random(1234)`）固定，否则两端首步 clip/起始帧不同 → 梯度近正交发散（实测 126%）。详见 SKILL §1.8 / §2.9b 与 `sample-randomness-patches.md` §11b。无把握时用 dump 首步数据法绕过。
 10. **Loss 参数**：所有 `gamma→0.0`（关闭 FocalLoss 随机性）；`SmoothL1Loss beta→10000.0`；`drop_out→0.0`；`dropout→0.0`。
 11. **Dropout 参数**（所有模型配置）：`drop_out→0.0`；`attn_drop→0.0`。
 12. **GridMask**：`use_grid_mask True→False`。
