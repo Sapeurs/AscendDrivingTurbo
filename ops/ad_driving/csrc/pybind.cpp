@@ -60,6 +60,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("offset"), py::arg("new_offset"), py::arg("nsample"), py::arg("pad_start") = false);
     // npu_knn_query_and_group（单 OpDef 融合 KNN+分组）
     m.def("npu_knn_query_and_group", &npu_knn_query_and_group, "npu_knn_query_and_group NPU version");
+    // npu_query_and_group_forward（单 OpDef 融合 KNN+分组+相对坐标, queryandgroup 主路径; xyz_plane 双布局 H1）
+    m.def("npu_query_and_group_forward", &npu_query_and_group_forward, "npu_query_and_group_forward NPU version");
     m.def("npu_collision_segment", &npu_collision_segment, "collision_segment NPU version");
     // npu_l2_distance
     m.def("npu_l2_distance", &npu_l2_distance);

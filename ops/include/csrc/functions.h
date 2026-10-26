@@ -138,4 +138,8 @@ at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &i
 // knn_query_and_group（单 OpDef 融合 KNN+分组; xyz/new_xyz 为 (3,n)/(3,m) 转置布局, python 侧 t().contiguous()）
 std::tuple<at::Tensor, at::Tensor> npu_knn_query_and_group(const at::Tensor &feat, const at::Tensor &xyz,
     const at::Tensor &new_xyz, const at::Tensor &offset, const at::Tensor &new_offset, int64_t nsample, bool with_xyz);
+// query_and_group（单 OpDef 融合 KNN+分组+相对坐标; v2 padding=批首 start; xyz_plane: true=(3,n) 分量平面, false=(n,3) 行主; H1 双布局）
+std::tuple<at::Tensor, c10::optional<at::Tensor>> npu_query_and_group_forward(int64_t nsample,
+    const at::Tensor &xyz, const at::Tensor &new_xyz, const at::Tensor &feat, const at::Tensor &offset,
+    const at::Tensor &new_offset, bool with_xyz, bool return_idx, bool xyz_plane);
 #endif // CSRC_FUNCTIONS_H_
