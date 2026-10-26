@@ -13,16 +13,30 @@ FP16_RTOL = 0.02
 FP16_ATOL = 0.01
 
 TEST_SHAPES = [
-    (2, 2),
-    (3, 3),
-    (4, 4),
-    (5, 5),
-    (8, 8),
-    (16, 16),
-    (32, 32),
-    (4, 3, 3),
-    (8, 4, 4),
-    (2, 3, 4, 4),
+    # --- 单矩阵：覆盖 2x2/3x3 快速路径 → Gauss-Jordan 路径 ---
+    (2, 2),              # 2x2 硬编码快速路径
+    (3, 3),              # 3x3 硬编码快速路径
+    (4, 4),              # 大矩阵路径起点（N=4 边界）
+    (8, 8),              # 中等 N Gauss-Jordan
+    (32, 32),            # 大 N Gauss-Jordan
+
+    # --- 小 batch：batch 调度 + kernel 路径覆盖 ---
+    (1, 4, 4),           # batch=1 边界
+    (4, 3, 3),           # 小 batch + 小矩阵路径
+    (8, 4, 4),           # 小 batch + 大矩阵路径
+
+    # --- 大 batch 小 N：UB 多轮循环 ---
+    (10240, 2, 2),       # 大 batch + 小矩阵
+    (10240, 4, 4),       # UB 修复回归点
+
+    # --- 大 batch 大 N：性能极限 ---
+    (10, 32, 32),        # 中 batch + 大 N
+    (1024, 64, 64),      # 大 batch + 大 N
+
+    # --- 高维：维度展平 ---
+    (2, 3, 4, 4),           # 4D
+    (1024, 4, 4, 5, 5),    # 5D 大 batch
+    (1280, 3, 3, 4, 6, 6), # 6D 大 batch
 ]
 
 
@@ -43,6 +57,11 @@ class TestCloudSolveInv(TestCase):
     def generate_invertible_matrix(shape, dtype):
         # 对角占优保证可逆
         n = shape[-1]
+        if len(shape) < 2 or shape[-2] != n:
+            raise ValueError(
+                f"矩阵求逆要求最后两维相等（方阵），got shape={shape} "
+                f"(last two dims: {shape[-2]}x{shape[-1]})"
+            )
         x = torch.rand(shape, dtype=torch.float32) * 0.5
         x = x + torch.eye(n) * (n + 8)
         return x.to(dtype)
@@ -69,6 +88,11 @@ class TestCloudSolveInv(TestCase):
                                     atol=FP32_ATOL)
         self.assertTrue(passed, f"shape={tuple(actual.shape)}, dtype={dtype}: result mismatch.")
 
+    @staticmethod
+    def print_shape_result(test_name, shape, dtype, actual, expected):
+        max_diff = (actual.to(torch.float32) - expected.to(torch.float32)).abs().max().item()
+        print(f"[{test_name}] shape={shape}, dtype={dtype}: PASS (max_abs_diff={max_diff:.6e})")
+
     def test_cloud_solve_inv_fp32(self):
         for shape in self.shapes:
             x = self.generate_invertible_matrix(shape, torch.float32)
@@ -76,10 +100,12 @@ class TestCloudSolveInv(TestCase):
             y = ad_driving.cloud_solve_inv(x.npu())
             self.assertEqual(y.shape, x.shape)
             self.assertEqual(y.dtype, torch.float32)
-            self.check_rtol_equal(y.detach().cpu(), golden, torch.float32)
+            y_cpu = y.detach().cpu()
+            self.check_rtol_equal(y_cpu, golden, torch.float32)
+            self.print_shape_result("test_cloud_solve_inv_fp32", shape, torch.float32, y_cpu, golden)
             # x @ y ≈ I
             eye = torch.eye(shape[-1], dtype=torch.float32)
-            product = torch.matmul(x, y.detach().cpu().to(torch.float32))
+            product = torch.matmul(x, y_cpu.to(torch.float32))
             self.check_rtol_equal(product, eye, torch.float32)
 
     def test_cloud_solve_inv_fp16(self):
@@ -89,7 +115,9 @@ class TestCloudSolveInv(TestCase):
             y = ad_driving.cloud_solve_inv(x.npu())
             self.assertEqual(y.shape, x.shape)
             self.assertEqual(y.dtype, torch.float16)
-            self.check_rtol_equal(y.detach().cpu(), golden, torch.float16)
+            y_cpu = y.detach().cpu()
+            self.check_rtol_equal(y_cpu, golden, torch.float16)
+            self.print_shape_result("test_cloud_solve_inv_fp16", shape, torch.float16, y_cpu, golden)
 
     def test_cloud_solve_inv_grad(self):
         for shape in self.shapes:
@@ -101,7 +129,9 @@ class TestCloudSolveInv(TestCase):
             grad_x = CloudSolveInv.backward(self.MockCtx((y.npu(),)), grad_out.npu())
 
             self.assertEqual(grad_x.shape, x.shape)
-            self.check_rtol_equal(grad_x.detach().cpu(), golden_grad, torch.float32)
+            grad_x_cpu = grad_x.detach().cpu()
+            self.check_rtol_equal(grad_x_cpu, golden_grad, torch.float32)
+            self.print_shape_result("test_cloud_solve_inv_grad", shape, torch.float32, grad_x_cpu, golden_grad)
 
 
 if __name__ == "__main__":

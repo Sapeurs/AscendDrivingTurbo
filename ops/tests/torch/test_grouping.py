@@ -67,7 +67,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import ad_driving  # noqa: E402,F401  # PYTHONPATH=<仓根>（中立 cwd）, 包初始化 _set_env
-from ad_driving.ops import grouping as grouping_op  # noqa: E402  # kernel 入口
+from ad_driving import grouping as grouping_op  # noqa: E402  # kernel 入口
 
 RTOL = 1e-6
 ATOL = 1e-7
