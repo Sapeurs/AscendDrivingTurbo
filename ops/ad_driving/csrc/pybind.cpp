@@ -58,6 +58,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_knn_query: pad_start defaults to false for v1 backward compatibility (v2 padding = batch start index, queryandgroup D4)
     m.def("npu_knn_query", &npu_knn_query, "npu_knn_query NPU version", py::arg("xyz"), py::arg("new_xyz"),
         py::arg("offset"), py::arg("new_offset"), py::arg("nsample"), py::arg("pad_start") = false);
+    // npu_knn_query_and_group（单 OpDef 融合 KNN+分组）
+    m.def("npu_knn_query_and_group", &npu_knn_query_and_group, "npu_knn_query_and_group NPU version");
     m.def("npu_collision_segment", &npu_collision_segment, "collision_segment NPU version");
     // npu_l2_distance
     m.def("npu_l2_distance", &npu_l2_distance);

@@ -10,6 +10,7 @@ from .cloud_solve_inv import cloud_solve_inv  # noqa: F401
 from .bev_pool_v3 import bev_pool_v3  # noqa: F401
 from .collision_segment import collision_segment, collision_segment_lane, collision_segment_occ # noqa: F401
 from .grouping import grouping  # noqa: F401
+from .knn_query_and_group import knn_query_and_group  # noqa: F401  (单 OpDef 融合 KNN+分组复合封装)
 from .queryandgroup import queryandgroup  # noqa: F401
 from .fake_tensor_quant import npu_fake_tensor_quant, npu_fake_tensor_quant_inplace, npu_fake_tensor_quant_with_axis  # noqa: F401
 
