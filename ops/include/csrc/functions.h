@@ -115,6 +115,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_dot_prod_with_idx
     const at::Tensor &grad_out, const at::Tensor &q, const at::Tensor &index_q_offsets, int64_t n_max,
     const at::Tensor &k, const at::Tensor &index_k, const at::Tensor &table_q, const at::Tensor &table_k,
     const at::Tensor &rel_idx);
+// attention_step1_v2: q·k 段定位点积注意力权重（参考实现同构；fwd/bwd 成对）
+// 实参序约定见 ad_driving/csrc/AttentionStep1V2.cpp；n_max ≤1024 校验 + hdim∈{16,32} 报错路径
+// 在桥接层抛显式异常（双道报错之首道）
+at::Tensor npu_attention_step1_v2(const at::Tensor &q, const at::Tensor &k, const at::Tensor &index1,
+    const at::Tensor &index0_offsets, int64_t n_max);
+
+std::tuple<at::Tensor, at::Tensor> npu_attention_step1_v2_backward(const at::Tensor &grad_out,
+    const at::Tensor &index1, const at::Tensor &index0_offsets, const at::Tensor &q, const at::Tensor &k,
+    int64_t n_max);
 
 at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
 at::Tensor npu_interpolation_backward(const at::Tensor &grad_out, const at::Tensor &idx, const at::Tensor &weight,
