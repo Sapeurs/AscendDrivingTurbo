@@ -36,4 +36,5 @@ _make_module_callable(_knn_query_mod, knn_query_fn)
 from .dot_prod_with_idx_v3 import dot_prod_with_idx_v3 as dot_prod_with_idx_v3_fn  # noqa: F401
 from . import dot_prod_with_idx_v3 as _dot_prod_with_idx_v3_mod
 _make_module_callable(_dot_prod_with_idx_v3_mod, dot_prod_with_idx_v3_fn)
+from .attention_step2 import attention_step2  # noqa: F401
 from .attention_step1_v2 import attention_step1_v2  # noqa: F401
