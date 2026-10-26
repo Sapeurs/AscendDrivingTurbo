@@ -44,7 +44,7 @@ at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10
                 xyzIn.value().size(1) == GROUPING_COORD_DIM,
             "xyz must be contiguous (n, 3) float32 tensor.");
         if (!newXyzIn.has_value()) {
-            newXyzIn = xyzIn; // 缺省回退 xyz（自分组, T1 boundary_conditions）
+            newXyzIn = xyzIn; // 缺省回退 xyz（自分组边界条件）
         } else {
             TORCH_CHECK_NPU(newXyzIn.value());
             TORCH_CHECK(newXyzIn.value().dim() == 2 && newXyzIn.value().size(0) == m &&
@@ -53,7 +53,7 @@ at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10
         }
     }
     auto out = at::zeros({m, nsample, c + (with_xyz ? GROUPING_COORD_DIM : 0)}, feat.options());
-    // OD-15: 实参序 = 输入张量(idx/feat/xyz/new_xyz, 含 optional) → Attr 标量(with_xyz) → 输出张量(grouped_feat)
+    // 实参序 = 输入张量(idx/feat/xyz/new_xyz, 含 optional) → Attr 标量(with_xyz) → 输出张量(grouped_feat)
     EXEC_NPU_CMD(aclnnGrouping, idx, feat, xyzIn, newXyzIn, with_xyz, out);
     return out;
 }

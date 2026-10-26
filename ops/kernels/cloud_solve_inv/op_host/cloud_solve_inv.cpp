@@ -101,7 +101,14 @@ static ge::graphStatus TilingForCloudSolveInv(gert::TilingContext *context) {
         if (ioBytes == 0) {
             ioBytes = MIN_BUFFER_BYTES;
         }
-        perMatBytes = ioBytes * BUFFER_NUM + floatBytes * BUFFER_NUM;
+        perMatBytes = ioBytes * BUFFER_NUM * 2;
+        if (elemBytes != FLOAT_SIZE) {
+            uint32_t calcBytes = (matrixN * strideNVal * FLOAT_SIZE + ALIGN_MASK) & ~ALIGN_MASK;
+            if (calcBytes == 0) {
+                calcBytes = MIN_BUFFER_BYTES;
+            }
+            perMatBytes += calcBytes * 2;
+        }
     }
 
     uint32_t maxBatchByUB = perMatBytes > 0 ? availableUB / perMatBytes : 1;
