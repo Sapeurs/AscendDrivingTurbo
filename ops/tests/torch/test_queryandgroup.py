@@ -12,54 +12,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""queryandgroup NPU 组合层精度测试（E1-E10 用例矩阵 + grad 对拍, T2 design.md §f 边界矩阵口径;
+"""queryandgroup NPU 组合层精度测试（E1-E10 用例矩阵 + grad 对拍, 边界矩阵口径;
 golden 参考实现已并入本文件）。
 
-════ 测试契约 ════（card T3 #10 + T2 design.md §f/D2/D3/D4）:
-  - 参考实现 = 下方 golden 参考实现区段（原 tests/torch/golden_queryandgroup.py T5 冻结基准,
-    已并入本文件; ⛔ OD-19: golden 本体为对拍唯一锚点, 禁被测路径反推期望值）。golden 契约
-    （T5 交付物须满足）:
+════ 测试契约 ════:
+  - 参考实现 = 下方 golden 参考实现区段（已并入本文件;
+    ⛔ golden 本体为对拍唯一锚点, 禁被测路径反推期望值）。golden 契约:
       queryandgroup_golden(nsample, xyz, new_xyz, feat, idx, offset, new_offset,
                            use_xyz=True, return_indx=False)
-      CPU float32 确定性执行（OD-2/OD-5）; knn 三语义显式复刻（OD-5, 禁 torch.cdist/topk
+      CPU float32 确定性执行; knn 三语义显式复刻（禁 torch.cdist/topk
       原生行为）: ① 距离升序 ② tie 严格小于保最小索引 ③ 未满位 padding=批首全局索引 start
       （dist2=1e10, D4）; 输出布局真值 (m, nsample, 3+c | c)（D3, cat 沿 -1）;
       Python 原生 autograd 可反传（D2: golden = 组合原生 autograd 自动产生 grad 参考）。
     原 golden 文件的 md5 动态上报随合并废止; golden 自校验以 test_golden_self_validation 常驻。
   - 布局真值 (m, nsample, 3+c)（D3 裁决, 禁沿源 docstring 误写 (m, c+3, nsample)）。
   - 前向 gather/relpos/cat 为精确搬运与确定型算术 → rtol=1e-6/atol=1e-7 紧容差;
-    idx 逐位对拍（int 恒等, 禁以"顺序差异"放宽, OD-5/OD-11）。
-  - grad 对拍（D2）: allclose + 多次运行峰值误差记录（OD-2 原子累加非确定; grouping 案例
-    T6 实测峰值 ≤5.9e-5 前例, 取 rtol=1e-4/atol=1e-4 + 3 轮峰值打印）。
+    idx 逐位对拍（int 恒等, 禁以"顺序差异"放宽）。
+  - grad 对拍: allclose + 多次运行峰值误差记录（原子累加非确定;
+    实测峰值 ≤5.9e-5 前例, 取 rtol=1e-4/atol=1e-4 + 3 轮峰值打印）。
   - E7（空批, start 可能 = n）声明口径: 不做数值对拍（§f Q2）, 断言不崩溃 + 越界槽行全零
     （forward grouping 防御置零）+ 合法槽非零; E9 nsample=128 冒烟不崩溃（不做数值对拍, §f Q3）。
   - v1 回归: 既有 tests/torch/test_knn_query.py（pad_start=false 路径）保持不动,
     本文件不重复 v1 knn 单算子用例（design §e#10）。
 
-════ golden 参考实现说明 ════（原 golden_queryandgroup.py 模块文档, T5 交付; 冻结基准,
-T6 精度对拍与 T8-T10 优化回归唯一锚点）:
-  算子: queryandgroup（Pointcept libs/pointops2 Python 级五步组合, 语义真源
-  libs/pointops2/functions/pointops.py L964-1001; idx=None 依赖 knnquery,
-  CUDA 语义真源 libs/pointops2/src/knnquery/knnquery_cuda_kernel.cu L24-110）。
+════ golden 参考实现说明 ════（精度对拍与优化回归唯一锚点）:
+  算子: queryandgroup（Python 级五步组合; idx=None 依赖 knn_query,
+  距离比较采用平方距离（无 sqrt 漂移））。
 
   公式（布局真值 D3 = (m, nsample, 3+c); 源 docstring "(m, c+3, nsample)" 为陈旧错写）:
-    new_xyz=None → new_xyz = xyz（源 L980-981, E3 别名）
-    idx=None     → idx, _ = knnquery(nsample, xyz, new_xyz, offset, new_offset)  [源 L982-983]
-    grouped_xyz  = xyz[idx.view(-1).long(), :].view(m, nsample, 3)               [源 L986]
-    grouped_xyz -= new_xyz.unsqueeze(1)     # relpos = 邻居 − 中心                [源 L989]
-    grouped_feat = feat[idx.view(-1).long(), :].view(m, nsample, c)              [源 L990]
-    use_xyz=True  → cat((grouped_xyz, grouped_feat), dim=-1) → (m, nsample, 3+c) [源 L994/996]
-    use_xyz=False → grouped_feat                             → (m, nsample, c)   [源 L999/1001]
-    return_indx=True → (out, idx)                                                [源 L994/999]
+    new_xyz=None → new_xyz = xyz（E3 别名）
+    idx=None     → idx, _ = knn_query(nsample, xyz, new_xyz, offset, new_offset)
+    grouped_xyz  = xyz[idx.view(-1).long(), :].view(m, nsample, 3)
+    grouped_xyz -= new_xyz.unsqueeze(1)     # relpos = 邻居 − 中心
+    grouped_feat = feat[idx.view(-1).long(), :].view(m, nsample, c)
+    use_xyz=True  → cat((grouped_xyz, grouped_feat), dim=-1) → (m, nsample, 3+c)
+    use_xyz=False → grouped_feat                             → (m, nsample, c)
+    return_indx=True → (out, idx)
 
-  KNN 三语义显式复刻（T1 D4 实证; ⛔ OD-5: torch.cdist/topk 原生行为不满足, 须自实现）:
+  KNN 三语义显式复刻（⛔ torch.cdist/topk 原生行为不满足, 须自实现）:
     1. 距离升序: d2 = ((dx*dx + dy*dy) + dz*dz), float32 全程（平方距离比较, 无 sqrt 漂移）;
        输出槽按 d2 升序（heap_sort 复刻）。
-    2. tie→最小索引: 堆插入判定严格小于（d2 < 堆根才入堆, kernel L97）→ 等距点先到先留
+    2. tie→最小索引: 堆插入判定严格小于（d2 < 堆根才入堆）→ 等距点先到先留
        （索引升序遍历 ⇒ 保留最小索引）。
     3. 批首索引 padding: 批内点数 < nsample 时未满槽 = (idx=批首全局索引 start, dist2=1e10),
-       非 -1（kernel L86-91）; padding 槽 d2 最大经升序排尾 ⇒ "padding 槽=后缀"为解析不变式。
-    ⚠️ 等距输出顺序与等距点驱逐归属 = CUDA 非稳定堆逐位复刻: 3000 组随机 tie 实验中
+       非 -1; padding 槽 d2 最大经升序排尾 ⇒ "padding 槽=后缀"为解析不变式。
+    ⚠️ 等距输出顺序与等距点驱逐归属 = 非稳定堆逐位复刻: 3000 组随机 tie 实验中
        216 组堆序 ≠ 稳定排序 (d2,idx) 序（例: 全 tie 三点 k=3 输出 [s1,s2,s0]）;
        200 组压力实验再证等距点被严格更小点驱逐时, 牺牲者是堆根处的等距点而非最大
        索引者（例: d=[5,5,3], k=2 → 堆保 {p1,p2}, 字典序选择保 {p0,p2}）→ golden 采用
@@ -68,70 +65,78 @@ T6 精度对拍与 T8-T10 优化回归唯一锚点）:
        （I2: dist2[slot] == d2[idx[slot]]）; 等距索引归属由堆序列唯一确定。
 
   载体声明:
-    纯 torch CPU 确定性执行（⛔ OD-2/OD-5: 参考路径禁 NPU; golden 区段禁止 import
+    纯 torch CPU 确定性执行（⛔ 参考路径禁 NPU; golden 区段禁止 import
     torch_npu; 输入任意设备自动迁移 CPU, 返回 CPU 张量）。距离矩阵 = torch float32
     逐元素向量化（无跨元素归约, 多线程安全确定）; 堆选择 = 标量精确复刻（固定遍历序
-    [start,end), 纯标量比较, 零并行歧义）→ OD-5 确定性成立。1e10 在 float32 精确可表示
+    [start,end), 纯标量比较, 零并行歧义）→ 确定性成立。1e10 在 float32 精确可表示
     （1e10 = 2^10 × 9765625, 9765625 < 2^24）, 哨兵比较无漂移。
     越界 idx 防御（E7 声明口径）: j<0 或 j≥n 的行置零（NPU grouping 无效 idx 守卫同款
     安全超集; 源该域为 UB）——合法定义域内逐位等于源语义。
     梯度: 组合层原生 autograd（与源同构, 无自定义 backward）, 对 xyz/new_xyz/feat 求导
-    自动可用（T6 grad 对拍参考; E3 别名链两路之和由 autograd 自动合并）。
-    E3 micro-divergence 披露: 源 L979 assert 含 new_xyz.is_contiguous() → new_xyz=None
-    时 AttributeError（L980-981 为死代码; 主调用方 v1m1_origin.py L162 恒传 n_xyz）;
-    golden 按 T2 design.md §d.2 意图语义实现（assert 仅 xyz/feat + 别名退化）。
-    knnquery_golden 返回平方距离 dist2（kernel 级真值）; 源 Python 包装 knnquery 额外
-    sqrt（pointops.py L53）, queryandgroup L983 恒丢弃 → 对 queryandgroup 语义无影响。
+    自动可用（grad 对拍参考; E3 别名链两路之和由 autograd 自动合并）。
+    E3 micro-divergence 披露: 参考实现 assert 含 new_xyz.is_contiguous() → new_xyz=None
+    时 AttributeError（该处为死代码; 主调用方恒传 n_xyz）;
+    golden 按意图语义实现（assert 仅 xyz/feat + 别名退化）。
+    knnquery_golden 返回平方距离 dist2（kernel 级真值）; Python 包装层额外
+    sqrt, 组合层恒丢弃 → 对 queryandgroup 语义无影响。
 
-  置信度: 高——组合链逐行锚定 pointops.py L964-1001; KNN 三语义锚定
-    knnquery_cuda_kernel.cu L86-91/L92-102/L24-51 行号级实证（T1 转录 + T5 直读复核）;
-    堆序非稳定性由 3000 组实验判定; 4 组解析已知解 + 7 核心用例（spec edge_cases 1:1）
+  置信度: 高——组合链逐行锚定参考语义; KNN 三语义逐行锚定;
+    堆序非稳定性由 3000 组实验判定; 4 组解析已知解 + 7 核心用例（边界矩阵 1:1）
     + 5 扩展检查自校验实跑通过。
 
   自校验入口（原 python golden_queryandgroup.py, exit code 0 = 通过）:
     python3 test_queryandgroup.py TestQueryAndGroupAccuracy.test_golden_self_validation
 
-基类说明: 离线缺 expecttest（同 test_grouping.py OD-31 结论）, stdlib unittest.TestCase;
+基类说明: 离线缺 expecttest（同 test_grouping.py 结论）, stdlib unittest.TestCase;
 pytest 8.3.2 原生收集, 零 expecttest 专有 API。
 
-运行（OD-3/OD-35③: /tmp 中立 cwd + PYTHONPATH 仅含仓根, NPU 实跑收尾 OD-20; T4 编译就绪后）:
-  cd /tmp/opencode
+运行（中立 cwd + PYTHONPATH 仅含仓根, NPU 实跑收尾）:
+  cd <中立临时目录>
   export ASCEND_CUSTOM_OPP_PATH=<仓根>/ad_driving/packages/vendors/customize
-  PYTHONPATH=<仓根> /usr/local/python3.12.13/bin/python3 -m pytest \
-      <仓根>/tests/torch/test_queryandgroup.py -v -s
+  PYTHONPATH=<仓根> python3 -m pytest \
+      tests/torch/test_queryandgroup.py -v -s
 """
 import os
 import sys
 import unittest
 
 import torch
+# ★SM53OrLater 惰性求值陷阱防御（test_knn_query_and_group.py:66 同款纪律）:
+# torch_npu.testing 须先于 ad_driving 导入——ad_driving 初始化 NPU 补丁后,
+# opinfo/common_cuda 的 get_device_capability() 返回 None → None >= (5,3) TypeError
+# （多文件 pytest 收集序敏感, 单文件不受影响）
+try:
+    from torch_npu.testing.testcase import TestCase, run_tests  # noqa: E402,F401
+except Exception:  # pragma: no cover - 纯 CPU 环境降级
+    TestCase = unittest.TestCase
+    run_tests = None
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import ad_driving  # noqa: E402,F401  # PYTHONPATH=<仓根>（OD-3 中立 cwd）, 包初始化 _set_env
+import ad_driving  # noqa: E402,F401  # PYTHONPATH=<仓根>（中立 cwd）, 包初始化 _set_env
 from ad_driving.ops import queryandgroup as queryandgroup_op  # noqa: E402  # 组合入口（kernel 链路）
 
 RTOL = 1e-6
 ATOL = 1e-7
 GRAD_RTOL = 1e-4
 GRAD_ATOL = 1e-4
-GRAD_RUNS = 3  # OD-2: 原子累加非确定, 多次运行峰值误差记录
+GRAD_RUNS = 3  # 原子累加非确定, 多次运行峰值误差记录
 
 # ══════════════════════════════════════════════════════════════════════════
-# golden 参考实现区段: 原 tests/torch/golden_queryandgroup.py（T5 冻结基准）并入本文件,
-# 本体冻结不动, 仅供对拍/自校验（禁被测路径反推期望值, OD-19）; 区段禁 import torch_npu。
+# golden 参考实现区段: 已并入本文件,
+# 本体不动, 仅供对拍/自校验（禁被测路径反推期望值）; 区段禁 import torch_npu。
 # ══════════════════════════════════════════════════════════════════════════
 
-# kernel L88 哨兵距离（float32 精确可表示, 见模块 docstring）
+# 哨兵距离（float32 精确可表示, 见模块 docstring）
 _PADDING_DIST2 = 1e10
 
 
 def _heap_reheap(dist, idx_l, k):
-    """knnquery_cuda_kernel.cu L24-38 reheap 逐位复刻（大根堆下沉; 等值交换）。
+    """reheap 逐位复刻（大根堆下沉; 等值交换）。
 
-    复刻要点: 取大子用严格 >（L31）; 父 > 子才停（L33 等值继续交换）——
+    复刻要点: 取大子用严格 >; 父 > 子才停（等值继续交换）——
     两处严格/非严格差异均影响等距元素的最终排列, 不可用 Python 惯用法替换。
     """
     root = 0
@@ -148,7 +153,7 @@ def _heap_reheap(dist, idx_l, k):
 
 
 def _heap_sort(dist, idx_l, k):
-    """knnquery_cuda_kernel.cu L40-51 heap_sort 逐位复刻（升序, 非稳定）。"""
+    """heap_sort 逐位复刻（升序, 非稳定）。"""
     for i in range(k - 1, 0, -1):
         dist[0], dist[i] = dist[i], dist[0]
         idx_l[0], idx_l[i] = idx_l[i], idx_l[0]
@@ -156,13 +161,13 @@ def _heap_sort(dist, idx_l, k):
 
 
 def _knn_heap_select(d2_row, start, nsample):
-    """单中心行堆选择 = knnquery_cuda_kernel.cu L86-110 逐位复刻。
+    """单中心行堆选择逐位复刻。
 
     d2_row: 批内点平方距离序列（float32 精确值; 第 gi 个点全局索引 = start + gi）
     返回: (idx_list, dist2_list), 长度 nsample
-      - 初始化 dist=1e10 / idx=start（L88-91, padding=批首全局索引）
-      - 遍历 i ∈ [start, end): d2 < dist[0]（严格小于, L97）才替换堆根并下沉
-      - heap_sort 升序（L40-51）→ padding 槽（1e10 最大）排尾
+      - 初始化 dist=1e10 / idx=start（padding=批首全局索引）
+      - 遍历 i ∈ [start, end): d2 < dist[0]（严格小于）才替换堆根并下沉
+      - heap_sort 升序 → padding 槽（1e10 最大）排尾
     """
     dist = [_PADDING_DIST2] * nsample
     idx_l = [start] * nsample
@@ -176,13 +181,13 @@ def _knn_heap_select(d2_row, start, nsample):
 
 
 def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
-    """KNN 冻结 golden 参考实现（CUDA knnquery 语义逐位复刻; CPU 确定性, OD-2/OD-5）。
+    """KNN golden 参考实现（kNN 语义逐位复刻; CPU 确定性）。
 
     Args:
         nsample: int, 每邻域采样点数 k（≥1; 无上限——源 kernel 栈数组 100 为 UB 域,
                  golden 语义自然延伸, E9 声明不对拍）。
         xyz: (n, 3) 全 batch 点坐标（float32; 其他浮点 dtype 强制转 float32）。
-        new_xyz: (m, 3) 中心点坐标; None → xyz（源 knnquery L44-45）。
+        new_xyz: (m, 3) 中心点坐标; None → xyz。
         offset: (b,) 每 batch 点结束累积索引（int; bt==0 批搜索域=[0, offset[0])）。
         new_offset: (b,) 每 batch 中心点结束累积索引（int）。
 
@@ -192,7 +197,7 @@ def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
           dist2: (m, nsample) float32 CPU 张量, 平方距离（kernel 级真值; 未满槽=1e10;
                  源 Python 包装 knnquery 的 sqrt 版 = torch.sqrt(dist2), 本函数不重复）。
     """
-    # ⛔ OD-2/OD-5: 任意设备输入统一迁移 CPU, 计算确定性
+    # ⛔ 任意设备输入统一迁移 CPU, 计算确定性
     xyz_c = xyz.detach().to(device="cpu")
     new_xyz_c = new_xyz.detach().to(device="cpu") if new_xyz is not None else None
     offset_c = offset.detach().to(device="cpu")
@@ -204,9 +209,9 @@ def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
     if xyz_c.dim() != 2 or tuple(xyz_c.shape)[1] != 3:
         raise ValueError(f"xyz 须为 (n, 3), 实际 shape={tuple(xyz_c.shape)}")
     if new_xyz_c is None:
-        new_xyz_c = xyz_c  # 源 knnquery L44-45
+        new_xyz_c = xyz_c
     if not xyz_c.is_contiguous() or not new_xyz_c.is_contiguous():
-        raise ValueError("xyz/new_xyz 须连续（源 knnquery L46 assert 同口径）")
+        raise ValueError("xyz/new_xyz 须连续")
     if offset_c.dim() != 1 or new_offset_c.dim() != 1:
         raise ValueError("offset/new_offset 须为 (b,) 一维张量")
     if tuple(offset_c.shape) != tuple(new_offset_c.shape):
@@ -216,7 +221,7 @@ def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
     n = xyz_c.shape[0]
     m = new_xyz_c.shape[0]
     if m < 1:
-        raise ValueError("m == 0 为域排除（host GRAPH_FAILED, design.md §f 附）")
+        raise ValueError("m == 0 为域排除")
     offs = [int(v) for v in offset_c.tolist()]
     new_offs = [int(v) for v in new_offset_c.tolist()]
     if offs[-1] > n or new_offs[-1] != m:
@@ -228,7 +233,7 @@ def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
             raise ValueError("offset/new_offset 须非递减")
         prev_o, prev_no = offs[bt], new_offs[bt]
 
-    # KNN 距离强制 float32 全程（card 精度注意; 平方距离比较, 无 sqrt 漂移）
+    # KNN 距离强制 float32 全程（平方距离比较, 无 sqrt 漂移）
     xyz_f = xyz_c.to(torch.float32)
     new_xyz_f = new_xyz_c.to(torch.float32)
 
@@ -238,8 +243,8 @@ def knnquery_golden(nsample, xyz, new_xyz, offset, new_offset):
     prev_p = 0
     for bt in range(len(offs)):
         c0, c1 = prev_c, new_offs[bt]  # 中心行域 [prev_c, c1)
-        p0, p1 = prev_p, offs[bt]      # 搜索域 [start, end) = [p0, p1)（kernel L74-80;
-                                       # bt==0 → start=0, 否则 start=offset[bt-1]）
+        p0, p1 = prev_p, offs[bt]      # 搜索域 [start, end) = [p0, p1)
+                                       # （bt==0 → start=0, 否则 start=offset[bt-1]）
         prev_c, prev_p = c1, p1
         if c1 <= c0:
             continue
@@ -267,15 +272,15 @@ def queryandgroup_golden(
     use_xyz=True,
     return_indx=False,
 ):
-    """queryandgroup 冻结 golden 参考实现（源 pointops.py L964-1001 语义零漂移复刻; CPU 确定性）。
+    """queryandgroup golden 参考实现（复合语义零漂移复刻; CPU 确定性）。
 
     Args:
         nsample: int, 每邻域采样点数 k。
         xyz: (n, 3) 全 batch 点坐标（float32）。
-        new_xyz: (m, 3) 中心点坐标; None → xyz（源 L980-981 别名, E3; 见 docstring
+        new_xyz: (m, 3) 中心点坐标; None → xyz（E3 别名; 见 docstring
                  micro-divergence 披露）。
         feat: (n, c) 全 batch 点特征（dtype 跟随输入）。
-        idx: (m, nsample) 邻域索引; None → 内部 knnquery_golden（源 L982-983）。
+        idx: (m, nsample) 邻域索引; None → 内部 knnquery_golden。
         offset: (b,) 每 batch 点结束累积索引。
         new_offset: (b,) 每 batch 中心点结束累积索引。
         use_xyz: bool, 输出是否拼接相对坐标段（True → (m, nsample, 3+c) 坐标前特征后;
@@ -286,8 +291,8 @@ def queryandgroup_golden(
         CPU 张量 out（use_xyz=True: (m, nsample, 3+c) / False: (m, nsample, c)）,
         return_indx=True 时返回 (out, idx) 二元组。
     """
-    # ⛔ OD-2/OD-5: 任意设备输入统一迁移 CPU, 计算确定性
-    # （不 detach: 组合层原生 autograd 须穿透本函数产生 grad 参考, design.md §a-D2）
+    # ⛔ 任意设备输入统一迁移 CPU, 计算确定性
+    # （不 detach: 组合层原生 autograd 须穿透本函数产生 grad 参考）
     xyz_c = xyz.to(device="cpu")
     feat_c = feat.to(device="cpu")
     new_xyz_c = new_xyz.to(device="cpu") if new_xyz is not None else None
@@ -295,20 +300,20 @@ def queryandgroup_golden(
     offset_c = offset.detach().to(device="cpu")
     new_offset_c = new_offset.detach().to(device="cpu")
 
-    # assert xyz/feat 连续（design.md §d.2 口径; 源 L979 对 new_xyz=None 的
+    # assert xyz/feat 连续（意图口径; 参考实现对 new_xyz=None 的
     # AttributeError 为 latent bug/死路径, 见 docstring 披露）
     if not xyz_c.is_contiguous() or not feat_c.is_contiguous():
-        raise ValueError("xyz/feat 须连续（源 L979 assert 同口径）")
+        raise ValueError("xyz/feat 须连续")
     if new_xyz_c is not None and not new_xyz_c.is_contiguous():
-        raise ValueError("new_xyz 须连续（源 L979 assert 同口径）")
+        raise ValueError("new_xyz 须连续")
     nsample = int(nsample)
     if nsample < 1:
         raise ValueError(f"nsample 须 >= 1, 实际 {nsample}")
 
     if new_xyz_c is None:
-        new_xyz_c = xyz_c  # 源 L980-981（E3 别名退化, m = n）
+        new_xyz_c = xyz_c  # E3 别名退化, m = n
     if idx_c is None:
-        idx_c, _ = knnquery_golden(nsample, xyz_c, new_xyz_c, offset_c, new_offset_c)  # 源 L982-983
+        idx_c, _ = knnquery_golden(nsample, xyz_c, new_xyz_c, offset_c, new_offset_c)
 
     n = xyz_c.shape[0]
     m = new_xyz_c.shape[0]
@@ -330,20 +335,20 @@ def queryandgroup_golden(
     valid = (idx_long >= 0) & (idx_long < n)
     safe_idx = torch.where(valid, idx_long, torch.zeros_like(idx_long))
 
-    grouped_xyz = xyz_c[safe_idx.reshape(-1), :].reshape(m, nsample, 3)  # 源 L986
-    grouped_xyz -= new_xyz_c.unsqueeze(1)  # 源 L989: relpos = 邻居 − 中心（禁反向）
-    grouped_feat = feat_c[safe_idx.reshape(-1), :].reshape(m, nsample, c)  # 源 L990
+    grouped_xyz = xyz_c[safe_idx.reshape(-1), :].reshape(m, nsample, 3)
+    grouped_xyz -= new_xyz_c.unsqueeze(1)  # relpos = 邻居 − 中心（禁反向）
+    grouped_feat = feat_c[safe_idx.reshape(-1), :].reshape(m, nsample, c)
     if not bool(valid.all()):
         mask = valid.unsqueeze(-1).to(grouped_feat.dtype)
         grouped_xyz = grouped_xyz * mask
         grouped_feat = grouped_feat * mask
 
     if use_xyz:
-        out = torch.cat((grouped_xyz, grouped_feat), dim=-1)  # 源 L994/996: 布局真值 (m,nsample,3+c)
+        out = torch.cat((grouped_xyz, grouped_feat), dim=-1)  # 布局真值 (m,nsample,3+c)
     else:
-        out = grouped_feat  # 源 L999/1001: (m, nsample, c)
+        out = grouped_feat  # (m, nsample, c)
     if return_indx:
-        return out, idx_c.to(torch.int32)  # 源 L994/999; idx int32（源 IntTensor 同型）
+        return out, idx_c.to(torch.int32)  # idx int32
     return out
 
 
@@ -358,28 +363,28 @@ def _composite_reference(
     use_xyz=True,
     return_indx=False,
 ):
-    """源 pointops.py L964-1001 逐行复刻交叉载体（仅合法定义域 idx∈[0,n) 使用）。
+    """参考语义逐行复刻交叉载体（仅合法定义域 idx∈[0,n) 使用）。
 
     与 queryandgroup_golden 的差异 = 保留源原始形态（无防御 mask; idx 越界时 torch
     索引硬错误, 与源行为一致）, 用于 X3 交叉核对: 合法定义域内两载体必须逐位相等。
-    knnquery 依赖以 knnquery_golden 等价替代（CUDA 不可用, 语义已逐位复刻）。
+    knnquery 依赖以 knnquery_golden 等价替代（语义已逐位复刻）。
     """
-    assert xyz.is_contiguous() and feat.is_contiguous()  # L979（new_xyz 判空前置, 披露项）
+    assert xyz.is_contiguous() and feat.is_contiguous()  # new_xyz 判空前置, 披露项
     if new_xyz is None:
-        new_xyz = xyz  # L980-981
+        new_xyz = xyz
     if idx is None:
-        idx, _ = knnquery_golden(nsample, xyz, new_xyz, offset, new_offset)  # L982-983
+        idx, _ = knnquery_golden(nsample, xyz, new_xyz, offset, new_offset)
     n, m, c = xyz.shape[0], new_xyz.shape[0], feat.shape[1]
-    grouped_xyz = xyz[idx.view(-1).long(), :].view(m, nsample, 3)  # L986
-    grouped_xyz -= new_xyz.unsqueeze(1)  # L989
-    grouped_feat = feat[idx.view(-1).long(), :].view(m, nsample, c)  # L990
+    grouped_xyz = xyz[idx.view(-1).long(), :].view(m, nsample, 3)
+    grouped_xyz -= new_xyz.unsqueeze(1)
+    grouped_feat = feat[idx.view(-1).long(), :].view(m, nsample, c)
     if use_xyz:
         if return_indx:
-            return torch.cat((grouped_xyz, grouped_feat), -1), idx  # L994
-        return torch.cat((grouped_xyz, grouped_feat), -1)  # L996
+            return torch.cat((grouped_xyz, grouped_feat), -1), idx
+        return torch.cat((grouped_xyz, grouped_feat), -1)
     if return_indx:
-        return grouped_feat, idx  # L999
-    return grouped_feat  # L1001
+        return grouped_feat, idx
+    return grouped_feat
 
 
 def _gen_structured(seed, n_per_batch, m_per_batch, nsample, c, scale=2.0):
@@ -400,11 +405,11 @@ def _gen_structured(seed, n_per_batch, m_per_batch, nsample, c, scale=2.0):
 
 
 def _make_inputs(device="cpu"):
-    """构造 P0 典型输入（skill §4 强制导出; 结构约束类——offset/new_offset/idx 域一致性）。
+    """构造 P0 典型输入（强制导出; 结构约束类——offset/new_offset/idx 域一致性）。
 
-    golden 计算本体强制 CPU（OD-2/OD-5）, device 参数仅声明输入构造域契约
+    golden 计算本体强制 CPU, device 参数仅声明输入构造域契约
     （供 profile 工厂格式兼容）; 典型 shape 按 CPU 参考预算降配（堆模拟 O(m·n)）,
-    NPU 侧性能 shape 由 T7 自行定义, 与本工厂无耦合。
+    NPU 侧性能 shape 由性能测试自行定义, 与本工厂无耦合。
 
     Returns:
         [(case_name, args_list, kwargs_dict), ...]
@@ -506,9 +511,9 @@ def _knn_invariants(idx_t, dist2_t, xyz, new_xyz, offset, new_offset, nsample):
 
 
 def _validate():
-    """自动验证（skill §6/§12: 直接执行本脚本即运行; exit code 0 = 通过）。
+    """自动验证（直接执行本脚本即运行; exit code 0 = 通过）。
 
-    结构: [已知解自测]（解析推导字面量, 独立于实现, OD-19 精神）
+    结构: [已知解自测]（解析推导字面量, 独立于实现）
           [核心用例矩阵] spec edge_cases 7 类 1:1（期望由 golden 计算, 断言独立不变式）
           [扩展检查] E7/E9/E10 声明口径 + 确定性 + grad 参考
     """
@@ -521,7 +526,7 @@ def _validate():
 
     print("=" * 64)
     print("queryandgroup_golden 验证报告")
-    print(f"golden 计算载体 = CPU(强制, OD-2/OD-5) | torch {torch.__version__}")
+    print(f"golden 计算载体 = CPU(强制) | torch {torch.__version__}")
     print("=" * 64)
 
     # ── [已知解自测] 期望值 = 解析推导字面量（独立于实现） ──
@@ -789,7 +794,7 @@ def _validate():
     report("扩展检查", "X3 edge=E10 idx 外传 == 源逐行复刻载体(4 组合)", ok10,
            detail10 or "use_xyz×return_indx 全组合逐位相等")
 
-    # X4: 确定性（OD-5: 重复调用位级一致 + dtype 契约）
+    # X4: 确定性（重复调用位级一致 + dtype 契约）
     idx_a, dist_a = knnquery_golden(nsample, xyz, new_xyz, offset, new_offset)
     idx_b, dist_b = knnquery_golden(nsample, xyz, new_xyz, offset, new_offset)
     out_a = queryandgroup_golden(nsample, xyz, new_xyz, feat, None, offset, new_offset)
@@ -799,7 +804,7 @@ def _validate():
         and torch.equal(out_a, out_b)
         and idx_a.dtype == torch.int32 and dist_a.dtype == torch.float32
     )
-    report("扩展检查", "X4 OD-5 确定性(3 类输出重复调用位级一致+dtype)", ok11)
+    report("扩展检查", "X4 确定性(3 类输出重复调用位级一致+dtype)", ok11)
 
     # X5: grad 参考（D2: 组合层原生 autograd; 手工 index_add 公式独立重算）
     torch.manual_seed(20261018)
@@ -887,7 +892,7 @@ def _check_tensor(name, out, expect, rtol=RTOL, atol=ATOL, bitwise=False):
 
 class TestQueryAndGroupAccuracy(unittest.TestCase):
     """E1-E10 用例矩阵（design §f）+ grad 对拍（D2）+ golden 区段自校验常驻。
-    seed 固定跨运行确定（OD-20）。"""
+    seed 固定跨运行确定。"""
 
     seed = 1024
 
@@ -918,7 +923,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
         return queryandgroup_op(*args, use_xyz=use_xyz, return_indx=return_indx)
 
     def _golden_idx(self, nsample, xyz, new_xyz, offset, new_offset):
-        """golden idx（v2 padding 语义, D4 三语义复刻）——T5 golden 组合函数取 (out, idx)。"""
+        """golden idx（v2 padding 语义, 三语义复刻）——golden 组合函数取 (out, idx)。"""
         _, idx = queryandgroup_golden(nsample, xyz, new_xyz, xyz.new_zeros((xyz.shape[0], 1)),
                                       None, offset, new_offset, use_xyz=False, return_indx=True)
         return idx
@@ -962,7 +967,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
             (xyz_n.grad, new_xyz_n.grad if new_xyz_n is not None else None, feat_n.grad)
 
     def _check_grad(self, name, nsample, xyz, new_xyz, feat, offset, new_offset, use_xyz):
-        """grad 对拍 + 多轮峰值误差记录（OD-2; D2: allclose + 峰值记录）。"""
+        """grad 对拍 + 多轮峰值误差记录（allclose + 峰值记录）。"""
         peak_abs = 0.0
         peak_rel = 0.0
         for run in range(GRAD_RUNS):
@@ -984,7 +989,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
                 assert bool(torch.allclose(gn, gc, rtol=GRAD_RTOL, atol=GRAD_ATOL)), \
                     f"{name}/{tag} run{run}: grad mismatch beyond rtol={GRAD_RTOL}/atol={GRAD_ATOL}"
         print(f"[METRIC] case={name} runs={GRAD_RUNS} peak_abs_err={peak_abs:.3e} peak_rel_err={peak_rel:.3e} "
-              f"(grouping 原子累加前例峰值 5.9e-5, OD-2 口径)")
+              f"(grouping 原子累加前例峰值 5.9e-5)")
 
     # ---------- 用例 ----------
 
@@ -1050,7 +1055,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
                         use_xyz=False)
 
     def test_e6_tie_keeps_min_index(self):
-        # E6: 重复坐标（tie）→ 严格 < 插入保最小索引; golden 显式复刻 tie 语义（OD-5）
+        # E6: 重复坐标（tie）→ 严格 < 插入保最小索引; golden 显式复刻 tie 语义
         xyz, feat, offset, new_xyz, new_offset = self._make_data([6], [1], 2, 17, dup_coords=True)
         self.assertTrue(bool(torch.equal(xyz[0], xyz[1])), "E6: case must contain duplicate coords")
         out = self._run_npu(4, xyz, new_xyz, feat, None, offset, new_offset, use_xyz=True, return_indx=True)
@@ -1081,7 +1086,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
               f"(声明口径: 不做数值对拍, §f Q2)")
 
     def test_e8_c1_and_large_c(self):
-        # E8: c=1（AlignUp8 per-row 路径, OD-34 count 恒 >=8）/ 大 c=64; use_xyz 双态
+        # E8: c=1（AlignUp8 per-row 路径, count 恒 >=8）/ 大 c=64; use_xyz 双态
         xyz, feat, offset, new_xyz, new_offset = self._make_data([6, 6], [2, 2], 1, 19)
         self._check_fwd("e8_c1_with_xyz", 3, xyz, new_xyz, feat, None, offset, new_offset, use_xyz=True)
         self._check_fwd("e8_c1_gather_only", 3, xyz, new_xyz, feat, None, offset, new_offset, use_xyz=False)
@@ -1099,7 +1104,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
             self._run_npu(129, xyz, new_xyz, feat, None, offset, new_offset, use_xyz=True)
 
     def test_e10_external_idx_skip_knn(self):
-        # E10: idx 非 None 外传 → 跳过 knn 直调 grouping（源 L982 对偶）; return_indx 原样透传
+        # E10: idx 非 None 外传 → 跳过 knn 直调 grouping（对偶路径）; return_indx 原样透传
         xyz, feat, offset, new_xyz, new_offset = self._make_data([6, 7], [2, 2], 4, 22)
         g = torch.Generator().manual_seed(23)
         n, m, nsample = xyz.shape[0], new_xyz.shape[0], 4
@@ -1122,7 +1127,7 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
         self._check_grad("grad_use_xyz_true", 4, xyz, new_xyz, feat, offset, new_offset, use_xyz=True)
 
     def test_grad_use_xyz_false_feat_only(self):
-        # use_xyz=False: xyz 不在输出路径 → grad_xyz/grad_new_xyz=None（D2/T1 B1 死路径语义）
+        # use_xyz=False: xyz 不在输出路径 → grad_xyz/grad_new_xyz=None（死路径语义）
         xyz, feat, offset, new_xyz, new_offset = self._make_data([6, 8], [3, 3], 5, 32)
         self._check_grad("grad_use_xyz_false", 4, xyz, new_xyz, feat, offset, new_offset, use_xyz=False)
 
@@ -1130,6 +1135,207 @@ class TestQueryAndGroupAccuracy(unittest.TestCase):
         # 重复索引 scatter-add 累加语义（= grouping bwd atomicAdd 同语义, D2）; c=1 路径兼核
         xyz, feat, offset, new_xyz, new_offset = self._make_data([4, 4], [2, 2], 1, 33)
         self._check_grad("grad_repeat_idx_c1", 3, xyz, new_xyz, feat, offset, new_offset, use_xyz=True)
+
+
+class TestQueryAndGroupFusedPathStructural(unittest.TestCase):
+    """原生融合路径结构性用例（本段只加结构性用例/TODO 标记, 数值对拍由
+    消费上方 golden 区段完成; 不动既有 E1-E10/grad 用例）。
+
+    ════ 增补验证项（TODO 标记） ════
+    - TODO(首用探针门): 2D DataCopyPad 4B-burst 解交织（blockCount×blockLen=4B/srcStride=8B/
+      dstStride=0, kernel op_kernel/query_and_group.cpp ProcessChunk）最小 shape 位级对拍 + 50 连跑;
+      失败走 F1/F2 阶梯（F1=整块交织载入+UB 重排 / F2=KAG 转置+连跑竞态验证）。
+    - TODO(数值对拍增补, 消费 golden 区段): ① 批首 padding 行相对坐标 = xyz[start] − new_xyz
+      （v2 startCoordBuf 坐标源替换承重验证）; ② 空批（非尾 start<n 重复行 /
+      尾 start==n 防御置零）; ③ 全 tie（32 全零点, 严格 < 保小索引）; ④ nsample=1/128 边界;
+      ⑤ c 非 8 倍数（cAlign UB 槽）; ⑥ use_xyz=false 纯 gather 分支（TilingKey=0）;
+      ⑦ 50 连跑 idx 逐位稳定（连跑义务）。
+    - 结构性口径: 本类仅断言路由/shape/dtype/有限性, 不做 golden 数值对拍。
+    """
+
+    seed = 2026
+
+    def setUp(self):
+        torch.manual_seed(self.seed)
+        torch.npu.set_device(0)
+
+    def _make_data(self, n_list, m_list, c, seed):
+        g = torch.Generator().manual_seed(seed)
+        xyz = torch.randn(sum(n_list), 3, generator=g).contiguous()
+        new_xyz = torch.randn(sum(m_list), 3, generator=g).contiguous()
+        feat = torch.randn(sum(n_list), c, generator=g).contiguous()
+        offset = torch.tensor(torch.cumsum(torch.tensor(n_list), 0), dtype=torch.int32)
+        new_offset = torch.tensor(torch.cumsum(torch.tensor(m_list), 0), dtype=torch.int32)
+        return xyz, new_xyz, feat, offset, new_offset
+
+    def test_fused_rowmajor_direct_shapes(self):
+        # 结构性: 融合主路径（idx=None）row-major 直读 shape/dtype/有限性, 不做 golden 数值对拍
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([6, 8], [2, 3], 5, 31)
+        m, nsample, c = 5, 4, 5
+        with torch.no_grad():
+            out_t = queryandgroup_op(4, xyz.npu(), new_xyz.npu(), feat.npu(), None, offset.npu(),
+                                     new_offset.npu(), use_xyz=True)
+            self.assertEqual(tuple(out_t.shape), (m, nsample, 3 + c), "融合主路径 use_xyz=True shape")
+            self.assertEqual(out_t.dtype, torch.float32, "融合主路径 dtype")
+            self.assertTrue(bool(torch.isfinite(out_t).all()), "融合主路径有限性")
+            out_f = queryandgroup_op(4, xyz.npu(), new_xyz.npu(), feat.npu(), None, offset.npu(),
+                                     new_offset.npu(), use_xyz=False)
+            self.assertEqual(tuple(out_f.shape), (m, nsample, c), "融合主路径 use_xyz=False shape")
+
+    def test_fused_return_indx_tuple_contract(self):
+        # 结构性: return_indx=True 契约——(out, idx) 二元组 + idx int32 (m, nsample)
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([5, 7], [2, 2], 3, 32)
+        with torch.no_grad():
+            res = queryandgroup_op(3, xyz.npu(), new_xyz.npu(), feat.npu(), None, offset.npu(),
+                                   new_offset.npu(), use_xyz=True, return_indx=True)
+        self.assertIsInstance(res, tuple, "return_indx=True 必为 (out, idx) 二元组")
+        self.assertEqual(len(res), 2, "return_indx=True 二元组长度")
+        out, idx = res
+        self.assertEqual(tuple(out.shape), (4, 3, 6), "融合路径 out shape")
+        self.assertEqual(idx.dtype, torch.int32, "融合路径 idx int32")
+        self.assertEqual(tuple(idx.shape), (4, 3), "融合路径 idx shape")
+        self.assertTrue(bool(torch.isfinite(out).all()), "融合路径 out 有限性")
+
+    def test_fused_grad_enabled_produces_idx(self):
+        # 结构性: grad 态融合路径 backward 产物核验（ctx.idx 承载 scatter 域, 回归门）
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([6], [2], 3, 33)
+        xyz_v = xyz.npu().clone().requires_grad_(True)
+        feat_v = feat.npu().clone().requires_grad_(True)
+        out = queryandgroup_op(3, xyz_v, new_xyz.npu(), feat_v, None, offset.npu(),
+                               new_offset.npu(), use_xyz=True)
+        out.sum().backward()
+        self.assertIsNotNone(xyz_v.grad, "融合路径 grad_xyz 必产出（ctx.idx 承载 scatter 域）")
+        self.assertIsNotNone(feat_v.grad, "融合路径 grad_feat 必产出")
+
+
+class TestQueryAndGroupFusedPathAccuracy(unittest.TestCase):
+    """融合路径数值对拍（消费 TODO ①-⑦ 清单; golden = 本文件区段 queryandgroup_golden;
+    既有 E1-E10/结构性用例断言零改动）。
+
+    容差契约: fwd idx 逐位主判据 + 值 rtol=1e-6/atol=1e-7;
+    grad rtol=1e-4/atol=1e-4（原子散射禁位级）; 40+ 连跑逐位确定（KAG 竞态防御）。
+    附: 修复回归——grad 态 + return_indx=False 融合路径 backward 链路
+    （caller grad 态须在 apply 前采样, forward 内 is_grad_enabled() 恒 False）。
+    """
+
+    seed = 20261026
+    NSAMPLE_STABILITY = 50
+
+    def setUp(self):
+        torch.manual_seed(self.seed)
+        torch.npu.set_device(0)
+
+    def _make_data(self, n_list, m_list, c, seed):
+        g = torch.Generator().manual_seed(seed)
+        xyz = torch.randn(sum(n_list), 3, generator=g).contiguous()
+        new_xyz = torch.randn(sum(m_list), 3, generator=g).contiguous()
+        feat = torch.randn(sum(n_list), c, generator=g).contiguous()
+        offset = torch.tensor(torch.cumsum(torch.tensor(n_list), 0), dtype=torch.int32)
+        new_offset = torch.tensor(torch.cumsum(torch.tensor(m_list), 0), dtype=torch.int32)
+        return xyz, new_xyz, feat, offset, new_offset
+
+    def _check_fwd(self, name, nsample, xyz, new_xyz, feat, offset, new_offset, use_xyz=True):
+        """融合主路径（idx=None）前向对拍: idx 逐位 + 值紧容差（NPU 侧 .cpu() 后比对）。"""
+        with torch.no_grad():
+            out, idx = queryandgroup_op(nsample, xyz.npu(), new_xyz.npu(), feat.npu(), None,
+                                        offset.npu(), new_offset.npu(), use_xyz=use_xyz, return_indx=True)
+        out, idx = out.cpu(), idx.cpu()
+        expect, idx_expect = queryandgroup_golden(nsample, xyz, new_xyz, feat, None,
+                                                  offset, new_offset, use_xyz=use_xyz, return_indx=True)
+        self.assertTrue(bool(torch.equal(idx, idx_expect)), f"{name}: idx 逐位失配（主判据）")
+        self.assertEqual(idx.dtype, torch.int32, f"{name}: idx dtype")
+        self.assertTrue(bool(torch.allclose(out, expect, rtol=RTOL, atol=ATOL)),
+                        f"{name}: value beyond rtol={RTOL}/atol={ATOL}")
+        self.assertFalse(bool((torch.isnan(out) | torch.isinf(out)).any()), f"{name}: NaN/Inf")
+        return out, idx
+
+    def test_fused_padding_relcoord_startcoord(self):
+        # TODO①: 批首 padding 行相对坐标 = xyz[start] − new_xyz（v2 startCoordBuf 承重验证）
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([2, 5], [1, 1], 3, 41)
+        out, idx = self._check_fwd("fused_pad_relcoord", 4, xyz, new_xyz, feat, offset, new_offset)
+        self.assertTrue(bool((idx[0, 2:] == 0).all()), "padding 槽 idx 须=批首 start=0")
+        start_rel = xyz[0] - new_xyz[0]
+        self.assertTrue(torch.equal(out[0, 2, :3], start_rel), "padding 行 rel=xyz[start]−q")
+        self.assertTrue(torch.equal(out[0, 2, 3:], feat[0]), "padding 行 feat=feat[start] 重复行")
+
+    def test_fused_empty_batch_mid_repeat_and_tail_zero(self):
+        # TODO②: 非尾空批重复行（数值对拍）+ 尾空批防御置零（grad 态调用兼回归链路覆盖）
+        xyz = torch.rand(7, 3, generator=torch.Generator().manual_seed(42)).contiguous()
+        feat = torch.rand(7, 2, generator=torch.Generator().manual_seed(43)).contiguous()
+        new_xyz = xyz[[0, 3, 5]].contiguous()
+        offset_m = torch.tensor([3, 3, 7], dtype=torch.int32)
+        new_offset = torch.tensor([1, 2, 3], dtype=torch.int32)
+        out, idx = self._check_fwd("fused_mid_empty", 2, xyz, new_xyz, feat, offset_m, new_offset)
+        self.assertTrue(bool((idx[1] == 3).all()), "中批空 padding idx=start=3（合法域）")
+        out_t, idx_t = queryandgroup_op(2, xyz.npu(), new_xyz.npu(), feat.npu(), None,
+                                        torch.tensor([3, 7, 7], dtype=torch.int32).npu(), new_offset.npu(),
+                                        use_xyz=True, return_indx=True)
+        idx_t = idx_t.cpu()
+        oob = idx_t >= 7
+        self.assertTrue(bool((out_t.cpu()[oob] == 0).all()), "尾空批 idx>=n 槽行须防御置零")
+        self.assertTrue(bool((out_t.cpu()[~oob].abs().sum(-1) > 0).all()), "合法槽须非零")
+
+    def test_fused_allzero_tie32_bitwise(self):
+        # TODO③: 32 全零点全 tie 逐位（堆交换序列行内排列, 禁捷径判据）
+        xyz = torch.zeros(32, 3)
+        feat = (torch.arange(64, dtype=torch.float32).view(32, 2) + 1.0).contiguous()
+        new_xyz = torch.zeros(1, 3)
+        self._check_fwd("fused_allzero_tie32", 32, xyz, new_xyz, feat,
+                        torch.tensor([32], dtype=torch.int32), torch.tensor([1], dtype=torch.int32))
+
+    def test_fused_nsample1_and_128_boundary(self):
+        # TODO④: nsample=1 / nsample=128 边界对拍
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([6, 9], [3, 2], 4, 44)
+        self._check_fwd("fused_nsample1", 1, xyz, new_xyz, feat, offset, new_offset)
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([7, 5], [1, 1], 3, 45)
+        self._check_fwd("fused_nsample128", 128, xyz, new_xyz, feat, offset, new_offset)
+
+    def test_fused_c_not_multiple_of_8(self):
+        # TODO⑤: c=5/7 非 8 倍数（cAlign UB 槽）
+        for c, tag in ((5, "c5"), (7, "c7")):
+            xyz, new_xyz, feat, offset, new_offset = self._make_data([12, 8], [3, 2], c, 46)
+            self._check_fwd(f"fused_{tag}_true", 4, xyz, new_xyz, feat, offset, new_offset, use_xyz=True)
+
+    def test_fused_use_xyz_false_gather_only(self):
+        # TODO⑥: use_xyz=false 纯 gather 分支（TilingKey=0）
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([12, 8], [3, 2], 5, 47)
+        self._check_fwd("fused_gather_only", 4, xyz, new_xyz, feat, offset, new_offset, use_xyz=False)
+
+    def test_fused_50run_idx_bitwise_stable(self):
+        # TODO⑦: 50 连跑 idx 逐位稳定（连跑义务加严档; 每轮全新 .npu() 搬运）
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([6, 8], [2, 3], 5, 48)
+        base_out = base_idx = None
+        for run in range(self.NSAMPLE_STABILITY):
+            with torch.no_grad():
+                out, idx = queryandgroup_op(4, xyz.npu(), new_xyz.npu(), feat.npu(), None,
+                                            offset.npu(), new_offset.npu(), use_xyz=True, return_indx=True)
+            out, idx = out.cpu(), idx.cpu()
+            if run == 0:
+                base_out, base_idx = out, idx
+            self.assertTrue(bool(torch.equal(out, base_out) and torch.equal(idx, base_idx)),
+                            f"run{run}: 连跑逐位失配（KAG 竞态防御判据）")
+
+    def test_fused_grad_vs_golden_autograd(self):
+        # 修复回归: grad 态 + return_indx=False 融合路径 backward vs golden CPU autograd
+        xyz, new_xyz, feat, offset, new_offset = self._make_data([6, 8], [3, 3], 5, 49)
+        g = torch.Generator().manual_seed(50)
+        out0 = queryandgroup_golden(4, xyz, new_xyz, feat, None, offset, new_offset, use_xyz=True)
+        gout = torch.randn(out0.shape, generator=g, dtype=torch.float32)
+        xyz_c = xyz.clone().requires_grad_(True)
+        new_c = new_xyz.clone().requires_grad_(True)
+        feat_c = feat.clone().requires_grad_(True)
+        queryandgroup_golden(4, xyz_c, new_c, feat_c, None, offset, new_offset, use_xyz=True).backward(gout)
+        xyz_n = xyz.npu().clone().requires_grad_(True)
+        new_n = new_xyz.npu().clone().requires_grad_(True)
+        feat_n = feat.npu().clone().requires_grad_(True)
+        out_n = queryandgroup_op(4, xyz_n, new_n, feat_n, None, offset.npu(), new_offset.npu(), use_xyz=True)
+        out_n.backward(gout.npu())
+        for tag, gc, gn in (("grad_xyz", xyz_c.grad, xyz_n.grad),
+                            ("grad_new_xyz", new_c.grad, new_n.grad),
+                            ("grad_feat", feat_c.grad, feat_n.grad)):
+            self.assertIsNotNone(gn, f"{tag}: NPU grad 缺失（回归）")
+            self.assertTrue(bool(torch.allclose(gn.cpu(), gc, rtol=GRAD_RTOL, atol=GRAD_ATOL)),
+                            f"{tag}: grad beyond rtol={GRAD_RTOL}/atol={GRAD_ATOL}")
 
 
 if __name__ == "__main__":
