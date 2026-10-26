@@ -33,3 +33,6 @@ def _make_module_callable(mod, fn):
 from .knn_query import knn_query as knn_query_fn  # noqa: F401
 from . import knn_query as _knn_query_mod
 _make_module_callable(_knn_query_mod, knn_query_fn)
+from .dot_prod_with_idx_v3 import dot_prod_with_idx_v3 as dot_prod_with_idx_v3_fn  # noqa: F401
+from . import dot_prod_with_idx_v3 as _dot_prod_with_idx_v3_mod
+_make_module_callable(_dot_prod_with_idx_v3_mod, dot_prod_with_idx_v3_fn)

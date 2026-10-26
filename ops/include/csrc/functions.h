@@ -106,6 +106,15 @@ at::Tensor npu_dot_prod_with_idx(const at::Tensor &q, const at::Tensor &index, c
     const at::Tensor &rel_idx);
 std::tuple<at::Tensor, at::Tensor> npu_dot_prod_with_idx_backward(const at::Tensor &grad_out, const at::Tensor &q,
     const at::Tensor &index, const at::Tensor &table, const at::Tensor &rel_idx);
+// dot_prod_with_idx_v3（fwd+bwd 成对；n_max 为兼容透传 Attr）
+at::Tensor npu_dot_prod_with_idx_v3(const at::Tensor &q, const at::Tensor &index_q_offsets, int64_t n_max,
+    const at::Tensor &k, const at::Tensor &index_k, const at::Tensor &table_q, const at::Tensor &table_k,
+    const at::Tensor &rel_idx);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_dot_prod_with_idx_v3_grad(
+    const at::Tensor &grad_out, const at::Tensor &q, const at::Tensor &index_q_offsets, int64_t n_max,
+    const at::Tensor &k, const at::Tensor &index_k, const at::Tensor &table_q, const at::Tensor &table_k,
+    const at::Tensor &rel_idx);
 
 at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
 at::Tensor npu_interpolation_backward(const at::Tensor &grad_out, const at::Tensor &idx, const at::Tensor &weight,
