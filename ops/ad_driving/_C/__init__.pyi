@@ -256,6 +256,25 @@ def npu_attention_step1_v2_backward(
     k: torch.Tensor,
     n_max: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def npu_attention_step2_with_rel_pos_value_v2(
+    attn: torch.Tensor,
+    v: torch.Tensor,
+    index0_offsets: torch.Tensor,
+    index1: torch.Tensor,
+    table: torch.Tensor,
+    rel_idx: torch.Tensor,
+    n_max: int,
+) -> torch.Tensor: ...
+def npu_attention_step2_with_rel_pos_value_v2_backward(
+    grad_output: torch.Tensor,
+    attn: torch.Tensor,
+    v: torch.Tensor,
+    index0_offsets: torch.Tensor,
+    index1: torch.Tensor,
+    table: torch.Tensor,
+    rel_idx: torch.Tensor,
+    n_max: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 def gauss_focal_loss(
     pred: torch.Tensor,
     gaussian_target: torch.Tensor,
@@ -325,6 +344,8 @@ __all__ = [
     "npu_attention_step2_backward",
     "npu_attention_step1_v2",
     "npu_attention_step1_v2_backward",
+    "npu_attention_step2_with_rel_pos_value_v2",
+    "npu_attention_step2_with_rel_pos_value_v2_backward",
     "gauss_focal_loss",
     "gauss_focal_loss_grad",
     "npu_scatter_add",
