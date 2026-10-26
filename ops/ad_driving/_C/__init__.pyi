@@ -117,6 +117,16 @@ def npu_knn_query(
     nsample: int,
     pad_start: bool = ...,
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+
+def npu_knn_query_and_group(
+    feat: torch.Tensor,
+    xyz: torch.Tensor,
+    new_xyz: torch.Tensor,
+    offset: torch.Tensor,
+    new_offset: torch.Tensor,
+    nsample: int,
+    with_xyz: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]: ...
 def npu_kinectics(
     x: torch.Tensor, y: torch.Tensor, theta: torch.Tensor,
     v_r: torch.Tensor, a_steer: torch.Tensor,
@@ -234,6 +244,7 @@ __all__ = [
     "npu_l2_distance",
     "npu_grouping",
     "npu_grouping_grad",
+    "npu_knn_query_and_group",
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
     "npu_in_group_inds",

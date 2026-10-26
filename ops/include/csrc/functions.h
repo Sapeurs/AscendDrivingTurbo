@@ -135,4 +135,7 @@ at::Tensor npu_fake_tensor_quant_with_axis(const at::Tensor& inputs, const at::T
 at::Tensor npu_scatter_add(at::Tensor& src, at::Tensor& indices, c10::optional<at::Tensor> out,
     c10::optional<int> dim, c10::optional<int> dim_size);
 at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
+// knn_query_and_group（单 OpDef 融合 KNN+分组; xyz/new_xyz 为 (3,n)/(3,m) 转置布局, python 侧 t().contiguous()）
+std::tuple<at::Tensor, at::Tensor> npu_knn_query_and_group(const at::Tensor &feat, const at::Tensor &xyz,
+    const at::Tensor &new_xyz, const at::Tensor &offset, const at::Tensor &new_offset, int64_t nsample, bool with_xyz);
 #endif // CSRC_FUNCTIONS_H_
