@@ -89,6 +89,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_scatter_add", &npu_scatter_add, "scatter_add NPU version");
     // fake_tensor_quant
     m.def("npu_fake_tensor_quant", &npu_fake_tensor_quant, "fake_tensor_quant NPU version");
+    // npu_dot_prod_with_idx_v3（fwd+bwd 成对）
+    m.def("npu_dot_prod_with_idx_v3", &npu_dot_prod_with_idx_v3, "npu_dot_prod_with_idx_v3 NPU version");
+    m.def("npu_dot_prod_with_idx_v3_grad", &npu_dot_prod_with_idx_v3_grad, "npu_dot_prod_with_idx_v3_grad NPU version");
     m.def("npu_fake_tensor_quant_inplace", &npu_fake_tensor_quant_inplace, "fake_tensor_quant_inplace NPU version");
     m.def("npu_fake_tensor_quant_with_axis", &npu_fake_tensor_quant_with_axis, "fake_tensor_quant_with_axis NPU version");
 }

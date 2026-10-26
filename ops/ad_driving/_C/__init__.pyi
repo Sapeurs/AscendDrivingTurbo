@@ -199,6 +199,27 @@ def npu_dot_prod_with_idx_backward(
     table: torch.Tensor,
     rel_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+def npu_dot_prod_with_idx_v3(
+    q: torch.Tensor,
+    index_q_offsets: torch.Tensor,
+    n_max: int,
+    k: torch.Tensor,
+    index_k: torch.Tensor,
+    table_q: torch.Tensor,
+    table_k: torch.Tensor,
+    rel_idx: torch.Tensor,
+) -> torch.Tensor: ...
+def npu_dot_prod_with_idx_v3_grad(
+    grad_out: torch.Tensor,
+    q: torch.Tensor,
+    index_q_offsets: torch.Tensor,
+    n_max: int,
+    k: torch.Tensor,
+    index_k: torch.Tensor,
+    table_q: torch.Tensor,
+    table_k: torch.Tensor,
+    rel_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 def gauss_focal_loss(
     pred: torch.Tensor,
     gaussian_target: torch.Tensor,
@@ -262,6 +283,8 @@ __all__ = [
     "npu_in_group_inds",
     "npu_dot_prod_with_idx",
     "npu_dot_prod_with_idx_backward",
+    "npu_dot_prod_with_idx_v3",
+    "npu_dot_prod_with_idx_v3_grad",
     "gauss_focal_loss",
     "gauss_focal_loss_grad",
     "npu_scatter_add",
