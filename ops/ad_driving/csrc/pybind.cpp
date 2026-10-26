@@ -92,6 +92,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_dot_prod_with_idx_v3（fwd+bwd 成对）
     m.def("npu_dot_prod_with_idx_v3", &npu_dot_prod_with_idx_v3, "npu_dot_prod_with_idx_v3 NPU version");
     m.def("npu_dot_prod_with_idx_v3_grad", &npu_dot_prod_with_idx_v3_grad, "npu_dot_prod_with_idx_v3_grad NPU version");
+    // npu_attention_step1_v2: q·k 段定位点积注意力权重（fwd/bwd 成对；5 输入 1 输出 / backward 双梯度）
+    m.def("npu_attention_step1_v2", &npu_attention_step1_v2, "npu_attention_step1_v2 NPU version");
+    m.def("npu_attention_step1_v2_backward", &npu_attention_step1_v2_backward,
+        "npu_attention_step1_v2_backward NPU version");
     m.def("npu_fake_tensor_quant_inplace", &npu_fake_tensor_quant_inplace, "fake_tensor_quant_inplace NPU version");
     m.def("npu_fake_tensor_quant_with_axis", &npu_fake_tensor_quant_with_axis, "fake_tensor_quant_with_axis NPU version");
 }
