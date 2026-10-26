@@ -132,6 +132,16 @@ at::Tensor npu_attention_step1_v2(const at::Tensor &q, const at::Tensor &k, cons
 std::tuple<at::Tensor, at::Tensor> npu_attention_step1_v2_backward(const at::Tensor &grad_out,
     const at::Tensor &index1, const at::Tensor &index0_offsets, const at::Tensor &q, const at::Tensor &k,
     int64_t n_max);
+// attention_step2_with_rel_pos_value_v2: 段定位相对位置编码 value 聚合（参考实现同构；fwd/bwd 成对）
+// 实参序约定见 ad_driving/csrc/AttentionStep2V2.cpp；hdim∈{16,32} 报错路径在桥接层抛
+// 显式异常（双道报错之首道）
+at::Tensor npu_attention_step2_with_rel_pos_value_v2(const at::Tensor &attn, const at::Tensor &v,
+    const at::Tensor &index0_offsets, const at::Tensor &index1, const at::Tensor &table, const at::Tensor &rel_idx,
+    int64_t n_max);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_attention_step2_with_rel_pos_value_v2_backward(
+    const at::Tensor &grad_output, const at::Tensor &attn, const at::Tensor &v, const at::Tensor &index0_offsets,
+    const at::Tensor &index1, const at::Tensor &table, const at::Tensor &rel_idx, int64_t n_max);
 
 at::Tensor npu_interpolation_forward(const at::Tensor &feat, const at::Tensor &idx, const at::Tensor &weight);
 at::Tensor npu_interpolation_backward(const at::Tensor &grad_out, const at::Tensor &idx, const at::Tensor &weight,
