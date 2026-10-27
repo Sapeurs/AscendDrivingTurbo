@@ -1,0 +1,1780 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nuScenes × nuPlan｜自动驾驶的「真题库」与「考场」</title>
+<meta name="description" content="用动画快速理解 nuScenes 多模态感知数据集与 nuPlan 闭环规划基准：定位、数据、标注、评测与生态关系。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='10' fill='none' stroke='%2333e0c6' stroke-width='2'/%3E%3Cpath d='M12 2 A10 10 0 0 1 20 8' fill='none' stroke='%2333e0c6' stroke-width='2.5'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='%23ffb454'/%3E%3C/svg%3E">
+<!-- 外部字体：改成非阻塞（media=print 先不阻塞渲染，加载完成再切回 all） -->
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Chakra+Petch:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;700;900&display=swap" media="print" onload="this.media='all'">
+<!-- ECharts：异步加载，失败不影响页面；加载成功后由 __echartsLoaded 升级图表 -->
+<script src="https://fastly.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" async onload="if(window.__echartsLoaded)window.__echartsLoaded()"></script>
+<style>
+:root{
+  --bg:#0a1220;
+  --bg2:#0c1628;
+  --panel:#101c33;
+  --panel2:#15243f;
+  --line:#1e3152;
+  --line2:#2a4170;
+  --ink:#e9f0fb;
+  --ink2:#9fb2ce;
+  --ink3:#6e82a3;
+  --cyan:#33e0c6;
+  --amber:#ffb454;
+  --violet:#8f7bf7;
+  --red:#ff5d6e;
+  --blue:#4aa8ff;
+  --mono:'Chakra Petch','Noto Sans SC',ui-monospace,'Cascadia Code',Consolas,monospace;
+  --sans:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg);color:var(--ink);font-family:var(--sans);
+  font-size:16px;line-height:1.75;overflow-x:hidden;-webkit-font-smoothing:antialiased;
+}
+::selection{background:rgba(51,224,198,.28)}
+a{color:var(--cyan);text-decoration:none}
+a:hover{text-decoration:underline}
+img{display:block;max-width:100%}
+.wrap{max-width:1140px;margin:0 auto;padding:0 22px}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+/* ===== 导航 ===== */
+.nav{
+  position:fixed;top:0;left:0;right:0;z-index:60;
+  background:rgba(10,18,32,.82);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--line);
+}
+.nav-in{max-width:1140px;margin:0 auto;padding:0 22px;height:56px;display:flex;align-items:center;gap:26px}
+.brand{font-family:var(--mono);font-weight:700;font-size:15px;letter-spacing:.06em;color:var(--ink);white-space:nowrap;display:flex;align-items:center;gap:8px}
+.brand i{width:18px;height:18px;border-radius:50%;border:1.5px solid var(--cyan);position:relative;display:inline-block;flex:none}
+.brand i::after{content:"";position:absolute;inset:4px;border-radius:50%;background:var(--amber)}
+.nav-links{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;flex:1;justify-content:flex-end}
+.nav-links::-webkit-scrollbar{display:none}
+.nav-links a{
+  color:var(--ink2);font-size:14px;padding:6px 12px;border-radius:8px;white-space:nowrap;
+  font-family:var(--mono);letter-spacing:.02em;text-decoration:none;transition:color .15s,background .15s;
+}
+.nav-links a:hover{color:var(--ink);background:rgba(255,255,255,.06)}
+.nav-links a.active{color:var(--cyan);background:rgba(51,224,198,.08)}
+
+/* ===== 通用区块 ===== */
+section{padding:84px 0;position:relative}
+section.alt{background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.sec-head{display:flex;align-items:baseline;gap:18px;margin-bottom:30px}
+.sec-no{font-family:var(--mono);font-weight:700;font-size:15px;color:var(--cyan);letter-spacing:.08em;flex:none;border:1px solid rgba(51,224,198,.4);border-radius:8px;padding:2px 9px;transform:translateY(-2px)}
+.sec-head h2{font-size:clamp(24px,3.2vw,34px);font-weight:900;letter-spacing:.01em}
+.sec-head .lead{color:var(--ink2);max-width:820px;margin-top:6px;font-size:15.5px}
+h3{font-size:19px;font-weight:700;margin-bottom:10px}
+p.lead{color:var(--ink2)}
+.note{color:var(--ink3);font-size:13px}
+
+/* ===== Hero ===== */
+.hero{min-height:96vh;display:flex;flex-direction:column;justify-content:center;overflow:hidden;padding:96px 0 40px}
+.hero-bg{position:absolute;inset:0;pointer-events:none}
+.hero-bg canvas{width:100%;height:100%;display:block;opacity:.85}
+.hero-scrim{position:absolute;inset:0;background:
+  radial-gradient(1200px 500px at 70% 40%,transparent 0%,rgba(10,18,32,.12) 45%,rgba(10,18,32,.88) 100%),
+  linear-gradient(180deg,rgba(10,18,32,0) 30%,rgba(10,18,32,.92) 100%)}
+.hero-in{position:relative;z-index:2;max-width:1140px;margin:0 auto;padding:0 22px}
+.hero-eyebrow{display:inline-flex;align-items:center;gap:10px;font-family:var(--mono);font-size:13px;letter-spacing:.22em;color:var(--cyan);margin-bottom:20px;border:1px solid rgba(51,224,198,.35);border-radius:999px;padding:6px 16px;background:rgba(51,224,198,.06)}
+.hero-eyebrow b{width:7px;height:7px;border-radius:50%;background:var(--cyan);animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+.hero h1{font-size:clamp(34px,7vw,64px);font-weight:900;line-height:1.12;letter-spacing:.01em;max-width:820px}
+.hero h1 .x{color:var(--cyan);font-family:var(--mono)}
+.hero h1 .nu{color:var(--amber)}
+.hero h1 .plan{color:var(--violet)}
+.hero-sub{font-size:clamp(17px,2.2vw,22px);font-weight:500;color:var(--ink);margin:16px 0 8px;max-width:760px}
+.hero-desc{color:var(--ink2);max-width:680px;font-size:15.5px}
+.hero-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+.btn{
+  display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;
+  font-family:var(--mono);font-size:14px;font-weight:600;letter-spacing:.02em;cursor:pointer;text-decoration:none;transition:transform .15s,box-shadow .15s,background .15s;border:1px solid var(--line2);
+}
+.btn:hover{transform:translateY(-2px);text-decoration:none}
+.btn-cy{background:rgba(51,224,198,.12);border-color:rgba(51,224,198,.5);color:var(--cyan)}
+.btn-cy:hover{background:rgba(51,224,198,.2);box-shadow:0 0 24px rgba(51,224,198,.25)}
+.btn-vi{background:rgba(143,123,247,.12);border-color:rgba(143,123,247,.5);color:var(--violet)}
+.btn-vi:hover{background:rgba(143,123,247,.22);box-shadow:0 0 24px rgba(143,123,247,.25)}
+.btn-ghost{background:transparent;border-color:var(--line2);color:var(--ink2)}
+.btn-ghost:hover{color:var(--ink);border-color:var(--ink3)}
+.hero-meta{display:flex;flex-wrap:wrap;gap:26px;margin-top:40px;font-family:var(--mono)}
+.hero-meta .m b{display:block;font-size:24px;color:var(--ink)}
+.hero-meta .m span{font-size:12px;color:var(--ink3);letter-spacing:.08em}
+.hero-hint{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);z-index:2;color:var(--ink3);font-family:var(--mono);font-size:12px;letter-spacing:.2em;animation:drift 2.2s ease-in-out infinite}
+@keyframes drift{0%,100%{transform:translate(-50%,0);opacity:.7}50%{transform:translate(-50%,6px);opacity:.25}}
+
+/* ===== 概览：链路 ===== */
+.pipeline{margin-top:26px;padding:26px 22px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0))}
+.pipe-row{display:flex;align-items:stretch;justify-content:space-between;gap:0}
+.pipe-node{flex:1;text-align:center;position:relative;min-width:0}
+.pipe-node .icon{width:52px;height:52px;margin:0 auto 10px;border-radius:14px;display:flex;align-items:center;justify-content:center;border:1px solid var(--line2);background:var(--panel);font-family:var(--mono);font-weight:700;font-size:13px;color:var(--ink)}
+.pipe-node.sense .icon{color:var(--cyan);border-color:rgba(51,224,198,.45)}
+.pipe-node.perc .icon{color:var(--amber);border-color:rgba(255,180,84,.45)}
+.pipe-node.pred .icon{color:var(--blue);border-color:rgba(74,168,255,.45)}
+.pipe-node.plan .icon{color:var(--violet);border-color:rgba(143,123,247,.45)}
+.pipe-node.ctrl .icon{color:var(--red);border-color:rgba(255,93,110,.45)}
+.pipe-node .nm{font-size:14px;font-weight:700}
+.pipe-node .en{font-family:var(--mono);font-size:11px;color:var(--ink3);letter-spacing:.06em}
+.pipe-conn{flex:none;width:clamp(14px,4vw,44px);display:flex;align-items:center;justify-content:center}
+.pipe-conn svg{width:100%;height:18px}
+.pipe-conn path{stroke:var(--line2);stroke-width:1.6;stroke-dasharray:5 4;animation:flow 1.1s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-18}}
+.pipe-cover{display:flex;flex-wrap:wrap;gap:14px;margin-top:22px;padding-top:18px;border-top:1px dashed var(--line)}
+.pipe-cover .cov{flex:1;min-width:240px;display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--panel)}
+.pipe-cover .cov .tag{flex:none;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.1em;border-radius:6px;padding:3px 8px;margin-top:3px}
+.tag-nu{color:var(--cyan);background:rgba(51,224,198,.12);border:1px solid rgba(51,224,198,.35)}
+.tag-np{color:var(--violet);background:rgba(143,123,247,.12);border:1px solid rgba(143,123,247,.35)}
+.pipe-cover .cov b{display:block;font-size:14.5px}
+.pipe-cover .cov p{font-size:13px;color:var(--ink2);margin-top:2px}
+.kv-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;margin-top:22px}
+.kv-card{border:1px solid var(--line);border-radius:14px;padding:22px 24px;background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,0));display:flex;flex-direction:column;gap:8px;transition:border-color .2s,transform .2s}
+.kv-card:hover{border-color:var(--line2);transform:translateY(-2px)}
+.kv-card .k{font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:var(--ink3)}
+.kv-card .v{font-size:15.5px;font-weight:500;color:var(--ink2)}
+.kv-card .v b{color:var(--ink);font-weight:700}
+.kv-cy{border-top:2px solid var(--cyan)}
+.kv-vi{border-top:2px solid var(--violet)}
+
+/* ===== 数字卡片 ===== */
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:26px}
+.stat-grid-4{grid-template-columns:repeat(4,1fr)}
+.stat{border:1px solid var(--line);border-radius:14px;padding:20px 20px 18px;background:var(--panel);position:relative;overflow:hidden}
+.stat::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sc,var(--cyan));opacity:.85}
+.stat .num{font-family:var(--mono);font-weight:700;font-size:clamp(26px,3vw,34px);line-height:1.1;letter-spacing:.01em}
+.stat .num .unit{font-size:14px;color:var(--ink3);margin-left:4px;font-weight:600}
+.stat .lab{font-size:13px;color:var(--ink2);margin-top:4px}
+.stat .sub{font-size:12px;color:var(--ink3);margin-top:2px}
+
+/* ===== 图片 ===== */
+.img-duo{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:24px}
+.img-card{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel)}
+.img-card img{width:100%;object-fit:cover;aspect-ratio:16/10}
+.img-card figcaption{padding:10px 14px;font-size:12.5px;color:var(--ink3)}
+.img-card figcaption b{color:var(--ink2);font-weight:600}
+
+/* ===== 传感器演示 ===== */
+.demo-wrap{margin-top:24px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:18px 18px 14px}
+.demo-stage{position:relative;border-radius:12px;background:radial-gradient(120% 120% at 50% 30%,#0e1c33 0%,#0a1424 70%);border:1px solid var(--line)}
+.demo-stage canvas{width:100%;height:auto;display:block}
+.demo-legend{display:flex;flex-wrap:wrap;gap:16px;margin:14px 2px 0}
+.demo-legend span{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink2);font-family:var(--mono)}
+.demo-legend i{width:10px;height:10px;border-radius:50%;flex:none}
+.demo-ctrl{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+.demo-ctrl .btn{padding:8px 16px;font-size:13px}
+
+/* ===== 标注演示 ===== */
+.ann-demo{border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-top:24px;background:var(--panel)}
+.ann-stage{position:relative;padding:6px}
+.ann-stage svg{width:100%;height:auto;display:block}
+.ann-ticker{display:flex;align-items:center;gap:12px;padding:10px 16px;border-top:1px solid var(--line);font-family:var(--mono);font-size:13px;color:var(--ink2)}
+.ann-ticker .tick{font-weight:700;color:var(--cyan)}
+.chip-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chip{font-family:var(--mono);font-size:12px;color:var(--ink2);border:1px solid var(--line2);border-radius:999px;padding:3px 12px;background:rgba(255,255,255,.03)}
+
+/* ===== 闭环循环 ===== */
+.loop-wrap{margin-top:24px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:20px 18px 16px}
+.loop-svg{max-width:880px;margin:0 auto}
+
+/* ===== 模式切换（开环/闭环） ===== */
+.mode-wrap{margin-top:24px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:18px}
+.mode-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.mode-tab{font-family:var(--mono);font-size:13.5px;padding:8px 16px;border-radius:9px;border:1px solid var(--line2);color:var(--ink2);cursor:pointer;background:transparent;transition:all .15s}
+.mode-tab:hover{color:var(--ink)}
+.mode-tab.on{color:var(--cyan);border-color:rgba(51,224,198,.55);background:rgba(51,224,198,.1)}
+.mode-stage{position:relative;border-radius:12px;background:#0a1424;border:1px solid var(--line);overflow:hidden}
+.mode-scene{display:none;padding:8px}
+.mode-scene svg{width:100%;height:auto;display:block}
+.mode-scene.on{display:block}
+.mode-desc{margin-top:14px;font-size:14px;color:var(--ink2);min-height:58px}
+.mode-desc b{color:var(--ink);font-weight:700}
+
+/* ===== 场景卡片 ===== */
+.scn-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:24px}
+.scn{border:1px solid var(--line);border-radius:14px;padding:16px 16px 14px;background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,0));transition:border-color .2s,transform .2s}
+.scn:hover{border-color:var(--line2);transform:translateY(-2px)}
+.scn svg{width:100%;height:64px;margin-bottom:10px}
+.scn b{display:block;font-size:14px;margin-bottom:3px}
+.scn p{font-size:12.5px;color:var(--ink2)}
+
+/* ===== 指标 ===== */
+.metric-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:24px}
+.metric{border:1px solid var(--line);border-radius:14px;padding:18px 16px;background:var(--panel);position:relative;overflow:hidden}
+.metric::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sc,var(--violet))}
+.metric .ic{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--sc,var(--violet));letter-spacing:.06em}
+.metric b{display:block;font-size:14.5px;margin-top:6px}
+.metric p{font-size:12.5px;color:var(--ink2);margin-top:3px}
+.metric-group{font-family:var(--mono);font-size:11.5px;letter-spacing:.14em;color:var(--ink3);margin:22px 0 4px}
+
+/* ===== 表格 ===== */
+.tbl-wrap{margin-top:24px;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:14px}
+colgroup col:first-child{width:22%}
+colgroup col:nth-child(2){width:39%}
+colgroup col:nth-child(3){width:39%}
+th{font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;color:var(--ink2);text-align:left;background:var(--panel2);padding:12px 16px;border-bottom:1px solid var(--line)}
+td{padding:11px 16px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--ink2)}
+td:first-child{color:var(--ink3);font-family:var(--mono);font-size:12.5px}
+tr:last-child td{border-bottom:none}
+td b{color:var(--ink);font-weight:600}
+.cy-td{color:var(--cyan)!important}
+.vi-td{color:var(--violet)!important}
+
+/* ===== 图表 ===== */
+.chart-box{margin-top:20px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:16px 14px 6px}
+.chart-title{font-size:14px;font-weight:700;padding:0 6px 4px}
+.chart-sub{font-size:12px;color:var(--ink3);padding:0 6px 8px}
+.chart{width:100%;height:300px}
+.chart-sm{height:260px}
+
+/* ===== 家族树 ===== */
+.tree-wrap{margin-top:24px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:20px}
+.tree-svg{width:100%;height:auto;display:block}
+
+/* ===== 时间轴 ===== */
+.timeline{margin-top:30px;display:grid;grid-template-columns:repeat(6,1fr);gap:14px}
+.tl-col{display:flex;flex-direction:column;text-align:center;min-width:0}
+.tl-year{font-family:var(--mono);font-weight:700;font-size:15px;color:var(--cyan);padding-bottom:10px}
+.tl-track{position:relative;height:26px;display:flex;align-items:center;justify-content:center;margin:0 0 14px}
+.tl-track::before,.tl-track::after{content:"";position:absolute;top:50%;height:2px;background:var(--line2);width:50%}
+.tl-track::before{left:0;transform:translateX(calc(-100% + 9px))}
+.tl-track::after{right:0;transform:translateX(calc(100% - 9px))}
+.tl-col:first-child .tl-track::before{display:none}
+.tl-col:last-child .tl-track::after{display:none}
+.tl-dot{width:14px;height:14px;border-radius:50%;background:var(--cyan);box-shadow:0 0 0 5px rgba(51,224,198,.14);position:relative;z-index:2;flex:none}
+.tl-col:nth-child(even) .tl-dot{background:var(--violet);box-shadow:0 0 0 5px rgba(143,123,247,.14)}
+.tl-card{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:12px 12px 11px;font-size:12.5px;color:var(--ink2);text-align:left;height:100%}
+.tl-card b{display:block;font-size:13.5px;color:var(--ink);margin-bottom:4px}
+
+/* ===== Footer ===== */
+footer{border-top:1px solid var(--line);background:var(--bg2);padding:46px 0 54px}
+.foot-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:34px}
+footer h4{font-size:14px;margin-bottom:12px;color:var(--ink)}
+footer ul{list-style:none}
+footer li{font-size:13.5px;color:var(--ink2);margin-bottom:7px}
+footer li a{color:var(--ink2);border-bottom:1px dashed var(--line2);text-decoration:none}
+footer li a:hover{color:var(--cyan);border-color:var(--cyan)}
+.foot-note{font-size:12.5px;color:var(--ink3);margin-top:18px;line-height:1.9}
+
+/* ===== 响应式 ===== */
+@media (max-width:900px){
+  section{padding:64px 0}
+  .stat-grid{grid-template-columns:repeat(2,1fr)}
+  .stat-grid-4{grid-template-columns:repeat(2,1fr)}
+  .metric-grid{grid-template-columns:repeat(2,1fr)}
+  .scn-grid{grid-template-columns:repeat(2,1fr)}
+  .timeline{grid-template-columns:1fr;gap:0}
+  .tl-col{flex-direction:row;align-items:flex-start;text-align:left;gap:14px;padding:0 0 18px}
+  .tl-year{padding:4px 0 0;width:76px;flex:none}
+  .tl-track{width:26px;height:auto;flex:none;margin:0;align-self:stretch}
+  .tl-track::before,.tl-track::after{width:2px;left:50%;top:auto}
+  .tl-track::before{top:0;transform:translateY(calc(-100% + 9px))}
+  .tl-track::after{bottom:0;transform:translateY(calc(100% - 9px))}
+  .tl-col:first-child .tl-track::before{display:none}
+  .tl-col:last-child .tl-track::after{display:none}
+  .tl-dot{flex:none}
+  .tl-card{flex:1;height:auto}
+  .img-duo{grid-template-columns:1fr}
+  .kv-grid{grid-template-columns:1fr}
+  .pipe-row{flex-direction:column;gap:10px}
+  .pipe-conn{transform:rotate(90deg);width:18px;height:30px;margin:0 auto}
+  .pipe-node{display:flex;align-items:center;gap:14px;text-align:left}
+  .pipe-node .icon{margin:0;flex:none}
+  .pipe-node .nm{font-size:15px}
+  .foot-grid{grid-template-columns:1fr}
+  .hero{padding:84px 0 56px}
+  .hero-meta{gap:18px}
+}
+@media (max-width:560px){
+  .stat-grid{grid-template-columns:1fr 1fr;gap:10px}
+  .metric-grid{grid-template-columns:1fr 1fr;gap:10px}
+  .scn-grid{grid-template-columns:1fr 1fr;gap:10px}
+  .nav-in{gap:14px}
+  .nav-links a{font-size:12.5px;padding:5px 9px}
+  .sec-head{flex-direction:column;align-items:flex-start;gap:8px}
+  .hero-actions .btn{flex:1;justify-content:center}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
+  .hero-eyebrow b{animation:none}
+}
+
+/* ===== 真实数据视频 ===== */
+.video-box{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel);margin-top:24px}
+.video-box video{width:100%;height:auto;display:block;background:url('assets/video/poster.jpg') center / contain no-repeat #000;min-height:180px}
+.video-cap{padding:10px 16px;font-size:12.5px;color:var(--ink3);border-top:1px solid var(--line);line-height:1.7}
+.video-more{margin-top:14px;font-size:14px;color:var(--ink2)}
+.video-more a{display:inline-block;margin:6px 16px 0 0;font-family:var(--mono);font-size:13px}
+
+/* ===== 内置数据查看器 ===== */
+.viewer{margin-top:26px}
+.vtab{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.vtab button{font-family:var(--mono);font-size:13px;color:var(--ink2);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 16px;cursor:pointer;transition:all .18s;min-height:44px}
+.vtab button.active{color:#05121f;background:var(--cyan);border-color:var(--cyan);font-weight:600}
+.vtab button .vtag{display:block;font-family:var(--sans);font-size:11px;color:var(--ink3);font-weight:400;margin-top:2px}
+.vtab button.active .vtag{color:rgba(5,18,31,.72)}
+.vbox{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+.vstatus{display:flex;align-items:center;gap:8px;padding:9px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink3);flex-wrap:wrap}
+.vstatus .dot{width:8px;height:8px;border-radius:50%;background:var(--amber);flex:0 0 auto}
+.vstatus.real .dot{background:var(--cyan)}
+.vstage{display:grid;grid-template-columns:1fr 320px;gap:0}
+.vstage .bev-wrap{position:relative;min-height:360px;background:#070d18}
+.vstage canvas.bev{display:block;width:100%;height:100%;min-height:360px;touch-action:none;cursor:grab}
+.vstage canvas.bev:active{cursor:grabbing}
+.vbev-cap{position:absolute;left:12px;top:10px;font-size:11px;color:var(--ink3);pointer-events:none;font-family:var(--mono)}
+.vzoom{position:absolute;right:12px;top:10px;display:flex;flex-direction:column;gap:6px}
+.vzoom button{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:#0e1a2e;color:var(--cyan);font-size:16px;font-family:var(--mono);cursor:pointer;line-height:1}
+.vzoom button:hover{border-color:var(--cyan)}
+.vcam-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:8px;background:#070d18;border-left:1px solid var(--line)}
+.vcam{position:relative;aspect-ratio:16/10;border-radius:6px;overflow:hidden;background:#0a1424;border:1px solid var(--line)}
+.vcam img{width:100%;height:100%;object-fit:cover;display:block}
+.vcam .cap{position:absolute;left:0;bottom:0;right:0;font-size:9.5px;color:#cfe3f5;background:linear-gradient(180deg,rgba(7,13,24,0),rgba(7,13,24,.82));padding:8px 6px 4px;font-family:var(--mono)}
+.vcam .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--ink3);font-size:10.5px;text-align:center;padding:6px;line-height:1.6;font-family:var(--mono)}
+.vctrl{display:flex;align-items:center;gap:12px;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
+.vctrl button.pb{width:44px;height:44px;flex:0 0 auto;border-radius:10px;border:1px solid var(--line);background:#0e1a2e;color:var(--cyan);cursor:pointer;font-size:14px;font-family:var(--mono)}
+.vctrl button.pb:hover{border-color:var(--cyan)}
+.vctrl input[type=range]{flex:1;min-width:140px;accent-color:var(--cyan);height:4px;cursor:pointer}
+.vframe{font-family:var(--mono);font-size:12px;color:var(--ink2);min-width:86px;text-align:right}
+.vsw{display:flex;gap:6px;flex-wrap:wrap}
+.vsw button{font-size:12px;color:var(--ink2);background:#0e1a2e;border:1px solid var(--line);border-radius:8px;padding:7px 11px;cursor:pointer;min-height:36px;font-family:var(--mono)}
+.vsw button.on{color:#05121f;background:var(--cyan);border-color:var(--cyan)}
+.vnote{margin-top:12px;font-size:12.5px;color:var(--ink3);line-height:1.8}
+.vnote code{color:var(--cyan);font-family:var(--mono);font-size:12px}
+@media (max-width:900px){.vstage{grid-template-columns:1fr}.vcam-grid{border-left:0;border-top:1px solid var(--line);grid-template-columns:repeat(3,1fr)}}
+
+/* ===== 场景/模式动画 ===== */
+.ghost{animation:flow 1.1s linear infinite}
+.loop-arrow{fill:none;stroke:#33e0c6;stroke-width:2.4;stroke-dasharray:8 6;animation:flow 1.3s linear infinite}
+.m-car-other{animation:mOther 7s linear infinite}
+.m-car-ego1{animation:mEgo1 7s linear infinite}
+.m-car-ego2{animation:mEgo2 7s linear infinite}
+.m-car-ego3{animation:mEgo3 7s linear infinite}
+.m-car-react{animation:mAgent3 7s linear infinite}
+@keyframes mOther{0%{transform:translate(-90px,0)}100%{transform:translate(900px,0)}}
+@keyframes mEgo1{0%{transform:translate(-90px,0)}100%{transform:translate(900px,0)}}
+@keyframes mEgo2{0%{transform:translate(-50px,178px)}30%{transform:translate(300px,158px)}62%{transform:translate(560px,130px)}100%{transform:translate(920px,116px)}}
+@keyframes mEgo3{0%{transform:translate(-50px,178px)}28%{transform:translate(290px,166px)}58%{transform:translate(540px,140px)}100%{transform:translate(880px,126px)}}
+@keyframes mAgent3{0%{transform:translate(-40px,105px)}42%{transform:translate(400px,105px)}56%{transform:translate(470px,105px)}72%{transform:translate(470px,105px)}100%{transform:translate(880px,105px)}}
+.scn-mv1{animation:mvA 3.4s ease-in-out infinite alternate}
+@keyframes mvA{from{transform:translate(14px,8px)}to{transform:translate(92px,8px)}}
+.scn-mv2{animation:mvB 3s linear infinite}
+@keyframes mvB{from{transform:translate(22px,40px)}to{transform:translate(98px,8px)}}
+.scn-mv4{animation:mvD 2.6s ease-in-out infinite alternate}
+@keyframes mvD{from{transform:translate(60px,26px)}to{transform:translate(60px,44px)}}
+.ann-blink{animation:annTick 2s steps(1,end) infinite}
+@keyframes annTick{0%,49.9%{opacity:1}50%,99.9%{opacity:.08}}
+</style>
+</head>
+<body>
+<script src="assets/viewer-data/nuscenes-scene0061/data.js"></script>
+<script src="assets/viewer-data/nuplan-2021_05_12_22_00_38_veh-35_01008_01518/data.js"></script>
+
+<nav class="nav" aria-label="页面导航">
+  <div class="nav-in">
+    <div class="brand"><i></i>nuScenes&nbsp;×&nbsp;nuPlan</div>
+    <div class="nav-links" id="navLinks">
+      <a href="#overview" class="active">01 总览</a>
+      <a href="#nuscenes">02 nuScenes</a>
+      <a href="#nuplan">03 nuPlan</a>
+      <a href="#compare">04 对比</a>
+      <a href="#play">05 动手玩</a>
+      <a href="#timeline">06 时间线</a>
+      <a href="#sources">来源</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<!-- ===================== HERO ===================== -->
+<section class="hero" id="hero">
+  <div class="hero-bg" aria-hidden="true"><canvas id="heroCanvas"></canvas></div>
+  <div class="hero-scrim" aria-hidden="true"></div>
+  <div class="hero-in">
+    <div class="hero-eyebrow"><b></b>MOTIONAL · NUTONOMY 生态</div>
+    <h1>自动驾驶的 <span class="x">nuScenes</span> 与 <span class="plan">nuPlan</span><br>一个看清世界，一个开好车</h1>
+    <p class="hero-sub">同出一门的两个公开数据集 / 基准：一个为「感知」供血，一个为「规划」立考。</p>
+    <p class="hero-desc">nuScenes 是搭载完整传感器套件、带人类专家标注的多模态感知数据集；nuPlan 是全球首个大规模闭环规划基准。下面的动画带你快速看懂它们各自解决什么问题、数据长什么样、怎么评测。</p>
+    <div class="hero-actions">
+      <a class="btn btn-cy" href="#nuscenes">先看 nuScenes 感知数据集</a>
+      <a class="btn btn-vi" href="#nuplan">再看 nuPlan 规划基准</a>
+    </div>
+    <div class="hero-meta">
+      <div class="m"><b class="mono">1000</b><span>nuScenes 场景</span></div>
+      <div class="m"><b class="mono">1200h</b><span>nuPlan 驾驶日志</span></div>
+      <div class="m"><b class="mono">23</b><span>目标类别</span></div>
+      <div class="m"><b class="mono">4</b><span>采集城市</span></div>
+    </div>
+  </div>
+  <div class="hero-hint">SCROLL</div>
+</section>
+
+<!-- ===================== 01 总览 ===================== -->
+<section id="overview">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">01</span>
+      <div>
+        <h2>一眼看懂：它们各管自动驾驶的哪一环</h2>
+        <p class="lead">自动驾驶软件链路大致是「传感器 → 感知 → 预测 → 规划 → 控制」。nuScenes 站在链路左侧，为感知与预测提供<b>真实数据 + 人类标注的真值</b>；nuPlan 站在规划环节，用<b>驾驶日志 + 闭环模拟器</b>来训练和考核规划器。二者互补，不竞争。</p>
+      </div>
+    </div>
+
+    <div class="pipeline" aria-label="软件链路示意">
+      <div class="pipe-row">
+        <div class="pipe-node sense"><div class="icon">CAM<br>LID</div><div class="nm">传感器</div><div class="en">SENSOR</div></div>
+        <div class="pipe-conn"><svg viewBox="0 0 44 18" aria-hidden="true"><path d="M1 9 H43 M38 4 L43 9 L38 14" fill="none"/></svg></div>
+        <div class="pipe-node perc"><div class="icon">3D<br>BOX</div><div class="nm">感知</div><div class="en">PERCEPTION</div></div>
+        <div class="pipe-conn"><svg viewBox="0 0 44 18" aria-hidden="true"><path d="M1 9 H43 M38 4 L43 9 L38 14" fill="none"/></svg></div>
+        <div class="pipe-node pred"><div class="icon">PATH</div><div class="nm">预测</div><div class="en">PREDICTION</div></div>
+        <div class="pipe-conn"><svg viewBox="0 0 44 18" aria-hidden="true"><path d="M1 9 H43 M38 4 L43 9 L38 14" fill="none"/></svg></div>
+        <div class="pipe-node plan"><div class="icon">TRAJ</div><div class="nm">规划</div><div class="en">PLANNING</div></div>
+        <div class="pipe-conn"><svg viewBox="0 0 44 18" aria-hidden="true"><path d="M1 9 H43 M38 4 L43 9 L38 14" fill="none"/></svg></div>
+        <div class="pipe-node ctrl"><div class="icon">ACC</div><div class="nm">控制</div><div class="en">CONTROL</div></div>
+      </div>
+      <div class="pipe-cover">
+        <div class="cov"><span class="tag tag-nu">nuScenes</span><div><b>数据与真值侧：模型「看懂路」</b><p>多传感器原始数据 + 逐帧 3D 标注，训练并评测检测、跟踪、预测等感知模块。</p></div></div>
+        <div class="cov"><span class="tag tag-np">nuPlan</span><div><b>评测侧：模型「开对车」</b><p>大规模驾驶日志 + 闭环模拟器 + 规划指标，训练并考核端到端或模块化规划器。</p></div></div>
+      </div>
+    </div>
+
+    <div class="kv-grid">
+      <div class="kv-card kv-cy">
+        <span class="k">身份 / IDENTITY</span>
+        <div class="v"><b>感知数据集（真题库）</b>—— 2019 年发布，第一个带完整自动驾驶传感器套件的公开数据集</div>
+      </div>
+      <div class="kv-card kv-vi">
+        <span class="k">身份 / IDENTITY</span>
+        <div class="v"><b>规划基准（考场）</b>—— 2021 年起发布，世界第一个大规模闭环规划基准</div>
+      </div>
+      <div class="kv-card kv-cy">
+        <span class="k">回答的问题 / QUESTION</span>
+        <div class="v">模型能不能<b>认出</b>路上的车、人、障碍物，并预测它们接下来去哪？</div>
+      </div>
+      <div class="kv-card kv-vi">
+        <span class="k">回答的问题 / QUESTION</span>
+        <div class="v">模型能不能<b>开</b>得安全、合规、舒适、有效率——在仿真里真的开一遍？</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 02 nuScenes ===================== -->
+<section id="nuscenes">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">02</span>
+      <div>
+        <h2>nuScenes：把「真实世界」做成带答案的习题册</h2>
+        <p class="lead">2019 年发布，来自 Motional（原 nuTonomy）。它是第一个搭载<b>完整自动驾驶传感器套件</b>（6 相机 + 5 毫米波雷达 + 1 激光雷达 + GPS/IMU）的大规模公开数据集，采集于<b>波士顿与新加坡</b>两座拥堵城市，由人类专家逐帧标注。感知模型的「地基」大多从这里打起。</p>
+      </div>
+    </div>
+
+    <div class="img-duo">
+      <figure class="img-card">
+        <img src="assets/sensor-layout.jpg" alt="nuScenes 数据采集车传感器布局俯视图">
+        <figcaption><b>官方传感器布局</b>——车顶 LIDAR + IMU，车身 6 相机与 5 雷达，全 360° 覆盖（图源：nuScenes 论文 Figure 2）</figcaption>
+      </figure>
+      <figure class="img-card">
+        <img src="assets/six-camera.jpg" alt="nuScenes 六相机同时刻视野拼接图">
+        <figcaption><b>同一时刻的 6 路相机</b>——前/前右/后右/后/后左/前左，环视一圈（图源：公开技术文章插图）</figcaption>
+      </figure>
+    </div>
+
+    <div class="demo-wrap">
+      <div class="demo-stage">
+        <canvas id="sensorCanvas" width="1000" height="520" aria-label="传感器套件动画：6 相机视锥、5 雷达波束、1 旋转激光雷达"></canvas>
+      </div>
+      <div class="demo-legend">
+        <span><i style="background:var(--amber)"></i>6 × CAM 相机视锥</span>
+        <span><i style="background:var(--red)"></i>5 × RADAR 毫米波雷达</span>
+        <span><i style="background:var(--cyan)"></i>1 × LIDAR 旋转扫描</span>
+        <span><i style="background:var(--violet)"></i>规划参考轨迹（示意）</span>
+      </div>
+      <div class="demo-ctrl">
+        <button class="btn btn-ghost" id="sensorPause" type="button">暂停</button>
+        <button class="btn btn-ghost" id="sensorReset" type="button">重新播放</button>
+      </div>
+      <p class="note" style="margin-top:10px">动画为结构示意：自车居中，相机视锥（琥珀色）覆盖 360°，雷达（红色）提供远距探测，激光雷达（青色）以 10Hz 旋转出点云——每个关键帧都有完整 360° 观测。</p>
+    </div>
+
+    <div class="stat-grid">
+      <div class="stat" style="--sc:var(--cyan)"><div class="num">1000<span class="unit">段</span></div><div class="lab">精选驾驶场景</div><div class="sub">波士顿 / 新加坡，人工挑出</div></div>
+      <div class="stat" style="--sc:var(--cyan)"><div class="num">20<span class="unit">s</span></div><div class="lab">每段场景时长</div><div class="sub">连续 20 秒多模态记录</div></div>
+      <div class="stat" style="--sc:var(--cyan)"><div class="num">40k</div><div class="lab">关键帧</div><div class="sub">全量标注的采样帧</div></div>
+      <div class="stat" style="--sc:var(--amber)"><div class="num">2<span class="unit">Hz</span></div><div class="lab">3D 框标注频率</div><div class="sub">每 0.5s 一帧，全数据集覆盖</div></div>
+      <div class="stat" style="--sc:var(--amber)"><div class="num">23</div><div class="lab">目标类别</div><div class="sub">另附可见性 / 活动 / 姿态属性</div></div>
+      <div class="stat" style="--sc:var(--violet)"><div class="num">1.4M</div><div class="lab">相机图像</div><div class="sub">6 相机 × 各关键帧</div></div>
+      <div class="stat" style="--sc:var(--violet)"><div class="num">390k</div><div class="lab">激光雷达帧</div><div class="sub">360° 点云</div></div>
+      <div class="stat" style="--sc:var(--violet)"><div class="num">1.4M</div><div class="lab">毫米波雷达帧</div><div class="sub">5 雷达同步采样</div></div>
+      <div class="stat" style="--sc:var(--red)"><div class="num">1.4M</div><div class="lab">3D 标注框</div><div class="sub">约为 KITTI 标注量的 7 倍</div></div>
+    </div>
+
+    <h3 style="margin-top:40px">标注长什么样：BEV 俯视下的 3D 框</h3>
+    <p class="lead" style="margin-bottom:4px">专家在每 0.5s 的关键帧里，给每个目标画一个 3D 框：位置 (x,y,z)、尺寸 (l,w,h)、朝向 yaw、类别与属性。下面示意一个路口的俯视真值（框会按 2Hz 节奏逐帧“盖戳”）。</p>
+    <div class="ann-demo">
+      <div class="ann-stage">
+        <svg viewBox="0 0 900 430" role="img" aria-label="BEV 路口 3D 标注示意">
+          <defs>
+            <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+              <path d="M30 0H0V30" fill="none" stroke="#14233f" stroke-width="1"/>
+            </pattern>
+          </defs>
+          <rect width="900" height="430" fill="#0a1424"/>
+          <rect width="900" height="430" fill="url(#grid)"/>
+          <!-- 横向主干道 -->
+          <rect x="0" y="130" width="900" height="170" fill="#0e1a2e"/>
+          <g stroke="#2a4170" stroke-width="3">
+            <line x1="0" y1="150" x2="900" y2="150"/><line x1="0" y1="285" x2="900" y2="285"/>
+          </g>
+          <g stroke="#3d5578" stroke-width="2" stroke-dasharray="22 18">
+            <line x1="0" y1="215" x2="900" y2="215"/><line x1="0" y1="265" x2="900" y2="265"/>
+            <line x1="0" y1="165" x2="900" y2="165"/><line x1="0" y1="230" x2="900" y2="230"/>
+          </g>
+          <!-- 竖向交叉路 -->
+          <rect x="660" y="0" width="180" height="430" fill="#0e1a2e"/>
+          <g stroke="#2a4170" stroke-width="3">
+            <line x1="690" y1="0" x2="690" y2="430"/><line x1="810" y1="0" x2="810" y2="430"/>
+          </g>
+          <g stroke="#3d5578" stroke-width="2" stroke-dasharray="22 18">
+            <line x1="750" y1="0" x2="750" y2="430"/>
+          </g>
+          <!-- 人行横道 -->
+          <g fill="#2c4068">
+            <rect x="668" y="150" width="8" height="46" rx="2"/><rect x="684" y="150" width="8" height="46" rx="2"/><rect x="700" y="150" width="8" height="46" rx="2"/><rect x="716" y="150" width="8" height="46" rx="2"/><rect x="732" y="150" width="8" height="46" rx="2"/><rect x="748" y="150" width="8" height="46" rx="2"/><rect x="764" y="150" width="8" height="46" rx="2"/><rect x="780" y="150" width="8" height="46" rx="2"/><rect x="796" y="150" width="8" height="46" rx="2"/>
+            <rect x="668" y="238" width="8" height="46" rx="2"/><rect x="684" y="238" width="8" height="46" rx="2"/><rect x="700" y="238" width="8" height="46" rx="2"/><rect x="716" y="238" width="8" height="46" rx="2"/><rect x="732" y="238" width="8" height="46" rx="2"/><rect x="748" y="238" width="8" height="46" rx="2"/><rect x="764" y="238" width="8" height="46" rx="2"/><rect x="780" y="238" width="8" height="46" rx="2"/><rect x="796" y="238" width="8" height="46" rx="2"/>
+          </g>
+          <!-- 自车 -->
+          <g transform="translate(430,215)">
+            <g class="ann-blink">
+              <rect x="-64" y="-22" width="128" height="44" rx="8" fill="rgba(51,224,198,.12)" stroke="#33e0c6" stroke-width="2"/>
+              <line x1="0" y1="0" x2="40" y2="0" stroke="#33e0c6" stroke-width="2.4"/>
+            </g>
+            <rect x="-46" y="-15" width="92" height="30" rx="6" fill="#1b2f4d" stroke="#9fb2ce" stroke-width="1.4"/>
+            <text x="0" y="-34" text-anchor="middle" font-family="Chakra Petch, monospace" font-size="13" fill="#9fb2ce">EGO · 自车</text>
+          </g>
+          <!-- 前车 -->
+          <g transform="translate(565,215)">
+            <g class="ann-blink">
+              <rect x="-52" y="-20" width="104" height="40" rx="7" fill="rgba(255,93,110,.14)" stroke="#ff5d6e" stroke-width="2"/>
+              <line x1="0" y1="0" x2="32" y2="0" stroke="#ff5d6e" stroke-width="2.4"/>
+            </g>
+            <rect x="-38" y="-14" width="76" height="28" rx="5" fill="#1b2f4d" stroke="#ff5d6e" stroke-width="1.2"/>
+            <text x="0" y="-32" text-anchor="middle" font-family="Chakra Petch, monospace" font-size="12" fill="#ffb7bf">car · 0.5s</text>
+          </g>
+          <!-- 对向卡车 -->
+          <g transform="translate(565,255)">
+            <g class="ann-blink">
+              <rect x="-58" y="-22" width="116" height="44" rx="7" fill="rgba(255,180,84,.14)" stroke="#ffb454" stroke-width="2"/>
+              <line x1="0" y1="0" x2="-34" y2="0" stroke="#ffb454" stroke-width="2.4"/>
+            </g>
+            <rect x="-42" y="-15" width="84" height="30" rx="5" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.2"/>
+            <text x="0" y="-34" text-anchor="middle" font-family="Chakra Petch, monospace" font-size="12" fill="#ffd79a">truck · 0.5s</text>
+          </g>
+          <!-- 行人 -->
+          <g transform="translate(712,128)">
+            <g class="ann-blink">
+              <rect x="-14" y="-42" width="28" height="84" rx="10" fill="rgba(74,168,255,.14)" stroke="#4aa8ff" stroke-width="2"/>
+              <line x1="0" y1="0" x2="0" y2="-26" stroke="#4aa8ff" stroke-width="2.4"/>
+            </g>
+            <circle r="8" fill="#1b2f4d" stroke="#4aa8ff" stroke-width="1.4"/>
+            <text x="0" y="-54" text-anchor="middle" font-family="Chakra Petch, monospace" font-size="12" fill="#a5d0ff">pedestrian</text>
+          </g>
+          <!-- 骑行者 -->
+          <g transform="translate(760,300)">
+            <g class="ann-blink">
+              <rect x="-20" y="-30" width="40" height="60" rx="9" fill="rgba(143,123,247,.14)" stroke="#8f7bf7" stroke-width="2"/>
+              <line x1="0" y1="0" x2="0" y2="-18" stroke="#8f7bf7" stroke-width="2.4"/>
+            </g>
+            <circle r="7" fill="#1b2f4d" stroke="#8f7bf7" stroke-width="1.4"/>
+            <text x="0" y="-42" text-anchor="middle" font-family="Chakra Petch, monospace" font-size="12" fill="#c0b2fc">bicycle</text>
+          </g>
+        </svg>
+      </div>
+      <div class="ann-ticker">
+        <span class="tick" id="annTicker">关键帧 t = 0.0s</span>
+        <span>2Hz 打点 · 每帧所有目标全部重画 3D 框</span>
+      </div>
+    </div>
+    <div class="chip-row">
+      <span class="chip">3D 检测任务用 10 类：car</span><span class="chip">truck</span><span class="chip">bus</span><span class="chip">trailer</span><span class="chip">construction_vehicle</span><span class="chip">pedestrian</span><span class="chip">motorcycle</span><span class="chip">bicycle</span><span class="chip">traffic_cone</span><span class="chip">barrier</span>
+    </div>
+
+    <h3 style="margin-top:44px">真实数据里长什么样：标注与原始数据「合并」播放</h3>
+    <p class="lead">下面是一段真实 nuScenes v1.0-mini（scene-0081）的可视化录屏：6 路相机画面、激光点云、毫米波雷达、3D 标注框与地图在<b>同一时间线</b>上同步回放——这就是「原始数据 + 标注」合并后的样子。数据本体仍是图片 + 点云 + 关系型标注库，可视化器按标定参数把它们叠加渲染出来。</p>
+    <div class="video-box">
+      <video controls playsinline preload="none" aria-label="真实 nuScenes 数据可视化录屏（点击播放）">
+        <source src="assets/video/nuscenes-foxglove-real.mp4" type="video/mp4">
+        你的浏览器不支持视频播放，可直接下载该视频文件本地观看。
+      </video>
+      <div class="video-cap">真实数据录屏：nuScenes v1.0-mini scene-0081，使用 Foxglove 可视化（来源：B 站作者「箫_萧潇_BI1PZZ」2024 年上传，已注明出处；录屏为 480P 屏幕录制）。</div>
+    </div>
+    <div class="video-more">想动手看更多真实场景？
+      <a href="https://www.nuscenes.org/explore" target="_blank" rel="noopener">官方 Explore 交互查看器</a>
+      <a href="https://www.nuscenes.org/tutorials/nuscenes_tutorial.html" target="_blank" rel="noopener">官方 devkit render_scene() 自渲染视频</a>
+      <a href="https://rerun.io/examples/robotics/nuscenes_dataset" target="_blank" rel="noopener">Rerun 在线示例</a>
+    </div>
+
+    <h3 style="margin-top:40px">一张数据集，催生了多条评测任务线</h3>
+    <div class="metric-grid">
+      <div class="metric" style="--sc:var(--amber)"><div class="ic">DETECTION</div><b>3D 目标检测</b><p>CVPR 2019 起设榜，综合指标 NDS = mAP 与位移/尺度/朝向/速度/属性误差的加权。</p></div>
+      <div class="metric" style="--sc:var(--blue)"><div class="ic">TRACKING</div><b>多目标跟踪</b><p>跨帧关联同一目标，评测 ID 一致性与轨迹质量（AMOTA 等）。</p></div>
+      <div class="metric" style="--sc:var(--cyan)"><div class="ic">PREDICTION</div><b>轨迹预测</b><p>给定 2s 历史，预测未来 6s 多模态轨迹（K=5/10 假设）。</p></div>
+      <div class="metric" style="--sc:var(--violet)"><div class="ic">LIDARSEG</div><b>点云语义分割</b><p>2020 年扩展：32 类逐点标注，14 亿个标注点、4 万帧点云。</p></div>
+    </div>
+    <p class="note" style="margin-top:14px">此外还有地图扩展（nuScenes-map-expansion：车道、边界、交通灯等矢量图层）、全景分割等衍生资源；nuImages 提供纯相机密集标注子集。</p>
+  </div>
+</section>
+
+<!-- ===================== 03 nuPlan ===================== -->
+<section id="nuplan" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">03</span>
+      <div>
+        <h2>nuPlan：给「规划器」办一场自动驾驶路考</h2>
+        <p class="lead">2021 年底发布 teaser、2022 年开放挑战赛，全球<b>第一个大规模闭环规划基准</b>。约 <b>1200 小时</b>真实驾驶日志（波士顿、匹兹堡、拉斯维加斯、新加坡），自动标注 + 10% 原始传感器数据（约 120h），配轻量级<b>闭环模拟器</b>与规划专用指标——不再只看“轨迹像不像”，而是让规划器<b>真的开一遍</b>。</p>
+      </div>
+    </div>
+
+    <div class="loop-wrap">
+      <div class="loop-svg">
+        <svg viewBox="0 0 880 330" role="img" aria-label="nuPlan 闭环评测循环示意">
+          <defs>
+            <marker id="arrC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0 0L10 5L0 10z" fill="#33e0c6"/>
+            </marker>
+          </defs>
+          <path class="loop-arrow" d="M310 60 A 250 250 0 0 1 570 60" fill="none" stroke="#33e0c6" stroke-width="2.4" marker-end="url(#arrC)"/>
+          <path class="loop-arrow" d="M570 90 A 250 250 0 0 1 600 250" fill="none" stroke="#33e0c6" stroke-width="2.4" marker-end="url(#arrC)"/>
+          <path class="loop-arrow" d="M580 290 A 250 250 0 0 1 300 290" fill="none" stroke="#33e0c6" stroke-width="2.4" marker-end="url(#arrC)"/>
+          <path class="loop-arrow" d="M300 270 A 250 250 0 0 1 290 80" fill="none" stroke="#33e0c6" stroke-width="2.4" marker-end="url(#arrC)"/>
+          <g text-anchor="middle" font-family="Chakra Petch, monospace">
+            <rect x="120" y="28" width="170" height="64" rx="12" fill="#101c33" stroke="#2a4170"/>
+            <text x="205" y="58" font-size="15" fill="#e9f0fb" font-weight="700">驾驶日志</text>
+            <text x="205" y="78" font-size="11.5" fill="#9fb2ce">1200h · 4 城 · 自动标注</text>
+            <rect x="590" y="28" width="170" height="64" rx="12" fill="#101c33" stroke="#2a4170"/>
+            <text x="675" y="58" font-size="15" fill="#e9f0fb" font-weight="700">训练规划器</text>
+            <text x="675" y="78" font-size="11.5" fill="#9fb2ce">IDM / 规则 / 学习型</text>
+            <rect x="590" y="238" width="170" height="64" rx="12" fill="#101c33" stroke="#2a4170"/>
+            <text x="675" y="268" font-size="15" fill="#e9f0fb" font-weight="700">闭环模拟</text>
+            <text x="675" y="288" font-size="11.5" fill="#9fb2ce">反应式智能体参与</text>
+            <rect x="120" y="238" width="170" height="64" rx="12" fill="#101c33" stroke="#2a4170"/>
+            <text x="205" y="268" font-size="15" fill="#e9f0fb" font-weight="700">指标打分</text>
+            <text x="205" y="288" font-size="11.5" fill="#9fb2ce">安全 · 效率 · 合规 · 舒适</text>
+            <text x="440" y="180" font-size="14" fill="#33e0c6" font-weight="700">闭环迭代</text>
+            <text x="440" y="202" font-size="11.5" fill="#7285a3">输出改变交通流 → 交通流再反馈给决策</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <h3 style="margin-top:40px">核心创新：让规划器「真的开」，而不是「照着抄」</h3>
+    <p class="lead">早期规划评测多为开环：给定真实日志，只看预测轨迹与真实轨迹差多少（L2）。nuPlan 提供三种评测方式，逐级逼近真实路考。</p>
+    <div class="mode-wrap">
+      <div class="mode-tabs" role="tablist" aria-label="评测方式切换">
+        <button class="mode-tab on" data-mode="m1" type="button">日志回放 · 全开环</button>
+        <button class="mode-tab" data-mode="m2" type="button">模拟 · 非反应式</button>
+        <button class="mode-tab" data-mode="m3" type="button">模拟 · 反应式（闭环）</button>
+      </div>
+      <div class="mode-stage">
+        <!-- 模式1：全开环 -->
+        <div class="mode-scene on" id="scene-m1">
+          <svg viewBox="0 0 860 250" role="img" aria-label="全开环：日志回放">
+            <rect width="860" height="250" fill="#0a1424"/>
+            <g stroke="#2a4170" stroke-width="3"><line x1="0" y1="70" x2="860" y2="70"/><line x1="0" y1="180" x2="860" y2="180"/></g>
+            <g stroke="#3d5578" stroke-width="2" stroke-dasharray="22 18"><line x1="0" y1="125" x2="860" y2="125"/></g>
+            <path d="M0 125 H860" stroke="#33e0c6" stroke-width="1.4" stroke-dasharray="6 8" class="ghost"/>
+            <path d="M0 180 H860" stroke="#ffb454" stroke-width="1.4" stroke-dasharray="6 8" class="ghost"/>
+            <g class="m-car-other"><rect x="-26" y="104" width="52" height="42" rx="8" fill="#1b2f4d" stroke="#33e0c6" stroke-width="2"/></g>
+            <g class="m-car-ego1"><rect x="-28" y="159" width="56" height="42" rx="8" fill="#1b2f4d" stroke="#ffb454" stroke-width="2"/><text x="0" y="-10" text-anchor="middle" font-size="12" fill="#ffd79a" font-family="Chakra Petch,monospace">ego</text></g>
+            <text x="430" y="34" text-anchor="middle" font-size="13" fill="#9fb2ce">自车与其他车都按日志原样回放 —— “照剧本演”，规划器的反应不会影响结果</text>
+          </svg>
+        </div>
+        <!-- 模式2：非反应式 -->
+        <div class="mode-scene" id="scene-m2">
+          <svg viewBox="0 0 860 250" role="img" aria-label="非反应式模拟：自车闭环">
+            <rect width="860" height="250" fill="#0a1424"/>
+            <g stroke="#2a4170" stroke-width="3"><line x1="0" y1="70" x2="860" y2="70"/><line x1="0" y1="180" x2="860" y2="180"/></g>
+            <g stroke="#3d5578" stroke-width="2" stroke-dasharray="22 18"><line x1="0" y1="125" x2="860" y2="125"/></g>
+            <path d="M0 125 H860" stroke="#33e0c6" stroke-width="1.4" stroke-dasharray="6 8" class="ghost"/>
+            <path d="M-40 180 C 200 180, 320 150, 520 130 S 820 120, 900 120" stroke="#ffb454" stroke-width="1.6" stroke-dasharray="7 7" class="ghost"/>
+            <g class="m-car-other"><rect x="-26" y="104" width="52" height="42" rx="8" fill="#1b2f4d" stroke="#33e0c6" stroke-width="2"/></g>
+            <g class="m-car-ego2"><rect x="-28" y="159" width="56" height="42" rx="8" fill="#1b2f4d" stroke="#ffb454" stroke-width="2"/><text x="0" y="-10" text-anchor="middle" font-size="12" fill="#ffd79a" font-family="Chakra Petch,monospace">ego</text></g>
+            <text x="430" y="34" text-anchor="middle" font-size="13" fill="#9fb2ce">自车闭环（自己的决策会生效，如主动变道），其他车仍按日志行驶</text>
+          </svg>
+        </div>
+        <!-- 模式3：反应式 -->
+        <div class="mode-scene" id="scene-m3">
+          <svg viewBox="0 0 860 250" role="img" aria-label="反应式模拟：全闭环">
+            <rect width="860" height="250" fill="#0a1424"/>
+            <g stroke="#2a4170" stroke-width="3"><line x1="0" y1="70" x2="860" y2="70"/><line x1="0" y1="180" x2="860" y2="180"/></g>
+            <g stroke="#3d5578" stroke-width="2" stroke-dasharray="22 18"><line x1="0" y1="125" x2="860" y2="125"/></g>
+            <path d="M-40 180 C 220 180, 340 150, 540 128" stroke="#ffb454" stroke-width="1.6" stroke-dasharray="7 7" class="ghost"/>
+            <path d="M0 125 H 640" stroke="#33e0c6" stroke-width="1.4" stroke-dasharray="6 8" class="ghost"/>
+            <g class="m-car-react"><rect x="-26" y="104" width="52" height="42" rx="8" fill="#1b2f4d" stroke="#33e0c6" stroke-width="2"/><text x="0" y="-10" text-anchor="middle" font-size="12" fill="#a5d0ff" font-family="Chakra Petch,monospace">agent</text></g>
+            <g class="m-car-ego3"><rect x="-28" y="159" width="56" height="42" rx="8" fill="#1b2f4d" stroke="#ffb454" stroke-width="2"/><text x="0" y="-10" text-anchor="middle" font-size="12" fill="#ffd79a" font-family="Chakra Petch,monospace">ego</text></g>
+            <text x="430" y="34" text-anchor="middle" font-size="13" fill="#9fb2ce">自车与其他车都闭环 —— 智能体会减速/让行，规划器面对“会回应”的交通流</text>
+          </svg>
+        </div>
+      </div>
+      <div class="mode-desc" id="modeDesc"><b>日志回放 · 全开环</b>：自车与所有交通参与者都严格复演真实日志，适合快速 sanity check，但无法暴露规划器“照抄”的问题。</div>
+    </div>
+    <div class="tbl-wrap" style="margin-top:18px">
+      <table>
+        <colgroup><col><col><col></colgroup>
+        <thead><tr><th>评测方式</th><th>自车（Ego）</th><th>其他智能体（Agents）</th></tr></thead>
+        <tbody>
+          <tr><td>Log replay</td><td>开环 · 回放日志</td><td>开环 · 回放日志</td></tr>
+          <tr><td>Simulation（非反应式）</td><td class="cy-td"><b>闭环 · 自车决策生效</b></td><td>开环 · 回放日志</td></tr>
+          <tr><td>Simulation（反应式）</td><td class="cy-td"><b>闭环</b></td><td class="cy-td"><b>闭环 · IDM / 学习型智能体</b></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="video-box" style="margin-top:22px">
+      <video controls playsinline preload="none" style="background:url('assets/video/poster-nuplan.jpg') center / contain no-repeat #000;min-height:200px" aria-label="nuPlan 官方数据集与可视化介绍视频（点击播放）">
+        <source src="assets/video/nuplan-official-intro.mp4" type="video/mp4">
+        你的浏览器不支持视频播放，可直接下载该视频文件本地观看。
+      </video>
+      <div class="video-cap">nuPlan 官方介绍（来源：B 站「深蓝学院」转载的 nuPlan 论文官方视频，2024 年上传，已注明出处；录屏为 480P）。画面可见<b>感知输出叠加检测框、点云可视化与 BEV 仿真场景</b>——nuPlan 的「世界」以自动标注轨迹 + 语义地图 + 红绿灯为主，原始传感器数据仅占 10%（约 120h）。</div>
+    </div>
+
+    <h3 style="margin-top:44px">数据规模：四个城市，上千小时</h3>
+    <div class="stat-grid stat-grid-4">
+      <div class="stat" style="--sc:var(--violet)"><div class="num">1200<span class="unit">h</span></div><div class="lab">人类驾驶日志</div><div class="sub">官方口径，覆盖美亚四城</div></div>
+      <div class="stat" style="--sc:var(--violet)"><div class="num">838<span class="unit">h</span></div><div class="lab">拉斯维加斯</div><div class="sub">典型 Robotaxi 接驳场景</div></div>
+      <div class="stat" style="--sc:var(--cyan)"><div class="num">120<span class="unit">h</span></div><div class="lab">原始传感器数据（10%）</div><div class="sub">支持端到端规划研究</div></div>
+      <div class="stat" style="--sc:var(--cyan)"><div class="num">4</div><div class="lab">采集城市</div><div class="sub">波士顿 · 匹兹堡 · LV · 新加坡</div></div>
+    </div>
+    <div class="chart-box">
+      <div class="chart-title">nuPlan 数据分布（约 1200h）</div>
+      <div class="chart-sub">拉斯维加斯约 838h，其余三城均分（约 121h/城）。官方原文：其余数据在三个城市间等分。</div>
+      <div class="chart chart-sm" id="cityChart"></div>
+    </div>
+
+    <h3 style="margin-top:44px">从海量日志里「挖」出典型场景</h3>
+    <p class="lead">nuPlan 用规则在日志中自动筛出复杂工况并分类（scenario mining），每个场景类型还配有<b>专属指标</b>。常用场景集（Val14 / Test14）含 14 种类型，例如：</p>
+    <div class="scn-grid">
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><g stroke="#3d5578" stroke-width="2" stroke-dasharray="6 5"><line x1="0" y1="22" x2="120" y2="22"/><line x1="0" y1="42" x2="120" y2="42"/></g><g class="scn-mv1"><rect x="-12" y="12" width="24" height="15" rx="4" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.6"/></g></svg>
+        <b>变道 Changing Lane</b><p>临近车流中切入目标车道，考察时机与间隙判断。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><path d="M20 64 L100 10" stroke="#3d5578" stroke-width="4" fill="none"/><g class="scn-mv2"><rect x="-10" y="-8" width="22" height="14" rx="4" fill="#1b2f4d" stroke="#33e0c6" stroke-width="1.6"/></g></svg>
+        <b>并线 Merge</b><p>匝道汇入主路，需在短距离内找到安全间隙。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><path d="M0 30 H60 L90 8 M90 8 L90 30 H120" stroke="#3d5578" stroke-width="2" fill="none"/><path d="M60 34 L84 12" stroke="#ffb454" stroke-width="2.6" stroke-dasharray="5 4" class="ghost"/></svg>
+        <b>左右转 Turn</b><p>保护 / 非保护左转，穿越对向车流。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><g stroke="#3d5578" stroke-width="2" stroke-dasharray="5 4"><line x1="60" y1="0" x2="60" y2="64"/></g><g class="scn-mv4"><circle r="5" fill="#1b2f4d" stroke="#4aa8ff" stroke-width="1.6"/></g><rect x="34" y="46" width="34" height="14" rx="4" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.6"/></svg>
+        <b>行人交互</b><p>斑马线前等待 / 让行，量化接近速度。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><g stroke="#3d5578" stroke-width="2" stroke-dasharray="6 5"><line x1="0" y1="22" x2="120" y2="22"/><line x1="0" y1="42" x2="120" y2="42"/></g><rect x="52" y="12" width="30" height="15" rx="4" fill="#14233f" stroke="#ff5d6e" stroke-width="1.6"/><rect x="26" y="36" width="30" height="15" rx="4" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.6"/></svg>
+        <b>近距离 / 高加速</b><p>多车贴近、前车急加减速。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><g stroke="#3d5578" stroke-width="2" stroke-dasharray="6 5"><line x1="0" y1="22" x2="120" y2="22"/><line x1="0" y1="42" x2="120" y2="42"/></g><rect x="76" y="12" width="26" height="15" rx="4" fill="#14233f" stroke="#8f7bf7" stroke-width="1.6"/><rect x="30" y="36" width="30" height="15" rx="4" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.6"/></svg>
+        <b>双排停车</b><p>路边违停车辆侵占车道，需绕行。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><g stroke="#3d5578" stroke-width="2" stroke-dasharray="6 5"><line x1="0" y1="42" x2="120" y2="42"/></g><rect x="30" y="26" width="60" height="8" rx="3" fill="#14233f" stroke="#ff5d6e" stroke-width="1.6"/><rect x="36" y="28" width="10" height="4" fill="#3d5578"/><rect x="52" y="28" width="10" height="4" fill="#3d5578"/><rect x="68" y="28" width="10" height="4" fill="#3d5578"/></svg>
+        <b>让行路口</b><p>无信号交叉口 / 停车让行（stop-controlled）。</p>
+      </div>
+      <div class="scn">
+        <svg viewBox="0 0 120 64" aria-hidden="true"><rect width="120" height="64" fill="#0d1830" rx="8"/><rect x="0" y="26" width="120" height="14" fill="#ffb454" opacity=".3"/><g stroke="#ffb454" stroke-width="2" stroke-dasharray="4 4"><line x1="0" y1="34" x2="120" y2="34"/></g><rect x="30" y="16" width="34" height="14" rx="4" fill="#1b2f4d" stroke="#ffb454" stroke-width="1.6"/></svg>
+        <b>施工区</b><p>车道收窄、临时标线下的低速通过。</p>
+      </div>
+    </div>
+
+    <h3 style="margin-top:44px">考什么：一套「驾驶评分」体系</h3>
+    <p class="lead">综合得分围绕 8 个维度，同时还有针对场景的专属指标（如变道场景看目标车道 TTC 与前后车时间间隙）。</p>
+    <div class="metric-group">安全底线 · SAFETY</div>
+    <div class="metric-grid">
+      <div class="metric" style="--sc:var(--red)"><div class="ic">NO COLLISION</div><b>自车无责任碰撞</b><p>是否撞到其他交通参与者，且责任在自车。</p></div>
+      <div class="metric" style="--sc:var(--red)"><div class="ic">DRIVABLE</div><b>可行驶区域合规</b><p>轨迹是否压上人行道、路缘等不可行驶区。</p></div>
+      <div class="metric" style="--sc:var(--red)"><div class="ic">DIRECTION</div><b>行驶方向合规</b><p>是否逆行、越过对向车道。</p></div>
+      <div class="metric" style="--sc:var(--red)"><div class="ic">TTC</div><b>碰撞时间</b><p>与前车/目标的 Time-to-Collision 底线。</p></div>
+    </div>
+    <div class="metric-group">效率 · EFFICIENCY</div>
+    <div class="metric-grid">
+      <div class="metric" style="--sc:var(--cyan)"><div class="ic">PROGRESS</div><b>有进展</b><p>是否长期停滞或龟速（making progress）。</p></div>
+      <div class="metric" style="--sc:var(--cyan)"><div class="ic">ROUTE</div><b>沿专家路线进度</b><p>接近参考路线目标点的程度（L2 距离）。</p></div>
+    </div>
+    <div class="metric-group">合规与舒适 · COMPLIANCE &amp; COMFORT</div>
+    <div class="metric-grid">
+      <div class="metric" style="--sc:var(--violet)"><div class="ic">SPEED</div><b>限速合规</b><p>超过限速的比例与程度。</p></div>
+      <div class="metric" style="--sc:var(--violet)"><div class="ic">COMFORT</div><b>舒适性</b><p>加速度 / 加加速度（jerk）幅度。</p></div>
+    </div>
+    <div class="chip-row">
+      <span class="chip">通用指标：碰撞率</span><span class="chip">离路率（off-road）</span><span class="chip">与前车时间间隙</span><span class="chip">TTC</span><span class="chip">超车相对速度</span><span class="chip">+ 场景专属指标</span>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 04 对比 ===================== -->
+<section id="compare">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">04</span>
+      <div>
+        <h2>并排对比：一个管「看」，一个管「开」</h2>
+        <p class="lead">把它们放在一起看，差异立刻清晰：nuScenes 回答感知层的问题、以人类标注的静态真值为核心；nuPlan 回答规划层的问题、以闭环模拟与驾驶指标为核心。同一支团队的「数据哲学」一脉相承：真实世界采集 + 开放基准 + 可复现评测。</p>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <colgroup><col><col><col></colgroup>
+        <thead><tr><th>维度</th><th class="cy-td">nuScenes</th><th class="vi-td">nuPlan</th></tr></thead>
+        <tbody>
+          <tr><td>定位</td><td><b>多模态感知数据集</b>（+ 评测榜单）</td><td><b>运动规划基准</b>（数据 + 模拟器 + 指标）</td></tr>
+          <tr><td>核心问题</td><td>模型能否认出世界（检测 / 跟踪 / 预测）</td><td>模型能否安全高效地开车（决策 + 轨迹）</td></tr>
+          <tr><td>数据规模</td><td>1000 段 × 20s ≈ 5.6h 精选场景</td><td>约 1200h 连续驾驶日志（1.0 后约 1282h）</td></tr>
+          <tr><td>采集城市</td><td>波士顿、新加坡（2 城）</td><td>波士顿、匹兹堡、拉斯维加斯、新加坡（4 城）</td></tr>
+          <tr><td>标注方式</td><td>人类专家逐帧标注（23 类 3D 框 @2Hz）</td><td>离线感知系统自动标注 + 人工复核场景标签</td></tr>
+          <tr><td>评测方式</td><td>离线榜：固定数据、固定指标（NDS、AMOTA…）</td><td>闭环模拟：规划器输出会真实改变交通流</td></tr>
+          <tr><td>主要用户</td><td>感知 / 预测算法团队</td><td>规划 / 决策 / 端到端算法团队</td></tr>
+          <tr><td>发布时间</td><td>2019-03 全量；2020-07 扩展 lidarseg</td><td>2021-12 teaser；2022 挑战赛；2023 1.0</td></tr>
+          <tr><td>代表论文</td><td>arXiv:1903.11027（nuScenes）</td><td>arXiv:2106.11810 / 2403.04133（nuPlan）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="clr-box" style="margin-top:26px;padding:22px;border:1px solid rgba(51,224,198,.35);border-radius:14px;background:linear-gradient(180deg,rgba(51,224,198,.06),rgba(143,123,247,.06))">
+      <div class="chart-title">核心差异澄清：「轨迹真值」到底指什么</div>
+      <p class="lead" style="margin:10px 0 16px">常听到「nuPlan 有轨迹真值而 nuScenes 没有」——<b>这只对一半</b>。准确说法是：<b>两个数据集都有轨迹真值，但轨迹的「主人」和「用途」不同</b>——nuScenes 的真值描述「世界是什么样的」（感知真值），nuPlan 的真值描述「车应该怎么开」（驾驶行为真值）。</p>
+      <div class="tbl-wrap">
+        <table>
+          <colgroup><col><col><col></colgroup>
+          <thead><tr><th>维度</th><th class="cy-td">nuScenes</th><th class="vi-td">nuPlan</th></tr></thead>
+          <tbody>
+            <tr><td>真值对象</td><td><b>所有物体</b>：每帧 3D 框（23 类）+ track id 串成连续轨迹</td><td><b>自车 ego</b>：完整的人类驾驶日志（位置 / 朝向 / 速度 / 转向）</td></tr>
+            <tr><td>真值回答的问题</td><td>「世界长什么样、谁在哪、往哪动」</td><td>「这种情况下车应该怎么开」</td></tr>
+            <tr><td>真值类型</td><td><b>感知真值</b>（perception GT）</td><td><b>驾驶行为真值</b>（driving behavior GT）</td></tr>
+            <tr><td>给谁用</td><td>检测 / 跟踪 / 预测</td><td>规划：监督信号 + 评分参照</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="lead" style="margin:16px 0 0">所以「nuScenes 没有轨迹」是误解——它的<b>物体轨迹</b>（object track）很丰富，预测任务就拿它当真值；真正只属于 nuPlan 的是<b>自车 ego 的驾驶轨迹</b>，即「老司机当时怎么开的」示范线。而比「真值」更根本的分界线是<b>评测范式</b>：nuScenes 是<b>离线考试</b>（真值固定、输出不改变世界，按 NDS / AMOTA 打分），nuPlan 是<b>闭环路考</b>（输出真的进模拟器、交通会回应，人类轨迹只作示范 + 评分参照，不要求逐点复现）。</p>
+    </div>
+
+    <div class="chart-box">
+      <div class="chart-title">数据量级：nuScenes vs nuPlan（对数坐标）</div>
+      <div class="chart-sub">nuScenes 发布的是 1000 段人工精选的 20s 片段（≈5.6h）；nuPlan 是连续驾驶日志（≈1200h）。口径不同，仅用于直观感受「量级」差异——前者重精标、后者重广度。</div>
+      <div class="chart" id="scaleChart"></div>
+    </div>
+
+    <h3 style="margin-top:44px">同门同源：nuTonomy / Motional 的数据家族</h3>
+    <div class="tree-wrap">
+      <svg class="tree-svg" viewBox="0 0 900 320" role="img" aria-label="nuScenes 与 nuPlan 同源于 nuTonomy/Motional">
+        <g font-family="Chakra Petch, monospace" text-anchor="middle">
+          <rect x="330" y="18" width="240" height="52" rx="12" fill="#101c33" stroke="#2a4170"/>
+          <text x="450" y="42" font-size="15" fill="#e9f0fb" font-weight="700">nuTonomy → Motional</text>
+          <text x="450" y="60" font-size="11.5" fill="#9fb2ce">自动驾驶数据团队（Aptiv 旗下）</text>
+          <path d="M450 70 L450 96 L250 96 L250 124" fill="none" stroke="#2a4170" stroke-width="2"/>
+          <path d="M450 70 L450 96 L650 96 L650 124" fill="none" stroke="#2a4170" stroke-width="2"/>
+          <rect x="128" y="126" width="244" height="52" rx="12" fill="#101c33" stroke="rgba(51,224,198,.55)"/>
+          <text x="250" y="150" font-size="15" fill="#33e0c6" font-weight="700">nuScenes 家族 · 感知数据</text>
+          <text x="250" y="168" font-size="11.5" fill="#9fb2ce">检测 / 跟踪 / 预测 / 语义分割 / 地图</text>
+          <rect x="528" y="126" width="244" height="52" rx="12" fill="#101c33" stroke="rgba(143,123,247,.55)"/>
+          <text x="650" y="150" font-size="15" fill="#8f7bf7" font-weight="700">nuPlan · 规划基准</text>
+          <text x="650" y="168" font-size="11.5" fill="#9fb2ce">闭环模拟 + 规划指标 + 挑战赛</text>
+          <g font-size="11.5">
+            <rect x="150" y="212" width="104" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="202" y="231" fill="#9fb2ce">nuScenes</text>
+            <rect x="262" y="212" width="104" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="314" y="231" fill="#9fb2ce">lidarseg</text>
+            <rect x="150" y="252" width="104" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="202" y="271" fill="#9fb2ce">prediction</text>
+            <rect x="262" y="252" width="104" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="314" y="271" fill="#9fb2ce">map-expansion</text>
+            <rect x="560" y="212" width="180" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="650" y="231" fill="#9fb2ce">teaser → 全量 → 1.0</text>
+            <rect x="560" y="252" width="180" height="30" rx="8" fill="#0e1a2e" stroke="#1e3152"/><text x="650" y="271" fill="#9fb2ce">Val14 / Test14 场景集</text>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <p class="lead" style="margin-top:18px">为什么需要两个？<b>问题不同</b>（认物 vs 开车）、<b>数据不同</b>（精标静态帧 vs 海量连续日志）、<b>评测不同</b>（离线指标 vs 闭环仿真）。nuScenes 把「感知真值」做到极致，nuPlan 把「规划评测」从开环推向闭环——这正是从「会看」走向「会开」的两块基石。</p>
+  </div>
+</section>
+
+<!-- ===================== 05 动手玩：内置数据查看器 ===================== -->
+<section id="play" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">05</span>
+      <div>
+        <h2>动手玩：选择数据集，逐帧看渲染效果</h2>
+        <p class="lead">浏览器内零后端的轻量渲染器：左侧 BEV 俯视（点云 / 标注框 / 车道线 / 轨迹），右侧多路相机（nuScenes）。数据来自本机真实数据集——nuScenes v1.0-mini 的 <b>scene-0061</b>（6 路相机 + 激光点云 + 2Hz 3D 框）与 nuPlan mini 的<b>拉斯维加斯</b>日志（车道中心线 + 他车 + 自车历史/未来轨迹 + 红绿灯）。未接入数据包时自动回落到合成演示场景。</p>
+      </div>
+    </div>
+    <div class="viewer">
+      <div class="vtab">
+        <button data-v="nuscenes" class="active">nuScenes<span class="vtag">多模态感知 · 相机 + 点云 + 3D 框</span></button>
+        <button data-v="nuplan">nuPlan<span class="vtag">运动规划 · BEV 地图 + 轨迹 + 红绿灯</span></button>
+      </div>
+      <div class="vbox">
+        <div class="vstatus" id="vstatus"><span class="dot"></span><span id="vstatus-txt">演示数据（合成场景）</span></div>
+        <div class="vstage">
+          <div class="bev-wrap">
+            <canvas class="bev" id="bevCanvas"></canvas>
+            <div class="vbev-cap" id="vbevCap">BEV · 俯视 · 自车居中</div>
+            <div class="vzoom">
+              <button id="vzin" title="放大">+</button>
+              <button id="vzout" title="缩小">−</button>
+            </div>
+          </div>
+          <div class="vcam-grid" id="vcamGrid"></div>
+        </div>
+        <div class="vctrl">
+          <button class="pb" id="vplay" title="播放 / 暂停"><svg id="icPlay" width="12" height="14" viewBox="0 0 12 14"><path d="M0 0 L12 7 L0 14 Z" fill="currentColor"/></svg><svg id="icPause" width="12" height="14" viewBox="0 0 12 14" style="display:none"><rect x="0" y="0" width="4.5" height="14" fill="currentColor"/><rect x="7.5" y="0" width="4.5" height="14" fill="currentColor"/></svg></button>
+          <input type="range" id="vslider" min="0" max="0" value="0" aria-label="帧进度">
+          <span class="vframe" id="vframe">-- / --</span>
+          <span class="vsw">
+            <button id="vsw-pcd" class="on">点云</button>
+            <button id="vsw-box" class="on">标注框</button>
+            <button id="vsw-road" class="on">地图</button>
+          </span>
+        </div>
+      </div>
+      <p class="vnote" id="vnote">操作：在 BEV 上拖拽平移，+ / − 或滚轮缩放，拖动进度条逐帧，点击播放回放。切换开关分别控制点云、标注框、地图图层。数据状态见左上角徽标。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 06 时间线 ===================== -->
+<section id="timeline" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-no">06</span>
+      <div>
+        <h2>演进时间线：从「看清」到「开好」</h2>
+        <p class="lead">同一团队、同一世界观，五年里先把感知数据做大做精，再为规划立起闭环考场。</p>
+      </div>
+    </div>
+    <div class="timeline">
+      <div class="tl-col">
+        <div class="tl-year">2019-03</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>nuScenes 全量发布</b>1000 场景、约 1.4M 图像 / 390k 激光帧 / 1.4M 3D 框；同期启动 CVPR 2019 3D 检测挑战赛。</div>
+      </div>
+      <div class="tl-col">
+        <div class="tl-year">2020-07</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>nuScenes-lidarseg</b>32 类逐点语义标注：14 亿个标注点、4 万帧点云，感知标注再进一步。</div>
+      </div>
+      <div class="tl-col">
+        <div class="tl-year">2021-12</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>nuPlan teaser @ NeurIPS</b>发布 workshop 论文与迷你数据集，首次提出闭环规划评测。</div>
+      </div>
+      <div class="tl-col">
+        <div class="tl-year">2022</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>nuPlan 全量 + 挑战赛</b>约 1200h、四城数据全部开放，首个规划挑战赛开赛。</div>
+      </div>
+      <div class="tl-col">
+        <div class="tl-year">2023-04</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>nuPlan 1.0</b>数据扩展至约 1282h（benchmark 口径），确立 Val14 / Test14 场景体系。</div>
+      </div>
+      <div class="tl-col">
+        <div class="tl-year">2024-03</div>
+        <div class="tl-track"><span class="tl-dot"></span></div>
+        <div class="tl-card"><b>正式 benchmark 论文</b>arXiv 2403.04133 固化评测协议，后续涌现 Test14-hard 等难度变体。</div>
+      </div>
+    </div>
+  </div>
+</section>
+<!-- ===================== FOOTER ===================== -->
+<footer id="sources">
+  <div class="wrap">
+    <div class="foot-grid">
+      <div>
+        <h4>官方资源与论文</h4>
+        <ul>
+          <li>nuScenes 官网：<a href="https://www.nuscenes.org/nuscenes" target="_blank" rel="noopener">nuscenes.org/nuscenes</a></li>
+          <li>nuPlan 官网：<a href="https://www.nuscenes.org/nuplan" target="_blank" rel="noopener">nuscenes.org/nuplan</a></li>
+          <li>nuScenes 论文：<a href="https://arxiv.org/abs/1903.11027" target="_blank" rel="noopener">arXiv:1903.11027</a></li>
+          <li>nuPlan workshop 论文：<a href="https://arxiv.org/abs/2106.11810" target="_blank" rel="noopener">arXiv:2106.11810</a></li>
+          <li>nuPlan benchmark 论文：<a href="https://arxiv.org/abs/2403.04133" target="_blank" rel="noopener">arXiv:2403.04133</a></li>
+          <li>开发套件：<a href="https://github.com/motional/nuplan-devkit" target="_blank" rel="noopener">github.com/motional/nuplan-devkit</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>数据口径说明</h4>
+        <p style="font-size:13px;color:var(--ink2);line-height:1.9">nuScenes：1000 场景 × 20s、40k 关键帧、2Hz 标注、23 类、约 1.4M 相机图像 / 1.4M 雷达帧 / 1.4M 3D 框、390k 激光帧；「7 × KITTI 标注量」取自论文摘要；lidarseg 为 32 类、14 亿点、4 万帧点云。nuPlan：约 1200h（官网口径），拉斯维加斯 838h、其余三城等分（≈121h/城），10% 原始传感器数据（120h = 1200 × 10%，推算）；1.0 后约 1282h（arXiv:2403.04133 口径）。「≈5.6h」为 1000 × 20s 换算。本文为科普速览，示意图与数字仅帮助理解，工程选型请以官方文档为准。</p>
+      </div>
+    </div>
+    <p class="foot-note">本页除第 05 节外均为结构示意动画：Hero / 传感器 / BEV 标注示意用 Canvas / SVG 绘制，不是真实数据回放；第 05 节查看器读取本地打包的真实 nuScenes / nuPlan 数据（未接入时回落到合成场景）。两张 nuScenes 示意图来源于公开论文 / 技术文章（见文内标注），版权归原作者所有。</p>
+  </div>
+</footer>
+
+<script>
+(function(){
+'use strict';
+var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ========== 工具函数 ========== */
+function mod(n,m){ return ((n%m)+m)%m; }
+function roundRect(ctx,x,y,w,h,r){
+  r=Math.min(r,w/2,h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+function bezier(p0,p1,p2,p3,u){
+  var a=(1-u)*(1-u)*(1-u), b=3*(1-u)*(1-u)*u, c=3*(1-u)*u*u, d=u*u*u;
+  return {x:a*p0.x+b*p1.x+c*p2.x+d*p3.x, y:a*p0.y+b*p1.y+c*p2.y+d*p3.y};
+}
+function drawCar(ctx,x,y,s,dir,edge,body){
+  ctx.save();
+  ctx.translate(x,y);
+  if(dir===-1){ ctx.rotate(Math.PI); }
+  ctx.scale(s,s);
+  ctx.fillStyle='#0c1830';
+  ctx.fillRect(-26,-21,11,7); ctx.fillRect(15,-21,11,7);
+  ctx.fillRect(-26,14,11,7); ctx.fillRect(15,14,11,7);
+  ctx.fillStyle=body||'#15233d';
+  roundRect(ctx,-30,-16,60,32,7); ctx.fill();
+  ctx.strokeStyle=edge||'#9fb2ce'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#22365a';
+  roundRect(ctx,8,-13,16,26,4); ctx.fill();
+  ctx.restore();
+}
+function chip(ctx,x,y,text,color){
+  ctx.font='600 12px "Chakra Petch", monospace';
+  var w=ctx.measureText(text).width+18;
+  ctx.fillStyle='rgba(14,24,44,.86)';
+  roundRect(ctx,x-w/2,y-12,w,22,6); ctx.fill();
+  ctx.strokeStyle=color; ctx.lineWidth=1; ctx.stroke();
+  ctx.fillStyle=color;
+  ctx.fillText(text,x,y+5);
+}
+
+/* ========== 场景绘制（Hero 与传感器演示共用） ========== */
+function drawScene(ctx,W,H,t,o){
+  var cx=W*0.5, cy=H*0.5;
+  var s=o.scale||Math.min(W,H)/430;
+  ctx.clearRect(0,0,W,H);
+  /* 地面网格 */
+  ctx.strokeStyle='rgba(42,65,112,.30)'; ctx.lineWidth=1; ctx.beginPath();
+  var g=Math.max(56,80*s);
+  var x,y;
+  for(x=mod(cx,g)-g; x<W; x+=g){ ctx.moveTo(x,0); ctx.lineTo(x,H); }
+  for(y=mod(cy,g)-g; y<H; y+=g){ ctx.moveTo(0,y); ctx.lineTo(W,y); }
+  ctx.stroke();
+  /* 激光雷达测距环 */
+  ctx.strokeStyle='rgba(51,224,198,.09)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.arc(cx,cy,80*s,0,7); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx,cy,160*s,0,7); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx,cy,250*s,0,7); ctx.stroke();
+  /* 6 相机视锥 */
+  var cams=[0,60,120,180,240,300], hw=32*Math.PI/180, i,j;
+  for(i=0;i<6;i++){
+    var a=cams[i]*Math.PI/180;
+    var p=0.09+0.07*Math.sin(t*2.2+i*1.05);
+    ctx.beginPath(); ctx.moveTo(cx,cy);
+    ctx.arc(cx,cy,250*s,a-hw,a+hw); ctx.closePath();
+    ctx.fillStyle='rgba(255,180,84,'+p.toFixed(3)+')'; ctx.fill();
+    ctx.strokeStyle='rgba(255,180,84,'+(0.30+0.14*Math.sin(t*2.2+i)).toFixed(3)+')';
+    ctx.lineWidth=1.3; ctx.stroke();
+  }
+  /* 5 雷达波束 */
+  var rad=[0,-40,40,140,-140], sw=60*Math.PI/180;
+  for(j=0;j<5;j++){
+    var ar=rad[j]*Math.PI/180;
+    var pr=0.22+0.16*Math.sin(t*3.1+j*1.7);
+    ctx.beginPath(); ctx.arc(cx,cy,185*s,ar-sw/2,ar+sw/2);
+    ctx.strokeStyle='rgba(255,93,110,'+pr.toFixed(3)+')'; ctx.lineWidth=2.6; ctx.stroke();
+    ctx.fillStyle='rgba(255,93,110,.95)';
+    ctx.beginPath(); ctx.arc(cx+Math.cos(ar)*185*s, cy+Math.sin(ar)*185*s, 3, 0, 7); ctx.fill();
+  }
+  /* LIDAR 旋转光束 + 点云 */
+  var b=t*2.0, R=295*s, k;
+  var grad=ctx.createLinearGradient(cx,cy,cx+Math.cos(b)*R,cy+Math.sin(b)*R);
+  grad.addColorStop(0,'rgba(51,224,198,.65)');
+  grad.addColorStop(1,'rgba(51,224,198,0)');
+  ctx.strokeStyle=grad; ctx.lineWidth=1.8; ctx.beginPath();
+  ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(b)*R, cy+Math.sin(b)*R); ctx.stroke();
+  for(k=0;k<48;k++){
+    var rr=(k/48)*R;
+    var jit=13*Math.sin(k*13.7+b*3);
+    var a2=b+jit/(R*0.5);
+    ctx.fillStyle='rgba(51,224,198,'+(0.85*(1-k/48)).toFixed(3)+')';
+    ctx.beginPath();
+    ctx.arc(cx+Math.cos(a2)*(rr+jit*0.4), cy+Math.sin(a2)*(rr+jit*0.4), 1.6, 0, 7);
+    ctx.fill();
+  }
+  /* 规划轨迹（Hero） */
+  if(o.traj){
+    var p0={x:cx+70*s,y:cy}, p1={x:cx+240*s,y:cy-70*s}, p2={x:cx+330*s,y:cy+45*s}, p3={x:cx+470*s,y:cy};
+    ctx.beginPath(); ctx.moveTo(p0.x,p0.y);
+    ctx.bezierCurveTo(p1.x,p1.y,p2.x,p2.y,p3.x,p3.y);
+    ctx.strokeStyle='rgba(143,123,247,.8)'; ctx.setLineDash([10,9]);
+    ctx.lineDashOffset=-t*46; ctx.lineWidth=2; ctx.stroke(); ctx.setLineDash([]);
+    var u=mod(t*0.10,1), pt=bezier(p0,p1,p2,p3,u);
+    ctx.strokeStyle='rgba(143,123,247,.95)'; ctx.lineWidth=2;
+    roundRect(ctx,pt.x-12*s,pt.y-8*s,24*s,16*s,4*s); ctx.stroke();
+  }
+  /* 周围车辆 */
+  if(o.traffic){
+    var cars=[
+      {y:0.22,sp:0.055,off:0.30,dir:1,c:'#33e0c6',box:true,label:'car'},
+      {y:0.37,sp:0.040,off:0.75,dir:1,c:'#4aa8ff',box:false},
+      {y:0.66,sp:0.048,off:0.50,dir:-1,c:'#ffb454',box:true,label:'car'},
+      {y:0.80,sp:0.042,off:0.10,dir:-1,c:'#8f7bf7',box:false}
+    ];
+    for(var m=0;m<cars.length;m++){
+      var cc=cars[m];
+      var xraw=mod(t*cc.sp+cc.off,W+260)-130;
+      var xx=cc.dir===1?xraw:(W-xraw);
+      var yy=cy+(cc.y-0.5)*H*0.86;
+      var cs=s*0.9;
+      if(cc.box){
+        ctx.strokeStyle=cc.c; ctx.lineWidth=1.6;
+        roundRect(ctx,xx-34*cs,yy-22*cs,68*cs,44*cs,7*cs); ctx.stroke();
+        ctx.fillStyle=cc.c;
+        ctx.font='600 11px "Chakra Petch", monospace';
+        ctx.fillText(cc.label||'car',xx,yy-28*cs);
+      }
+      drawCar(ctx,xx,yy,cs,cc.dir,cc.c);
+    }
+  }
+  /* 自车 */
+  drawCar(ctx,cx,cy,s*1.25,1,'#e9f0fb','#15233d');
+  /* 图例小标签 */
+  chip(ctx,cx-140*s,cy-95*s,'6 x CAM','#ffb454');
+  chip(ctx,cx+150*s,cy-100*s,'5 x RADAR','#ff5d6e');
+  chip(ctx,cx,cy+110*s,'1 x LIDAR','#33e0c6');
+}
+
+/* ========== Hero 画布 ========== */
+var hero=document.getElementById('heroCanvas');
+var heroCtx=hero.getContext('2d');
+var heroW=0, heroH=0, dpr=1, heroRaf=0, heroRunning=false;
+function sizeHero(){
+  var wrap=hero.parentElement;
+  var w=wrap.clientWidth||window.innerWidth, h=wrap.clientHeight||560;
+  dpr=Math.min(window.devicePixelRatio||1,2);
+  hero.width=Math.round(w*dpr); hero.height=Math.round(h*dpr);
+  heroW=w; heroH=h;
+}
+function heroScale(){ return Math.max(0.65, Math.min(heroW,heroH)/430); }
+function heroFrame(ts){
+  if(!heroRunning) return;
+  heroCtx.setTransform(dpr,0,0,dpr,0,0);
+  drawScene(heroCtx,heroW,heroH,ts/1000,{traffic:true,traj:true,scale:heroScale()});
+  heroRaf=requestAnimationFrame(heroFrame);
+}
+function startHero(){
+  if(heroRunning) return;
+  heroRunning=true;
+  if(reduceMotion){ heroCtx.setTransform(dpr,0,0,dpr,0,0); drawScene(heroCtx,heroW,heroH,0.35,{traffic:true,traj:true,scale:heroScale()}); }
+  else { heroRaf=requestAnimationFrame(heroFrame); }
+}
+function stopHero(){
+  heroRunning=false;
+  if(heroRaf){ cancelAnimationFrame(heroRaf); heroRaf=0; }
+}
+
+/* ========== 传感器演示画布 ========== */
+var sCanvas=document.getElementById('sensorCanvas');
+var sCtx=sCanvas.getContext('2d');
+var playing=!reduceMotion, tick=0, lastTs=0, sRaf=0, sVisible=false;
+function sFrame(ts){
+  if(!sVisible) return;
+  if(playing){ tick += lastTs?(ts-lastTs)/1000:0; }
+  lastTs=ts;
+  sCtx.setTransform(1,0,0,1,0,0);
+  drawScene(sCtx,sCanvas.width,sCanvas.height,tick,{traffic:true,traj:false,scale:1.15});
+  sRaf=requestAnimationFrame(sFrame);
+}
+function sStop(){ sVisible=false; if(sRaf){ cancelAnimationFrame(sRaf); sRaf=0; } }
+function sStart(){ if(sVisible) return; sVisible=true; lastTs=0; sRaf=requestAnimationFrame(sFrame); }
+var btnP=document.getElementById('sensorPause');
+var btnR=document.getElementById('sensorReset');
+btnP.addEventListener('click',function(){
+  playing=!playing; lastTs=0;
+  btnP.textContent=playing?'暂停':'播放';
+});
+btnR.addEventListener('click',function(){
+  tick=0; lastTs=0; playing=true;
+  btnP.textContent='暂停';
+});
+if(reduceMotion){
+  playing=false; btnP.textContent='播放'; btnP.disabled=true; btnR.disabled=true;
+  sCtx.setTransform(1,0,0,1,0,0);
+  drawScene(sCtx,sCanvas.width,sCanvas.height,0.35,{traffic:true,traj:false,scale:1.15});
+}
+
+/* ========== 可见性管理 ========== */
+if('IntersectionObserver' in window){
+  var heroOb=new IntersectionObserver(function(es){
+    es.forEach(function(e){ if(e.isIntersecting) startHero(); else stopHero(); });
+  },{threshold:0.02});
+  heroOb.observe(hero);
+  var sOb=new IntersectionObserver(function(es){
+    es.forEach(function(e){ if(e.isIntersecting) sStart(); else sStop(); });
+  },{threshold:0});
+  sOb.observe(sCanvas);
+} else {
+  startHero();
+  sStart();
+}
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden){ stopHero(); sStop(); }
+  else { startHero(); sStart(); }
+});
+
+/* ========== 标注打点 ticker ========== */
+var tickEl=document.getElementById('annTicker'), annT=0;
+setInterval(function(){
+  annT+=0.5; if(annT>=20){ annT=0; }
+  tickEl.textContent='关键帧 t = '+annT.toFixed(1)+'s';
+},500);
+
+/* ========== nuPlan 评测模式切换 ========== */
+var tabs=document.querySelectorAll('.mode-tab');
+var descEl=document.getElementById('modeDesc');
+var DESCS={
+  m1:'<b>日志回放 · 全开环</b>：自车与所有交通参与者都严格复演真实日志，适合快速 sanity check，但无法暴露规划器“照抄”的问题。',
+  m2:'<b>模拟 · 非反应式</b>：自车闭环——自己的决策会生效（例如主动变道），其他车仍按日志行驶。',
+  m3:'<b>模拟 · 反应式（闭环）</b>：自车与其他车都闭环，智能体（IDM / 学习型）会减速让行。规划器面对“会回应”的交通流，最接近真实路考。'
+};
+tabs.forEach(function(btn){
+  btn.addEventListener('click',function(){
+    tabs.forEach(function(b){ b.classList.toggle('on', b===btn); });
+    document.querySelectorAll('.mode-scene').forEach(function(s){
+      s.classList.toggle('on', s.id==='scene-'+btn.dataset.mode);
+    });
+    descEl.innerHTML=DESCS[btn.dataset.mode];
+  });
+});
+
+/* ========== 导航高亮 ========== */
+var secIds=['overview','nuscenes','nuplan','compare','play','timeline','sources'];
+var navLinks=document.querySelectorAll('.nav-links a');
+if('IntersectionObserver' in window){
+  var navOb=new IntersectionObserver(function(es){
+    es.forEach(function(e){
+      if(e.isIntersecting){
+        navLinks.forEach(function(l){ l.classList.toggle('active', l.getAttribute('href')==='#'+e.target.id); });
+      }
+    });
+  },{rootMargin:'-40% 0px -55% 0px'});
+  secIds.forEach(function(id){ var el=document.getElementById(id); if(el) navOb.observe(el); });
+}
+
+/* ========== ECharts（断网时自动降级为内置 Canvas 版，保证离线可读） ========== */
+function initCharts(){
+  var cityEl=document.getElementById('cityChart');
+  var scaleEl=document.getElementById('scaleChart');
+  if(!window.echarts){ drawLocalCharts(cityEl,scaleEl); return false; }
+  if(cityEl) cityEl.innerHTML='';
+  if(scaleEl) scaleEl.innerHTML='';
+  if(cityEl){
+    var city=echarts.init(cityEl);
+    city.setOption({
+      tooltip:{trigger:'item',formatter:function(p){ return p.name+'：'+p.value+' h（'+p.percent+'%）'; }},
+      legend:{bottom:0,left:'center',textStyle:{color:'#9fb2ce',fontSize:12},icon:'circle'},
+      series:[{
+        type:'pie', radius:['46%','72%'], center:['50%','42%'],
+        itemStyle:{borderColor:'#101c33',borderWidth:2},
+        label:{color:'#9fb2ce',fontSize:12,formatter:function(p){ return p.name+'\n'+p.value+'h'; }},
+        data:[
+          {name:'拉斯维加斯',value:838,itemStyle:{color:'#8f7bf7'}},
+          {name:'波士顿',value:121,itemStyle:{color:'#4aa8ff'}},
+          {name:'匹兹堡',value:121,itemStyle:{color:'#33e0c6'}},
+          {name:'新加坡',value:121,itemStyle:{color:'#ffb454'}}
+        ]
+      }]
+    });
+  }
+  if(scaleEl){
+    var scale=echarts.init(scaleEl);
+    scale.setOption({
+      tooltip:{trigger:'axis',axisPointer:{type:'shadow'},formatter:function(ps){ var p=ps[0]; return p.name+'：'+p.value+' 小时'; }},
+      grid:{left:138,right:64,top:18,bottom:26},
+      xAxis:{type:'log',logBase:10,min:1,max:1600,axisLabel:{color:'#6e82a3'},splitLine:{lineStyle:{color:'#1e3152'}}},
+      yAxis:{type:'category',data:['nuPlan 驾驶日志','nuScenes 发布场景'],axisLabel:{color:'#9fb2ce',fontSize:13}},
+      series:[{
+        type:'bar',barWidth:34,
+        itemStyle:{borderRadius:[0,8,8,0],color:function(p){ return p.dataIndex===0?'#8f7bf7':'#33e0c6'; }},
+        data:[{value:1200},{value:5.6}],
+        label:{show:true,position:'right',color:'#e9f0fb',fontSize:13,fontFamily:'Chakra Petch',formatter:function(p){ return p.value+' h'; }}
+      }]
+    });
+  }
+  var onR=function(){
+    if(cityEl){ var c=echarts.getInstanceByDom(cityEl); if(c) c.resize(); }
+    if(scaleEl){ var s=echarts.getInstanceByDom(scaleEl); if(s) s.resize(); }
+  };
+  window.addEventListener('resize',onR);
+  return true;
+}
+
+/* ========== 离线兜底图表：没有 ECharts（断网 / CDN 不可达）时用 Canvas 自绘 ========== */
+function chartCanvas(box,h){
+  if(!box)return null;
+  box.innerHTML='';
+  var cv=document.createElement('canvas');
+  cv.width=Math.max(320,box.clientWidth||520);cv.height=h;
+  cv.style.width='100%';cv.style.height=h+'px';
+  box.appendChild(cv);
+  return cv;
+}
+function drawLocalCharts(cityEl,scaleEl){
+  var CITY=[['拉斯维加斯',838,'#8f7bf7'],['波士顿',121,'#4aa8ff'],['匹兹堡',121,'#33e0c6'],['新加坡',121,'#ffb454']];
+  function donut(){
+    if(!cityEl)return;
+    var cv=chartCanvas(cityEl,260);if(!cv)return;
+    var c=cv.getContext('2d'),W=cv.width,H=cv.height,i;
+    var total=0;for(i=0;i<CITY.length;i++)total+=CITY[i][1];
+    var cx=W*0.5,cy=H*0.40,r1=Math.min(W,H)*0.30,r0=r1*0.62,a=-Math.PI/2;
+    for(i=0;i<CITY.length;i++){
+      var ang=CITY[i][1]/total*Math.PI*2;
+      c.beginPath();c.arc(cx,cy,r1,a,a+ang);c.arc(cx,cy,r0,a+ang,a,true);c.closePath();
+      c.fillStyle=CITY[i][2];c.fill();
+      c.strokeStyle='#101c33';c.lineWidth=2;c.stroke();
+      var mid=a+ang/2,lx=cx+Math.cos(mid)*(r1+14),ly=cy+Math.sin(mid)*(r1+14);
+      c.fillStyle='#9fb2ce';c.font='12px "Noto Sans SC",sans-serif';
+      c.textAlign=Math.cos(mid)<0?'right':'left';c.textBaseline='middle';
+      c.fillText(CITY[i][0]+' '+CITY[i][1]+'h',lx,ly);
+      a+=ang;
+    }
+    c.textAlign='center';c.textBaseline='middle';
+    c.fillStyle='#e9f0fb';c.font='700 20px "Chakra Petch",monospace';c.fillText('1200h',cx,cy-8);
+    c.fillStyle='#6e82a3';c.font='11px "Noto Sans SC",sans-serif';c.fillText('总计',cx,cy+12);
+    var lx0=W/2-2*92;
+    for(i=0;i<CITY.length;i++){
+      var x=lx0+i*92;
+      c.fillStyle=CITY[i][2];c.beginPath();c.arc(x,H-16,4,0,7);c.fill();
+      c.fillStyle='#9fb2ce';c.textAlign='left';c.font='12px "Noto Sans SC",sans-serif';
+      c.fillText(CITY[i][0],x+9,H-16);
+    }
+  }
+  function bars(){
+    if(!scaleEl)return;
+    var cv=chartCanvas(scaleEl,300);if(!cv)return;
+    var c=cv.getContext('2d'),W=cv.width,H=cv.height;
+    var rows=[['nuPlan 驾驶日志',1200,'#8f7bf7'],['nuScenes 发布场景',5.6,'#33e0c6']];
+    var padL=Math.min(150,W*0.30),padR=64,vx0=padL,vx1=W-padR,lg=Math.log10(1600);
+    function X(v){return vx0+(Math.log10(v)/lg)*(vx1-vx0);}
+    c.textBaseline='middle';c.font='11px "Chakra Petch",monospace';
+    [1,10,100,1000].forEach(function(t){
+      var x=X(t);c.strokeStyle='#1e3152';c.lineWidth=1;
+      c.beginPath();c.moveTo(x,16);c.lineTo(x,H-34);c.stroke();
+      c.fillStyle='#6e82a3';c.textAlign='center';c.fillText(t+'h',x,H-18);
+    });
+    for(var i=0;i<rows.length;i++){
+      var y=54+i*90,h=34,x=X(rows[i][1]);
+      c.fillStyle=rows[i][2];c.fillRect(vx0,y,Math.max(2,x-vx0),h);
+      c.fillStyle='#9fb2ce';c.textAlign='right';c.font='13px "Noto Sans SC",sans-serif';
+      c.fillText(rows[i][0],padL-14,y+h/2);
+      c.fillStyle='#e9f0fb';c.textAlign='left';c.font='700 13px "Chakra Petch",monospace';
+      c.fillText(rows[i][1]+' h',x+10,y+h/2);
+    }
+  }
+  donut();bars();
+  var t;
+  window.addEventListener('resize',function(){
+    if(window.echarts) return;                 /* 已升级为 ECharts，交回它处理 */
+    clearTimeout(t);t=setTimeout(function(){donut();bars();},150);
+  });
+}
+/* 先出图（离线也能看），ECharts 若稍后就绪再无缝升级 */
+function chartsBoot(){
+  if(initCharts()) return;
+  window.__echartsLoaded=function(){ initCharts(); };
+}
+chartsBoot();
+
+/* ========== 启动 / 尺寸 ========== */
+sizeHero();
+if(!reduceMotion || !('IntersectionObserver' in window)) startHero();
+var rz;
+window.addEventListener('resize',function(){
+  clearTimeout(rz);
+  rz=setTimeout(function(){ sizeHero(); },150);
+});
+})();
+</script>
+<script>
+/* ========== 内置数据查看器（零后端：演示数据 + 真实数据包加载回退） ========== */
+(function(){
+'use strict';
+/* ---------- 工具：固定种子随机（保证每次打开一致） ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+var CAT_COLOR={car:'#33e0c6',truck:'#ffb454',bus:'#ffb454',trailer:'#ffb454',construction_vehicle:'#ffb454',pedestrian:'#8f7bf7',motorcycle:'#5aa7ff',bicycle:'#5aa7ff',traffic_cone:'#f2734e',barrier:'#b4c6e8'};
+var CAM_LIST=['CAM_FRONT','CAM_FRONT_LEFT','CAM_FRONT_RIGHT','CAM_BACK','CAM_BACK_LEFT','CAM_BACK_RIGHT'];
+
+/* ---------- 演示数据：nuScenes（合成路口，2Hz×6s=12 帧） ---------- */
+function buildNuscenesDemo(){
+  var rng=mulberry32(20261022),frames=[],N=12,FPS=2;
+  var cats=['car','car','car','truck','pedestrian','bicycle','car','traffic_cone','pedestrian','car','truck','barrier'];
+  for(var i=0;i<N;i++){
+    var t=i/FPS,boxes=[];
+    for(var k=0;k<cats.length;k++){
+      var cat=cats[k],dir=k%2?1:-1;
+      var v=cat==='pedestrian'?1.2:(cat==='bicycle'?4.5:(cat==='truck'?6.5:9));
+      var x=dir*(30+v*t),y=((k*9.2)%48-24)+Math.sin(t*0.7+k)*1.6;
+      var l=cat==='truck'?6.8:(cat==='pedestrian'?1.7:(cat==='bicycle'?2.0:4.7));
+      var h=cat==='pedestrian'?1.7:(cat==='traffic_cone'?0.9:1.6);
+      boxes.push({c:[x,y,0],s:[l,2.0,h],yaw:dir*0.5,cat:cat,v:dir*v});
+    }
+    var pcd=[];
+    for(var p=0;p<6000;p++){
+      var a=rng()*Math.PI*2,r=Math.sqrt(rng())*58;
+      var px=Math.cos(a)*r,py=Math.sin(a)*r;
+      var onRoad=(Math.abs(px)<4.2||Math.abs(py)<4.2);
+      pcd.push([px,py,onRoad?0.03+rng()*0.05:0.05+rng()*0.3,rng()]);
+    }
+    frames.push({t:t,boxes:boxes,pcd:pcd});
+  }
+  return {dataset:'nuscenes',scene:'演示合成路口（等真实数据包替换）',fps:FPS,frames:frames};
+}
+
+/* ---------- 演示数据：nuPlan（BEV 规划视图：地图+轨迹+红绿灯） ---------- */
+function buildNuplanDemo(){
+  var rng=mulberry32(77),frames=[],N=12,FPS=2;
+  for(var i=0;i<N;i++){
+    var t=i/FPS,vert=(Math.floor(t)%2===0),signal=vert?'red':'green';
+    var vy=vert?0:7,egoX=-20+7.5*t,hist=[],ref=[],agents=[];
+    for(var h=0;h<10;h++){var tt=t-h*0.5;if(tt<0)break;hist.push([-20+7.5*tt,0]);}
+    for(var r=0;r<14;r++){ref.push([-20+7.5*r*0.5,0]);}
+    for(var k=0;k<4;k++){agents.push({c:[2.5,-16-k*9+vy*t,0],s:[4.5,1.9,1.6],yaw:Math.PI/2,cat:'car',v:vy});}
+    frames.push({t:t,ego:[egoX,0],yaw:0,hist:hist,ref:ref,agents:agents,signal:signal});
+  }
+  return {dataset:'nuplan',scene:'演示合成路口（等真实数据包替换）',fps:FPS,frames:frames};
+}
+
+var DEMO_NUSCENES=buildNuscenesDemo(),DEMO_NUPLAN=buildNuplanDemo();
+
+/* ---------- 查看器状态 ---------- */
+var V={
+  ds:'nuscenes',data:DEMO_NUSCENES,
+  fi:0,zoom:8,ox:0,oy:0,playing:false,timer:null,
+  sw:{pcd:true,box:true,road:true},
+  real:false
+};
+
+/* ---------- DOM 引用 ---------- */
+var $=function(id){return document.getElementById(id);};
+var canvas=$('bevCanvas'),ctx=canvas.getContext('2d'),wrap=canvas.parentNode;
+var camGrid=$('vcamGrid'),slider=$('vslider'),frameEl=$('vframe');
+var playBtn=$('vplay'),icPlay=$('icPlay'),icPause=$('icPause');
+var statusBox=$('vstatus'),statusTxt=$('vstatus-txt'),note=$('vnote'),bevCap=$('vbevCap');
+
+/* ---------- 画布尺寸（按 DPR） ---------- */
+function sizeCanvas(){
+  var dpr=window.devicePixelRatio||1,r=wrap.getBoundingClientRect();
+  canvas.width=Math.max(320,Math.round(r.width*dpr));
+  canvas.height=Math.max(320,Math.round(Math.max(r.height,360)*dpr));
+  canvas.style.width=r.width+'px';
+  canvas.style.height=canvas.height/dpr+'px';
+}
+/* 世界坐标 → 屏幕坐标（自车居中，可缩放平移） */
+function w2s(x,y){return [canvas.width/2+x*V.zoom+V.ox*V.zoom, canvas.height/2-y*V.zoom+V.oy*V.zoom];}
+
+/* ---------- 渲染 ---------- */
+function draw(){
+  var d=V.data,f=d.frames[V.fi];
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle='#070d18';ctx.fillRect(0,0,canvas.width,canvas.height);
+  if(V.sw.road){ if(f.lanes&&f.lanes.length)drawLanes(f.lanes); else drawRoad(); }
+  if(V.sw.pcd&&f.pcd)drawPcd(f.pcd);
+  if(V.sw.box&&f.boxes)drawBoxes(f.boxes);
+  if(V.sw.box&&f.agents)drawBoxes(f.agents);
+  drawEgo();
+  if(d.dataset==='nuplan')drawPlan(f);
+}
+/* 真实车道中心线（数据包已转到自车坐标系，单位米） */
+function drawLanes(lanes){
+  var i,j,p,q,l,raw=lanes;
+  ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.strokeStyle='rgba(88,116,164,.40)';ctx.lineWidth=1.5;
+  ctx.beginPath();
+  for(i=0;i<raw.length;i++){
+    l=raw[i];if(!l||l.length<2)continue;
+    p=w2s(l[0][0],l[0][1]);ctx.moveTo(p[0],p[1]);
+    for(j=1;j<l.length;j++){q=w2s(l[j][0],l[j][1]);ctx.lineTo(q[0],q[1]);}
+  }
+  ctx.stroke();
+  ctx.strokeStyle='rgba(143,123,247,.60)';ctx.lineWidth=2;   /* 自车所在车道加亮 */
+  ctx.beginPath();
+  for(i=0;i<raw.length;i++){
+    l=raw[i];if(!l||l.length<2)continue;
+    if(Math.abs(l[0][1])>5)continue;
+    p=w2s(l[0][0],l[0][1]);ctx.moveTo(p[0],p[1]);
+    for(j=1;j<l.length;j++){q=w2s(l[j][0],l[j][1]);ctx.lineTo(q[0],q[1]);}
+  }
+  ctx.stroke();
+  ctx.lineCap='butt';ctx.lineJoin='miter';
+}
+function drawRoad(){
+  var w=canvas.width,h=canvas.height,p1=w2s(-80,0),p2=w2s(80,0),p3=w2s(0,-80),p4=w2s(0,80);
+  ctx.strokeStyle='rgba(96,126,176,.26)';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);
+  ctx.moveTo(p3[0],p3[1]);ctx.lineTo(p4[0],p4[1]);ctx.stroke();
+  ctx.setLineDash([8,12]);ctx.strokeStyle='rgba(143,123,247,.4)';ctx.lineWidth=1.4;
+  for(var i=-80;i<=80;i+=7){var a=w2s(i,-2.2),b=w2s(i,2.2);ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}
+  for(var j=-80;j<=80;j+=7){var c=w2s(-2.2,j),e=w2s(2.2,j);ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.lineTo(e[0],e[1]);ctx.stroke();}
+  ctx.setLineDash([]);
+}
+/* Float16 小端解码：点云数据包用 base64(Float16) 存储 */
+function decodePcd(b64){
+  var bin=atob(b64),n=bin.length/8,out=new Array(n),b=new Uint8Array(bin.length);
+  for(var k=0;k<bin.length;k++)b[k]=bin.charCodeAt(k);
+  for(var i=0;i<n;i++){
+    var o=i*8;
+    var x=((b[o+1]&0x80)?-1:1)*(((b[o+1]&0x7c)>>2)===0?((((b[o+1]&0x03)<<8)|b[o])*(1/16777216)):Math.pow(2,(((b[o+1]&0x7c)>>2))-15)*(1+(((b[o+1]&0x03)<<8)|b[o])/1024));
+    var y=((b[o+3]&0x80)?-1:1)*(((b[o+3]&0x7c)>>2)===0?((((b[o+3]&0x03)<<8)|b[o+2])*(1/16777216)):Math.pow(2,(((b[o+3]&0x7c)>>2))-15)*(1+(((b[o+3]&0x03)<<8)|b[o+2])/1024));
+    var z=((b[o+5]&0x80)?-1:1)*(((b[o+5]&0x7c)>>2)===0?((((b[o+5]&0x03)<<8)|b[o+4])*(1/16777216)):Math.pow(2,(((b[o+5]&0x7c)>>2))-15)*(1+(((b[o+5]&0x03)<<8)|b[o+4])/1024));
+    var in_=((b[o+7]&0x80)?-1:1)*(((b[o+7]&0x7c)>>2)===0?((((b[o+7]&0x03)<<8)|b[o+6])*(1/16777216)):Math.pow(2,(((b[o+7]&0x7c)>>2))-15)*(1+(((b[o+7]&0x03)<<8)|b[o+6])/1024));
+    out[i]=[x,y,z,in_];
+  }
+  return out;
+}
+function ensurePcd(f){
+  if(typeof f.pcd==='string'){try{f.pcd=decodePcd(f.pcd);}catch(err){f.pcd=null;}}
+}
+function drawPcd(pcd){
+  for(var i=0;i<pcd.length;i++){
+    var p=pcd[i],s=w2s(p[0],p[1]);
+    ctx.fillStyle='hsl('+(160+p[2]*90)+' 70% '+(52+p[2]*22)+'% / .85)';
+    ctx.fillRect(s[0],s[1],1.4,1.4);
+  }
+}
+function boxPts(b){
+  var c=b.c,yaw=b.yaw,l=b.s[0],wd=b.s[1],cos=Math.cos(yaw),sin=Math.sin(yaw);
+  var cs=[[-l/2,-wd/2],[l/2,-wd/2],[l/2,wd/2],[-l/2,wd/2]],out=[];
+  for(var i=0;i<4;i++){
+    out.push(w2s(cs[i][0]*cos-cs[i][1]*sin+c[0],cs[i][0]*sin+cs[i][1]*cos+c[1]));
+  }
+  return out;
+}
+function drawBoxes(boxes){
+  for(var i=0;i<boxes.length;i++){
+    var b=boxes[i],col=CAT_COLOR[b.cat]||'#b4c6e8',pts=boxPts(b);
+    ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
+    for(var j=1;j<4;j++)ctx.lineTo(pts[j][0],pts[j][1]);
+    ctx.closePath();
+    ctx.fillStyle=col+'26';ctx.fill();
+    ctx.strokeStyle=col;ctx.lineWidth=1.6;ctx.stroke();
+    var cos=Math.cos(b.yaw),sin=Math.sin(b.yaw);
+    var f=w2s(b.c[0]+cos*b.s[0]/2,b.c[1]+sin*b.s[0]/2),f2=w2s(b.c[0]+cos*(b.s[0]/2+1.2),b.c[1]+sin*(b.s[0]/2+1.2));
+    ctx.beginPath();ctx.moveTo(f[0],f[1]);ctx.lineTo(f2[0]-2,f2[1]-2);ctx.lineTo(f2[0]+2,f2[1]+2);ctx.closePath();
+    ctx.fillStyle=col;ctx.fill();
+  }
+}
+function drawEgo(){
+  var f=V.data.frames[V.fi],s=w2s(0,0);
+  ctx.save();ctx.translate(s[0],s[1]);ctx.rotate(-(f.yaw||0));
+  ctx.fillStyle='#33e0c6';ctx.fillRect(-2.3,-1.1,4.6,2.2);
+  ctx.restore();
+}
+function drawPlan(f){
+  ctx.strokeStyle='rgba(51,224,198,.7)';ctx.lineWidth=2.4;ctx.beginPath();
+  for(var i=0;i<f.hist.length;i++){var p=w2s(f.hist[i][0],f.hist[i][1]);i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]);}
+  ctx.stroke();
+  ctx.setLineDash([6,8]);ctx.strokeStyle='rgba(255,180,84,.85)';ctx.lineWidth=2;ctx.beginPath();
+  for(var r=0;r<f.ref.length;r++){var q=w2s(f.ref[r][0],f.ref[r][1]);r?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]);}
+  ctx.stroke();ctx.setLineDash([]);
+  var col=f.signal==='green'?'#33e0c6':'#f2734e';
+  for(var k=0;k<2;k++){var pp=w2s(0,k?4.5:-4.5);ctx.beginPath();ctx.arc(pp[0],pp[1],4,0,Math.PI*2);ctx.fillStyle='#0a1424';ctx.fill();ctx.strokeStyle=col;ctx.lineWidth=2;ctx.stroke();ctx.beginPath();ctx.arc(pp[0],pp[1],1.6,0,Math.PI*2);ctx.fillStyle=col;ctx.fill();}
+}
+
+/* ---------- 相机格 ---------- */
+function buildCams(){
+  camGrid.innerHTML='';
+  for(var i=0;i<CAM_LIST.length;i++){
+    var d=document.createElement('div');d.className='vcam';
+    var cap=document.createElement('div');cap.className='cap';cap.textContent=CAM_LIST[i];
+    d.appendChild(cap);camGrid.appendChild(d);
+  }
+  camGrid.style.display=V.ds==='nuplan'?'none':'grid';
+}
+function renderCams(){
+  if(V.ds==='nuplan')return;
+  var f=V.data.frames[V.fi],real=V.real&&f.cams;
+  for(var i=0;i<CAM_LIST.length;i++){
+    var el=camGrid.children[i],cam=CAM_LIST[i];
+    var old=el.querySelector('img'),ph=el.querySelector('.ph');
+    if(real&&f.cams[cam]){
+      if(!old){old=document.createElement('img');old.alt=cam;el.appendChild(old);}
+      old.src=f.cams[cam];
+      if(ph)ph.remove();
+    }else{
+      if(old)old.remove();
+      if(!ph){ph=document.createElement('div');ph.className='ph';el.appendChild(ph);}
+      ph.textContent=cam+'\n演示数据\n运行打包脚本后显示真实画面';
+    }
+  }
+}
+
+/* ---------- 播放控制 ---------- */
+function setFrame(i){
+  var d=V.data;V.fi=Math.max(0,Math.min(d.frames.length-1,i));
+  slider.max=d.frames.length-1;slider.value=V.fi;
+  frameEl.textContent=(V.fi+1)+' / '+d.frames.length;
+  var f=d.frames[V.fi];
+  ensurePcd(f);
+  bevCap.textContent=V.ds==='nuplan'?('BEV 规划 · 自车居中 · 信号 '+f.signal):('BEV · 俯视 · 自车居中 · t='+f.t.toFixed(1)+'s');
+  draw();renderCams();
+}
+function togglePlay(){
+  V.playing=!V.playing;
+  icPlay.style.display=V.playing?'none':'';
+  icPause.style.display=V.playing?'':'none';
+  if(V.playing){
+    V.timer=setInterval(function(){
+      if(V.fi>=V.data.frames.length-1){togglePlay();return;}
+      setFrame(V.fi+1);
+    },1000/V.data.fps);
+  }else{clearInterval(V.timer);V.timer=null;}
+}
+
+/* ---------- 事件 ---------- */
+slider.addEventListener('input',function(){if(V.playing)togglePlay();setFrame(+slider.value);});
+playBtn.addEventListener('click',togglePlay);
+$('vzin').addEventListener('click',function(){V.zoom=Math.min(14,V.zoom*1.25);draw();});
+$('vzout').addEventListener('click',function(){V.zoom=Math.max(2,V.zoom/1.25);draw();});
+var drag=null;
+canvas.addEventListener('pointerdown',function(e){drag={x:e.clientX,y:e.clientY};try{canvas.setPointerCapture(e.pointerId);}catch(err){} });
+canvas.addEventListener('pointermove',function(e){if(!drag)return;V.ox+=(e.clientX-drag.x)/V.zoom;V.oy+=(e.clientY-drag.y)/V.zoom;drag={x:e.clientX,y:e.clientY};draw();});
+canvas.addEventListener('pointerup',function(){drag=null;});
+canvas.addEventListener('pointercancel',function(){drag=null;});
+canvas.addEventListener('wheel',function(e){e.preventDefault();V.zoom=Math.max(2,Math.min(14,V.zoom*(e.deltaY<0?1.1:0.9)));draw();},{passive:false});
+var swTog={'vsw-pcd':'pcd','vsw-box':'box','vsw-road':'road'};
+Object.keys(swTog).forEach(function(id){
+  $(id).addEventListener('click',function(){V.sw[swTog[id]]=!V.sw[swTog[id]];$(id).classList.toggle('on',V.sw[swTog[id]]);draw();});
+});
+var tabs=document.querySelectorAll('.vtab button');
+Array.prototype.forEach.call(tabs,function(b){
+  b.addEventListener('click',function(){
+    Array.prototype.forEach.call(tabs,function(x){x.classList.remove('active');});
+    b.classList.add('active');
+    var next=b.getAttribute('data-v');
+    if(next!==V.ds){
+      if(V.playing)togglePlay();
+      V.ds=next;V.fi=0;V.ox=0;V.oy=0;
+      V.data=next==='nuscenes'?(window.VIEWER_NUSCENES||DEMO_NUSCENES):(window.VIEWER_NUPLAN||DEMO_NUPLAN);
+      V.real=next==='nuscenes'?!!window.VIEWER_NUSCENES:!!window.VIEWER_NUPLAN;
+      V.zoom=next==='nuplan'?6:8;
+      sizeCanvas();buildCams();setFrame(0);updateStatus();
+    }
+  });
+});
+
+/* ---------- 真实数据包说明：数据包由 make_dataset_pack.py 生成，并自动在 HTML 中插入
+   <script src="assets/viewer-data/.../data.js"> 标签；页面加载时 window.VIEWER_* 已就绪。
+   未打包时保持演示数据，不产生任何加载错误。 ---------- */
+function updateStatus(){
+  statusBox.classList.toggle('real',V.real);
+  statusTxt.textContent=V.real?('真实数据 · '+(V.data.scene||'')+' · '+V.data.frames.length+' 帧'):'演示数据（合成场景）';
+  var cmd='<br><code>python make_dataset_pack.py --dataset nuscenes --root &lt;nuScenes 数据根目录&gt; --scene 0061</code>'
+    +'<br><code>python make_dataset_pack.py --dataset nuplan --root &lt;nuPlan 数据根目录&gt;</code>';
+  note.innerHTML=V.real
+    ? ('操作同上；数据来自本机真实数据集（'+V.data.frames.length+' 帧 × 2Hz）。'
+       + (V.ds==='nuplan'?'青线=自车历史，琥珀虚线=专家参考路线，紫/蓝线=车道中心线。':'点云与 3D 框均为每一帧的真实标注。'))
+    : ('操作：在 BEV 上拖拽平移，+ / − 或滚轮缩放，拖动进度条逐帧，点击播放回放。当前为<b>演示数据</b>；'
+       +'在数据集根目录跑一次打包脚本，刷新后即切换为真实数据：'+cmd);
+}
+
+/* ---------- 启动 ---------- */
+window.addEventListener('resize',function(){sizeCanvas();draw();});
+/* 初始化真实数据：两个数据包各自独立，谁存在用谁；视角按数据密度自动放宽 */
+if(window.VIEWER_NUSCENES){V.data=window.VIEWER_NUSCENES;V.real=true;V.zoom=8;}
+else if(window.VIEWER_NUPLAN){
+  V.ds='nuplan';V.data=window.VIEWER_NUPLAN;V.real=true;V.zoom=6;
+  Array.prototype.forEach.call(document.querySelectorAll('.vtab button'),function(b){
+    b.classList.toggle('active',b.getAttribute('data-v')==='nuplan');
+  });
+}
+sizeCanvas();buildCams();setFrame(0);updateStatus();
+})();
+</script>
+<div id="nusc-preload" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f00/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f01/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f02/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f03/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f04/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f05/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f06/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f07/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f08/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f09/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f10/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_BACK.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_BACK_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_BACK_RIGHT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_FRONT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_FRONT_LEFT.jpg" alt="" style="display:none">
+<img src="assets/viewer-data/nuscenes-scene0061/images/f11/CAM_FRONT_RIGHT.jpg" alt="" style="display:none">
+</div>
+</body>
+</html>
