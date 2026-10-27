@@ -1,0 +1,95 @@
+{
+  // F5 调试配置。注意三点：
+  //   1) cwd 必须是本模块目录 —— 配置里的 cache_path='data/nuplan_samples' 是相对 cwd 的
+  //   2) envFile 提供 PYTHONPATH，缺了 import torch 直接失败
+  //   3) MPLBACKEND=Agg：Runner 必建 Visualizer，无窗口环境不能走交互后端
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "0 训练前提自检（先跑这个）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tools/preflight.py",
+      "args": ["-c", "configs_mmengine/sft_100m_nuplan.py", "--step"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "1 Stage A · 9M（1 轮约 25 秒）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/train_mmengine.py",
+      "args": ["configs_mmengine/sft_9m_nuplan.py"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "2 Stage A · 100M（1 轮约 1 分钟）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/train_mmengine.py",
+      "args": ["configs_mmengine/sft_100m_nuplan.py"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "3 Stage A · 9M 短跑（改 epoch/样本数，调试用）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/train_mmengine.py",
+      "args": [
+        "configs_mmengine/sft_9m_nuplan.py",
+        "--work-dir", "work_dirs/vscode_debug",
+        "--cfg-options", "train_cfg.max_epochs=1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "4 冒烟测试（不需要数据，12 节）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/smoke_test.py",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "5 参数账 · 100M 配置",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tools/count_params.py",
+      "args": ["configs_mmengine/sft_100m_nuplan.py"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      // 跑之前把 init_from 改成本机存在的 SFT 权重路径
+      "name": "6 Stage B · GRPO（需先有 SFT 权重）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/train_mmengine.py",
+      "args": [
+        "configs_mmengine/grpo_100m_nuplan.py",
+        "--cfg-options",
+        "model.init_from=work_dirs/sft_100m_nuplan/best_plan_l2_sel@8s_epoch_1.pth"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
