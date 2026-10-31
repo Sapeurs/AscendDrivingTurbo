@@ -1,0 +1,61 @@
+# 本仓库唯一的依赖清单（原 requirements.txt 已并入此文件）
+#
+# torch 是训练与推理入口（train_mmengine.py / inference.py）都需要的；
+# 其余包只有走 configs_mmengine/ 的 MMEngine 训练才用得上。
+#
+# ============================ 模式 A（默认，服务器/无 GUI）============================
+#   pip install --no-deps -r requirements-mmengine.txt
+#
+#   必须带 --no-deps，原因有两个：
+#     1) mmengine 声明的是 `opencv-python>=3`（GUI 版），我们用 headless 版替代它；
+#        不带 --no-deps，pip 会把 GUI 版也装上，两个包抢同一个 `cv2` 命名空间。
+#     2) 不能让 pip 动 numpy：torch 2.2 是按 numpy 1.x ABI 编译的。
+#
+# ============================ 模式 B（桌面/有图形界面）=============================
+#   把下面 opencv-python-headless 那行换成 opencv-python==4.10.0.84，然后
+#   pip install -r requirements-mmengine.txt        # 不需要 --no-deps
+#
+# ============================ numpy 为什么钉 1.26.4 ================================
+#   torch 2.2.x 按 numpy 1.x ABI 编译，装入 numpy 2.x 会直接抛
+#   "A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x"。
+#   opencv 5.x 又硬性要求 numpy>=2（实测 pip 直接 ResolutionImpossible），
+#   所以 opencv 必须停在 4.x —— 4.10.0.84 只要 numpy>=1.21.2。
+
+# ---- 框架本体 ----
+# torch：PyPI 上的 torch==2.2.2 是 CUDA 版（约 2.4 GB），纯 CPU 机器走官方 CPU 源更快：
+#   pip install --no-deps torch==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+#   昇腾 NPU 环境改用 torch_npu（版本必须与机器上的 CANN 匹配，不在此钉死）
+torch==2.2.2
+mmengine==0.10.7
+numpy==1.26.4
+
+# ---- mmengine 导入链（缺一个就 ImportError）----
+addict==2.4.0
+yapf==0.43.0
+termcolor==3.3.0
+rich==15.0.0
+pygments==2.21.0
+markdown-it-py==4.2.0
+mdurl==0.1.2
+PyYAML==6.0.3
+platformdirs==4.13.5
+packaging==26.3
+regex==2026.9.29
+
+# ---- Runner 必须的：Visualizer 要 matplotlib，hooks 顶层 import cv2 ----
+matplotlib==3.8.4
+contourpy==1.2.1
+cycler==0.12.1
+fonttools==4.53.0
+kiwisolver==1.4.5
+pyparsing==3.1.2
+python-dateutil==2.9.0.post0
+six==1.17.0
+pillow==12.3.0
+opencv-python-headless==4.10.0.84
+
+# ---- Python 3.12 的 distutils 兼容层（mmengine 的 collect_env 需要）----
+setuptools==84.2.1
+
+# ---- 可选：想看 TensorBoard 曲线时再装（本机未装、未实测）----
+# tensorboard==2.16.2

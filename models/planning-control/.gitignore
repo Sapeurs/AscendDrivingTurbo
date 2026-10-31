@@ -1,0 +1,86 @@
+# ============================================================
+# models/planning-control 专用忽略规则（上库用）
+# 原则：代码与文档进库，数据集载荷与训练产物不进库。
+# 数据用 data/ 下的 .py 管线脚本自行下载/生成（脚本都在库里）。
+# ============================================================
+
+# ---- 数据集载荷（约 31 GB，绝不入库）----
+# nuPlan：下载包（zip/part）+ 解压后的 db、地图
+data/nuplan/download/
+data/nuplan/raw/
+# nuScenes：官方 mini 分包与解压结果
+data/nuscenes/download/
+data/nuscenes/samples/
+data/nuscenes/sweeps/
+data/nuscenes/maps/
+data/nuscenes/v1.0-mini/
+data/nuscenes/.v1.0-mini.txt
+data/nuscenes/LICENSE
+# NGSIM：原始轨迹文本（167 MB）
+data/ngsim/*.txt
+# 生成的窗口缓存（data/nuplan_samples/ 分片、ngsim_samples_200.pt 等）
+data/*.pt
+data/*.pth
+data/*.zip
+data/*.part*
+
+# ---- 训练产物 ----
+work_dirs/
+checkpoints/
+checkpoints_ngsim/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+
+# ---- PPT / 工作簿构建中间产物（截图、导出、临时目录）----
+ppt_build_v2/
+ppt_nuplan_intro/
+.lark-slides/
+
+# ---- 本机缓存与本地开发配置 ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- 编辑器 / 工具链临时文件（防止中间态误入库）----
+*.orig
+*.rej
+*.bak
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.idea/
+.vs/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.prof
+
+# ---- 本机专属：解释器路径/PYTHONPATH 因机器而异，不进库 ----
+.env
+
+# ---- VSCode 工程配置：与代码一起进库，换机器可直接复用调试配置 ----
+# （根 .gitignore 有全局 .vscode/ 与 *.json，这里显式捞回来；
+#   解释器路径随机器不同，settings.json 里默认注释掉，首次打开手动选一次）
+!.vscode/
+!.vscode/*.json
+
+# ---- VSCode Markdown 预览导出（随时可从 README.md 重新导出）----
+/README.html
+
+# ---- 成品缓存：例外入库 ----
+# 目的：clone 下来不改任何路径就能直接训练 / 评估 / preflight。
+# 都能用 data/ 下的脚本重建（方法见 README §15）：
+#   data/nuplan_samples/  3,000 窗口，拆 6 片 × 8.7 MiB（远端单文件上限 10 MiB）
+#   data/ngsim_samples_200.pt  200 窗口，来自 NGSIM US-101 高速段
+# 注意：这几条必须放在上面 `data/*.pt` 与 `*.pt` 之后，否则会被重新排除。
+!data/nuplan_samples/
+!data/nuplan_samples/*.pt
+!data/ngsim_samples_200.pt
