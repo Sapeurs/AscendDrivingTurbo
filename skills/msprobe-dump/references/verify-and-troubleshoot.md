@@ -38,8 +38,12 @@ tensor 模式单 step 数据量（gb_size=1）：L0 单卡 7.8GB / 8 卡 63GB；
 ## 4. 下游命令速查
 
 ```bash
-msprobe compare -tp <target>/step0 -gp <golden>/step0 -o ./out          # → compare_result_*.csv/xlsx + advisor_*.txt
-msprobe compare -tp train_dump/step0 -gp infer_dump/step0 --consistent_check --backend fsdp -o out  # 训推一致性
+# NPU vs GPU（或两次运行）精度比对 → compare_result_*.xlsx + advisor_*.txt
+# ⚠️ compare 入参随版本而异（8.3.3 实测）：CLI 为 -i compare.json，老文档里的 -tp/-gp 在新版已不适用
+msprobe -f pytorch compare -i ./compare.json -o ./out                    # CLI：入参为比对配置文件
+python3 -c "from msprobe.pytorch import compare_distributed as c; \
+  c('<target>/step0','<golden>/step0','./out')"                          # 免配置文件函数式（推荐，自动识别 rank/stack）
+msprobe compare -tp train_dump/step0 -gp infer_dump/step0 --consistent_check --backend fsdp -o out  # 训推一致性（老语法，按本机版本核对）
 msprobe graph_visualize -tp <target_dump> -gp <golden_dump> -o ./vis    # 需两侧 L0/mix；→ *.vis.db
 tensorboard --logdir ./vis --bind_all                                   # 浏览器 6006；防火墙场景 VSCode/ssh -L 转发
 msprobe parse -d <bin_dump> -t pt -o ./out                              # ATB/.bin → pt/npy
@@ -90,3 +94,58 @@ python3 <skill_dir>/scripts/check_dump.py <dump_path> [--verbose]       # 本 sk
 - [ ] 需构图比对时：`construct.json` 非空且两侧 level 一致
 - [ ] 双端可比对：输入一致（seed/shuffle/数据）、step 编号对齐（必要时 `set_init_step`）
 - [ ] 磁盘余量 ≥ 已产出量 × 预计剩余 step 数（tensor 模式尤其）
+
+## 7. NPU vs GPU 比对分析报告（交付规范 + 配对假象甄别）
+
+> 来源：8.3.3 双端 statistics+L1 实测（BEV 多任务感知模型，钉集 bs=1 5 步）。
+
+### 7.1 报告必须含两大板块（缺一不交付）
+
+**① dump 数据目录（NPU 与 GPU 双侧都要）**
+- 两个 dump_root 绝对路径；step 目录清单；每 step 进程目录名（`rank` 还是 `proc{pid}`，双侧可能不同、要写明）。
+- dump.json 大小、API 条目数、`check_dump.py` 校验结论。
+- **可比性证据**：数据/代码/采样顺序如何钉住（同一物理盘/同一 ckpt/同 seed/shuffle=False/samples=1；清单 json md5、首 step API 家族调用次数双侧一致）。
+
+**② 比对结果与结论**
+- 比对命令与输出目录（各 step 的 `compare_result_*.xlsx` + `advisor_*.txt` 路径）。
+- 总体统计：比对行数 / 匹配 / Warning / 未匹配、数值行 NRE 分位数（p50/p90/p99/max）。
+- 极端差异**按"配对假象 vs 真实发散"分类**（甄别流程见 §7.3）。
+- advisor Suspect Nodes 的判读（很多是 Python 标量假象，见 §7.4）。
+- 与既有根因的对照；局限与下一步建议（tensor 级追"第一跳"、md5 确定性比对、`data_mapping.yaml` 人工配对等）。
+
+### 7.2 compare 前置：bench 目录要可写 + 进程目录名必须是 `rank`
+
+- 非分布式/`rank:[]` 单卡：NPU 侧落盘目录名常为 `rank`，但 GPU/CPU 侧常为 `proc{pid}`；compare_distributed 会报 `dump_dir contains 'proc12345'. Expected 'rank'`。
+- 又若 golden 侧 dump 写在共享盘上、属主是另一台机器的 root，会报 `path ... is not writable`（compare 要求 bench 目录可写）。
+- 处置（不动原始数据）：`cp -r <golden_root> <golden_copy>`（自己属主）→ `mv stepN/proc{pid} stepN/rank` → 用副本路径作 bench_dir。
+
+### 7.3 配对假象甄别（先做，再下结论）
+
+两平台 Python 标量/操作符类 API（`Tensor.__lt__`/`__eq__`/`__truediv__`/`sum`/`__sub__` 等，shape 常为 `[]`）调用次数天然不同（NPU 侧多出 `IS_NPU_AVAILABLE` 分支/数据搬运等），strict-name 按 `api.{index}` 配对会把不同代码行配成一对，产出 NRE 1e7~1e14% 的吓人行 + advisor 每步同一 Suspect Node。
+
+一条命令查双侧各家族调用次数（计数一致才可信为真发散）：
+
+```python
+import json, re
+from collections import Counter
+def fams(p):
+    d=json.load(open(p)); c=Counter()
+    for k in d["data"]:
+        m=re.match(r"(.+?)\.\d+\.", k)
+        if m: c[m.group(1)]+=1
+    return c
+n=fams("npu/step0/rank/dump.json"); g=fams("gpu/step0/rank/dump.json")
+for f in ["Functional.conv2d","Functional.grid_sample","Functional.linear","Tensor.sum","Tensor.__lt__","Tensor.__truediv__"]:
+    print(f, "NPU", n.get(f,0), "GPU", g.get(f,0), "ALIGNED" if n.get(f,0)==g.get(f,0) else "COUNT_DIFF->index 配对不可信")
+```
+
+计数一致的家族（典型 conv2d/matmul/linear/grid_sample/MHA）其大误差才是真发散；计数不同的家族：
+- 用 `stack.json` 抽查同 index 是否指向同一代码行（双侧 stack.json 格式 `{id: [[api 名列表],[stack 行列表]]}`，按名查）——指向不同行即坐实假象。
+- 需要可靠数值时用 `msprobe -f pytorch compare -i compare.json -dm data_mapping.yaml` 手工映射（注意 8.3.3 `fuzzy_match=True` 自身崩，见 §7.4）。
+
+### 7.4 8.3.3 实测坑
+
+- `fuzzy_match=True`（compare_distributed 的 kwarg）5 步全崩：`Multiprocess statistics compare failed! Reason: Length mismatch: Expected axis has 18 elements, new values have 20 elements`（不同 API 入参数量差异致 pandas 列数不齐）→ **不可用**，改 data_mapping.yaml 或升版本。
+- GPU/CPU 侧 statistics 每步记录数可能恒定（实测恒为 31000，疑似落盘截尾上限）→ 尾部 API 在 golden 侧缺失，target 侧这些 API 报未匹配；关键计算族计数一致且完整匹配，主体结论不受影响，但报告要在局限里写明。
+- advisor 的 Suspect Node 常落在 `Tensor.__eq__.*.forward.input.N`（Python int 标量，两侧 1 vs 0）等处，其 output bool 两侧一致——**纯误报**，别据此追查。
+- L1 下 `construct.json` 为空，compare 仅做 API 级统计比对，无模块级/构图视图（mix 在量化 shim 上会崩，见 framework-integration.md §6.3）。
