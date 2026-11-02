@@ -1,6 +1,6 @@
 # NPU 低效代码案例集
 
-> 本文系统梳理华为昇腾 NPU 上常见的低效**代码写法**与性能陷阱，全部来自实际项目训练优化过程中发现的真实案例。用于其他项目逐条排查代码中的 NPU 低效点。
+> 本文系统梳理华为昇腾 NPU 上常见的低效**代码写法**与性能陷阱，全部来自实际项目训练/推理优化过程中发现的真实案例。用于其他项目逐条排查代码中的 NPU 低效点。
 
 ---
 
@@ -237,6 +237,43 @@ mask = x.masked_fill(~condition, y)
 
 ---
 
+### 案例 1.8：推理/生成循环内每层每步 D2H 取值再搬回（同步屏障叠加）
+
+> **严重度：🔴 P0 关键** | **预估收益：20-25%**（Helios 推理实测：同步 5238 → 738 次，150.1s → 7.8s）
+
+**问题代码**：
+```python
+# 反模式：去噪循环内每层每步 .cpu() 取值判断，再 .to(device) 搬回
+for step in range(50):
+    for pair in seq_pairs:
+        npu_result = model(pair)
+        cpu_result = npu_result.detach().cpu()            # 【同步屏障】aclrtSynchronizeStream
+        mask = cpu_result > 0.5
+        neighbor_idx = torch.where(mask)[1]
+        npu_idx = torch.tensor(neighbor_idx, device=device)   # 【又一次 H2D】
+```
+
+**根因**：
+- NPU 异步执行：CPU 下发命令后立即返回，NPU 按命令队列独立执行
+- 一旦 `.cpu()` 读数据，框架必须 `aclrtSynchronizeStream` 等待流中所有排队命令完成（流水线排空），并刷新算子级并行调度缓冲
+- 层数 × 去噪步数基数大（如 30 层 × 50 步），每层每步同步 = 数千次同步叠加，相当于每次同步都让 NPU 的"思考深度"归零
+
+**性能影响**（Helios 多视角视频推理实测）：5238 次同步 = 150.1s 纯同步开销；优化后 738 次、7.8s
+
+**修复方案**：
+```python
+# 1. 预计算：不变的索引/掩码在初始化时算好放在 CPU
+cpu_neighbor_indices = build_neighbor_indices(seq_pairs)   # 初始化一次
+
+# 2. 延迟传输：只在真正需要 CPU 数据时才同步一次，而不是每层每步
+if need_cpu_check(npu_result):
+    cpu_result = npu_result.detach().cpu()
+
+# 3. 配合批量传输（合并多次小传输为一次）进一步减少同步次数
+```
+
+---
+
 ## 二、碎片化设备间拷贝
 
 > NPU 的 PCIe 带宽利用率对小传输极不友好。GPU 上可以容忍的细碎传输，在 NPU 上会导致严重的带宽浪费。
@@ -391,6 +428,107 @@ for idx, flag_val in enumerate(self.flag):
     if 0 <= flag_val < self.groups_num:
         self.group_idx_to_sample_idxs[flag_val].append(idx)
 ```
+
+---
+
+### 案例 3.4：多维高级索引/散射 → 1D index_select / index_copy_（AI_CPU 回退）
+
+> **严重度：🔴 P0 关键** | **预估收益：35-40%**（Helios 推理实测：单点 81ms → 0.17ms，累计 244s → 1.5s）
+
+**问题代码**：
+```python
+# 反模式：多维高级索引 → NPU 无原生算子 → 回退 AI_CPU（~81ms/call）
+x_src = x[rows_b.unsqueeze(1), pos]
+q_s = q[rows_b, slots_v]
+
+# 反模式：多维散射赋值（IndexPutV2，~4.4ms/call）
+out[rows_b, slots_v] = values
+```
+
+**根因**：
+- Ascend NPU 的 AI_VECTOR_CORE 为规则访问模式设计（地址 = 基址 + 固定步长），没有通用地址计算单元
+- 多维高级索引的访问地址任意随机，无法在硬件层预计算 → torch_npu 回退 AI_CPU 执行（数据 NPU↔CPU 搬移 + CPU 通用指令）
+- 回退不仅单次耗时，还持续占用 NPU↔CPU 总线带宽
+
+**性能影响**（Helios 多视角视频推理实测，张量 [45, 2, 512, 3072]）：
+- 多维高级索引：~81ms/call → 0.17ms/call，累计 244s → 1.5s
+- 多维散射：19.7s → 4.9s
+- 该项占整条推理管道耗时的 41.3%，是最大单项瓶颈
+
+**修复方案**：
+```python
+# 展平前两维 [B, V, L, D] -> [B*V, L, D]，多维索引映射为 1D 线性索引
+x_flat = x.reshape(B * V, L, D)
+flat_idx = (rows_b.unsqueeze(1) * V + pos).reshape(-1)      # flat = row * V + col
+x_src = torch.index_select(x_flat, 0, flat_idx).reshape(n, c, L, D)
+
+# 散射：展平后沿 dim=1 用 index_copy_（映射 ScatterUpdate 算子）
+out_flat = out.reshape(out.shape[0], -1, *out.shape[2:])
+out_flat.index_copy_(dim=1, index=slots_v.reshape(-1),
+                     source=values.reshape(values.shape[0], -1, *values.shape[2:]))
+out.copy_(out_flat.reshape(out.shape))
+```
+
+**反模式警示**：
+- 直接用 `torch.gather` 替代高级索引：需要 materialize 同形状索引张量（本例 1.41 亿元素），内存搬运开销更大（实测 293s，比回退还慢）——不是所有"框架 API 替换"都有益
+- 多维 gather 映射 GatherElementsV2，比 1D GatherV3 慢约 200x（见案例 3.5）
+
+---
+
+### 案例 3.5：多维 gather/scatter 的硬件算子映射差异（GatherV3 vs GatherElementsV2）
+
+> **严重度：🟡 P1 重要** | **预估收益：视访问模式而定**（1D gather 比多维 gather 快 ~200x）
+
+**原理**：
+- NPU AI_VECTOR_CORE 对 **1D 线性地址空间内的随机访问**有专用硬件单元 GatherV3：地址翻译简化为乘加（`flat_idx = row * stride + col`），支持批量请求合并，实际性能接近连续访问
+- **多维 gather/scatter** 需要多维到一维的通用地址映射、跨行访问难以合并请求，无专用单元，退回 GatherElementsV2 / IndexPutV2
+
+**Ascend 910B NPU 算子映射速查表**：
+
+| 访问模式 | 映射算子 | 执行位置 | 实测性能 |
+|----------|----------|----------|------|
+| 多维高级索引 `x[idx]` | aclnnIndex | **AI_CPU 回退** | ~81ms/call |
+| 多维 gather | GatherElementsV2 | AI_VECTOR | ~33ms/call |
+| **1D index_select** | **GatherV3** | AI_VECTOR | **~0.17ms/call** |
+| 多维散射 `out[idx] = v` | IndexPutV2 | AI_VECTOR | ~4.4ms/call |
+| **1D index_copy_** | **ScatterUpdate** | AI_VECTOR | **~1.4ms/call** |
+
+**修复方案**：按案例 3.4 展平为 1D primitive。
+
+**排查方法**：用 Ascend Profiler 收集 trace，检查目标操作映射到的算子名——出现 `aclnnIndex`（AI_CPU 回退）或 GatherElementsV2/IndexPutV2 时，改写为 1D 版本。
+
+**通用化到其它硬件**：
+- GPU：Tensor Core 对特定矩阵形状有极致优化，内存访问要求 coalesced
+- TPU：XLA 编译器对循环不变量和重复模式有激进融合优化
+- CPU：SIMD 向量化充分优化，但随机内存访问同样被惩罚
+
+---
+
+### 案例 3.6：推理阶段 LoRA 分支未融合（每步冗余算子链）
+
+> **严重度：🟡 P1 重要** | **预估收益：5-8%**（Helios 推理实测：Computing 时间减少 42.1s）
+
+**问题代码**：
+```python
+# 反模式：推理时仍走 LoRA 分支
+y_base = F.linear(x, self.weight, self.bias)
+lora_out = F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scaling
+y = y_base + lora_out
+```
+
+**根因**：
+- LoRA 的更新量 `ΔW = scaling × B @ A` 与输入 x 无关，是常量矩阵，可预先融合：`W_fused = W + scaling × B @ A`
+- 未融合时每层 forward 额外执行 2 次 MatMul + 1 次 Mul + 1 次 Add + 1 次 Cast；428 层 × 50 步去噪 = 21,400 次前向传播，累积 42.1s
+
+**修复方案**：
+```python
+with torch.no_grad():
+    module.weight.copy_(module.weight + module.scaling * (module.lora_B @ module.lora_A))
+del module.lora_A, module.lora_B   # 释放 LoRA 参数显存
+# LoRA/PEFT 生态可直接用 module.merge()
+```
+
+**注意事项**：融合不可逆（覆盖 W 与 A/B）——保留原始模型用于微调，仅在推理部署时融合。
 
 ---
 
@@ -592,6 +730,39 @@ x = x.permute(0, 2, 1, 3)
 if not x.is_contiguous():
     x = x.contiguous()
 ```
+
+---
+
+### 案例 5.3：推理循环内的冗余计算（循环不变量未外提）
+
+> **严重度：🟢 P2 一般** | **预估收益：< 1%**（Helios 推理实测：零风险边际优化，叠加可观）
+
+**问题代码**：
+```python
+for step in range(50):
+    x = x.to(device)                # 冗余：x 已在目标设备
+    x = x.to(torch.float16)         # 冗余：dtype 已正确
+    x_flat = x.reshape(B*V, L, D)   # 冗余：形状不变，每次重新分配+重排
+    ...
+# profiling 钩子常开：每个算子前后记录时间/内存，干扰调度
+```
+
+**根因**：
+- 循环不变量（形状不变的 reshape、已在目标 device/dtype 的 `.to()`、常开的 profiling 钩子）每次迭代重复执行
+- `.to()` 在无需转换时是 no-op，但参数解析/设备检查的函数调用开销在紧密循环中累积；reshape 即使形状相同也可能重新分配内存并复制重排数据
+
+**修复方案**：
+```python
+# 循环外一次性保证 device/dtype，不变 reshape 外提
+if x.device != device: x = x.to(device)
+if x.dtype != torch.float16: x = x.to(torch.float16)
+x_flat = x.reshape(B*V, L, D)
+ENABLE_PROFILING = False            # profiling 默认关闭、按需开启
+for step in range(50):
+    x = model(x_flat)
+```
+
+**适用性**：层数 × 步数基数大的推理/训练收益更明显；改动零风险、易审查回退，多个边际优化叠加可观。
 
 ---
 
@@ -1633,6 +1804,7 @@ def __getitem__(self, idx):
 - [ ] `forward()` 中是否有 `if tensor.isnan()` 类判断？
 - [ ] `torch.where` 的 condition 是否来自 `.item()` 的 Python bool？
 - [ ] `optimizer.step()` 前是否有 `(grad==0).all()` 检查？
+- [ ] 推理/生成循环内是否有每层每步的 `.cpu()` 取值 + `.to(device)` 搬回？（应预计算 + 延迟同步，见 1.8）
 
 ### P0：碎片化设备间拷贝
 
@@ -1645,6 +1817,9 @@ def __getitem__(self, idx):
 - [ ] 是否有 `torch.inverse` 等 NPU 上低效的算子？
 - [ ] 是否有 `reshape`+`permute`+`flatten` 隐式拷贝链？
 - [ ] 是否有 `np.where` 全量扫描可以用 `defaultdict` 替代？
+- [ ] 是否有多维高级索引 `x[idx_a, idx_b]` / 多维散射赋值？（应展平为 1D `index_select` / `index_copy_`，见 3.4）
+- [ ] profiling 中是否出现 `aclnnIndex` 或 AI_CPU 回退？（算子映射速查见 3.5）
+- [ ] 含 LoRA/PEFT 的推理是否未 merge 权重？（应融合后部署，见 3.6）
 
 ### P1：CPU 端算法
 
@@ -1659,6 +1834,7 @@ def __getitem__(self, idx):
 
 - [ ] 是否有 `permute` 后立即 `view` 触发隐式 `contiguous()`？
 - [ ] 是否有冗余的频繁 `contiguous()` 调用？
+- [ ] 循环内是否有不变条件下的 reshape / `.to()` / 常开 profiling？（应外提或条件化，见 5.3）
 
 ### P2：小 Tensor + Kernel Launch
 
@@ -1700,17 +1876,19 @@ def __getitem__(self, idx):
 
 ## 附录：影响评估总表
 
-### 🔴 P0 关键（必须立即修复）— 14 个案例
+### 🔴 P0 关键（必须立即修复）— 16 个案例
 
 | 案例 | 问题模式 | 预估收益 | 实测数据 |
 |------|---------|---------|---------|
 | 1.1 | `or`/`and`/`if` 对 0 维 tensor → 隐式 `.item()` | 8-15% | 4000 次 D2H/step = 1.2s |
 | 1.2 | `.cpu().op().cuda()` 设备往返 | 5-10% | 70%+ 时间浪费在调度 |
 | 1.4 | 循环内 `.item()` 逐元素取值 | 5-10% | N × 300μs |
+| 1.8 | 循环内每层每步 D2H 取值再搬回（同步屏障叠加） | 20-25% | 同步 5238 → 738 次，150.1s → 7.8s |
 | 2.1 | 嵌套循环逐个 `to_device` | 3-5% | 60+ 次 H2D/step |
 | 3.1 | `torch.inverse` LU 分解低效 | 5-10% | 70%+ 调度开销 |
 | 3.2 | `reshape`+`permute`+`flatten` 隐式拷贝 | 5-8% | reshape 热点 1.2s |
 | 3.3 | `np.where` O(N×G) 全量扫描 | 5-8% | Straggler 7.3s vs 4.4s |
+| 3.4 | 多维高级索引/散射 → AI_CPU 回退 | 35-40% | 81ms → 0.17ms/call，244s → 1.5s |
 | 4.1 | `shapely` 逐点循环 vs 向量化 | 10-15% | 1.27s → 0.1-0.3s |
 | 6.1 | `nn.Sequential` 小 tensor Kernel Launch | 5-8% | Sequential 热点 1.2s |
 | 6.3 | for 循环内逐次 D2H + H2D | 5-8% | 80 次同步阻塞 |
@@ -1719,7 +1897,7 @@ def __getitem__(self, idx):
 | 7.20 | `num_workers=0` 单进程数据加载 | 10-20% | GPU 频繁等待 CPU |
 | 7.24 | 大量小文件逐文件读取 IOPS 饱和 | 5-10% | 磁盘 IOPS 瓶颈 |
 
-### 🟡 P1 重要（应尽快修复）— 28 个案例（含 2 个交叉引用）
+### 🟡 P1 重要（应尽快修复）— 30 个案例（含 2 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
@@ -1728,6 +1906,8 @@ def __getitem__(self, idx):
 | 1.6 | `optimizer.step()` 前 `(grad==0).all()` 检查 | 1-2% |
 | 1.7 | `torch.where` 条件来自 `.item()` 的 bool | 1-2% |
 | 2.2 | DataLoader 未使用 `non_blocking=True` | 1-3% |
+| 3.5 | 多维 gather/scatter 算子映射差异（GatherV3 vs GatherElementsV2） | 视访问模式，~200x |
+| 3.6 | 推理阶段 LoRA 分支未融合（每步冗余算子链） | 5-8% |
 | 4.2 | 重复文件读取无缓存 | 3-5% |
 | 4.3 | `FileNotFoundError` 异常路径 | 1-3% |
 | 4.5 | Python `while` 循环可向量化 | 2-5% |
@@ -1752,17 +1932,18 @@ def __getitem__(self, idx):
 | 7.23 | `__getitem__` 中 GIL 阻塞 | 2-5% |
 | 7.25 | PIL ↔ numpy ↔ tensor 多次转换 | 1-3% |
 
-### 🟢 P2 一般（有时间再修）— 4 个案例
+### 🟢 P2 一般（有时间再修）— 5 个案例
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
 | 4.4 | 函数内部重复 `import` | < 1% |
 | 5.2 | 频繁冗余 `contiguous()` 调用 | < 1% |
+| 5.3 | 循环内冗余计算（循环不变量未外提） | < 1% |
 | 7.4 | 多类型分支处理 `z` 坐标 | < 1% |
 | 7.16 | 手动 `for i in range` 构建坐标 | < 1% |
 
 ---
 
-> **文档版本**：v1.2
-> **最后更新**：2026-09-08
-> **案例总数**：44 个独立案例 + 2 个交叉引用（🔴 P0: 14 个, 🟡 P1: 26 个独立 + 2 个引用, 🟢 P2: 4 个）
+> **文档版本**：v1.3
+> **最后更新**：2026-11-02
+> **案例总数**：49 个独立案例 + 2 个交叉引用（🔴 P0: 16 个, 🟡 P1: 28 个独立 + 2 个引用, 🟢 P2: 5 个）
