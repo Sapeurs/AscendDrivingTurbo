@@ -139,17 +139,60 @@ if self._msprobe_debugger:
 
 ### 6.3 mix/L0 在量化模拟 shim 上必崩 → 用 L1（实测结论）
 
-症状：step0 首个 forward 抛 `TypeError: mul(): argument 'input' (position 1) must be Tensor, not tuple`，栈中交替出现 `msprobe/.../api_registry.py → hook_module._call_func` 与 `horizon_plugin_pytorch ... @call_with_hooks` 帧（`qr_npu_plugin/horizon_plugin_pytorch` 等移植版同理）。
+症状：step0 首个 forward 抛 `TypeError: mul(): argument 'input' (position 1) must be Tensor, not tuple`，栈中交替出现 `msprobe/pytorch/dump/module_dump/module_processer.py … wrapped_forward` 与 `horizon_plugin_pytorch/nn/quantized/__init__.py … _call_impl`（`@call_with_hooks` 帧；`qr_npu_plugin/horizon_plugin_pytorch` 等移植版同理）。
 
 机理：mix/L0 会给业务模块注册 forward/backward hook；而这类 shim 用装饰器**手动复制** `module._call_impl` 流程（pre-hook → `BackwardHook.setup_input_hook` → 调方法），hook 存在时 `setup_input_hook` 会把参数变形为 tuple 再传给**已被 msprobe 包装**的 `torch.mul/add/...`，API wrapper 拿到 tuple 即崩。纯 L1 不给业务模块挂 hook，路径不触发。
 
+**判别（是否触发，动手前先查，避免白跑一次训练）**：不要只看启动命令有无 `--qat_*`——量化模块可能被**无条件写进 backbone `__init__`**（非 QAT 训练也实例化）。实测 BEV 感知模型 `qcraft/models/backbones/henet.py` 在 `__init__` 里直接 `self.quant=QuantStub(); self.mul=QuantizedMul(); self.add=QuantizedAdd()`，forward 里 `self.add.add(input, self.mul.mul(self.quant(...), x))`，命令无任何 qat flag 仍 step0 崩。排查命令：
+```bash
+grep -rn 'QuantizedMul\|QuantizedAdd\|QuantizedCat\|QuantStub\|call_with_hooks' qcraft/models/   # 或对应业务模型目录
+# 再看命中行是否在 __init__ 直接实例化（无条件）vs 在 if horizon_qat_flag: 分支内（仅 QAT 触发）
+```
+命中在 `__init__` 无条件实例化 → 直接走 L1，别试 L0/mix。
+
 处置二选一：
-- **`statistics + level:"L1"`**（实测通过）：API 统计量完整（约 2.5 万条/step），代价是 `construct.json` 为空、无法构图比对。
+- **`statistics + level:"L1"`**（实测通过）：API 统计量完整（约 2.5–3.3 万条/step），代价是 `construct.json` 为空、无法构图比对。
 - 保 mix：注释 site-packages `msprobe/pytorch/dump/api_dump/support_wrap_ops.yaml` 中 shim 用到的 API（`mul` 之后 `add`/`sub`/`cat`/`matmul` 可能连锁，逐个剔）——这些 API 将从采集中消失，且只改单侧会造成两侧比对集合不对称。
 
 ### 6.4 其他实测注意点
 
 - `start(model)` 在 L1 下传参安全：源码 `debugger_config.check_model` 对非 L0/mix 且 `token_range=None` 直接 return，不校验 model。
+- 单卡 `rank: []` 时 msprobe 落盘的进程目录名为 `rank`（**无数字后缀**），旧版 `check_dump.py` 用 `int(p[4:])` 解析会崩 `ValueError`；现脚本已用 `_proc_id`（正则取尾数字，无则视作 0）兼容，单卡无需 `--expect-ranks`。
 - NPU 路径常见**异步预取下一批数据**（独立 stream/线程）：采集窗口内 API 级统计会混入数据搬运类记录，模块级统计不受影响；两侧同代码则影响对称，比对可用。
 - 启动脚本常无执行位（NAS 上 640），用 `bash ./xxx.sh` 显式启动；`export MSPROBE_DUMP=1 TORCHDYNAMO_DISABLE=1` 后其余环境变量与用户原命令保持一致。
 - 收尾杀进程顺序与 dump 覆盖风险见 verify-and-troubleshoot.md §5（先 agent 后 worker）。
+
+### 6.5 双端采集：另一侧的 env 门控 Hook + 钉集 config（NPU vs GPU 比对必备）
+
+当 NPU 侧的 dump 集成是 `if IS_NPU_AVAILABLE` 门控（典型如 `init_npu_precision_debugger` 只在 NPU 路径实例化、GPU/else 分支不采），GPU 侧不会自动采到数据。不要改 NPU 集成，在**入口 train.py**（runner 构建后、`# print model size` 之类位置）追加一段 env 门控 mmengine Hook，`not IS_NPU_AVAILABLE` 时生效、其余时候零侵入：
+
+```python
+# ===== [MSPROBE-GPU] env-gated precision dump for non-NPU side (MSPROBE_DUMP=1; off = zero intrusion) =====
+if os.getenv("MSPROBE_DUMP", "0") == "1" and not IS_NPU_AVAILABLE:
+    from msprobe.pytorch import PrecisionDebugger
+    from mmengine.hooks import Hook as _Base
+    class _MsprobeDumpHook(_Base):
+        def __init__(self):
+            super().__init__(); self.dbg=None; self._on=False
+        def before_train(self, runner):
+            self.dbg = PrecisionDebugger(config_path=os.environ["MSPROBE_DUMP_CONFIG"])
+        def before_train_iter(self, runner, batch_idx, data_batch=None):
+            if self.dbg is not None: self.dbg.start(runner.model); self._on=True
+        def after_train_iter(self, runner, batch_idx, data_batch=None, outputs=None):
+            if self._on and self.dbg is not None:
+                self.dbg.stop(); self.dbg.step(); self._on=False
+    runner.register_hook(_MsprobeDumpHook(), priority="HIGHEST")
+```
+
+启动：`export MSPROBE_DUMP=1 MSPROBE_DUMP_CONFIG=./gpu_dump_config.json CUDA_VISIBLE_DEVICES=0` + 原命令；NPU 侧照旧用其 `NPU_PRECISION_DUMP_PATH/STEP` 通道。两侧 config 的 `task/level/step` **必须一致**（L1 见 §6.3）。
+
+**钉同一数据集做比对（消除数据不对称混杂）**：优先用继承式 pin config，**不要用 `--cfg-options` 钉 `list[dict]`**——部分自研 omn/config 合并链路会把单引号/逗号拆碎成字符串列表（dataset 构造时 `TypeError: Expected dict in datalist, got str`）。pin config 写法：
+
+```python
+# configs_v2/.../configs_pin.py
+_base_ = ["./configs.py"]
+train_dataloader = dict(dataset=dict(
+    datalist=[dict(dataset="<group_name>", repeat=1)],
+    datalist_info_path="dataset/v2_data/<mini_list>.json"))
+```
+启动换 `--config .../configs_pin.py` 即可。采集前用 md5 核验双侧清单 json/代码一致，并用 §7.3 的家族计数 diff 确认结构对齐（conv2d/linear 等"计算族"计数双侧相等即对齐证据）。比对报告交付规范见 verify-and-troubleshoot.md §7。

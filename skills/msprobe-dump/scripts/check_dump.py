@@ -90,6 +90,13 @@ def inspect_dump_json(path, verbose):
     return entries, null_stat, nan_cnt, has_md5, None
 
 
+def _proc_id(name):
+    """'rank0'→0, 'proc123'→123; 纯 'rank'/'proc'(单卡 rank:[] 时 msprobe 落盘的目录名无数字后缀)→0。"""
+    import re
+    m = re.search(r'(\d+)$', name)
+    return int(m.group(1)) if m else 0
+
+
 def check_proc_dir(step, proc, verbose):
     """返回 (status, entries, tensor_cnt, tensor_size, notes)."""
     notes = []
@@ -171,7 +178,7 @@ def main():
         step_path = os.path.join(root, step)
         procs = sorted(d for d in os.listdir(step_path)
                        if d.startswith(PROC_DIR_WORDS) and os.path.isdir(os.path.join(step_path, d)))
-        ranks = {int(p[4:]) for p in procs if p.startswith("rank")}
+        ranks = {_proc_id(p) for p in procs if p.startswith("rank")}
         if want_ranks is not None:
             miss = want_ranks - ranks
             if miss:

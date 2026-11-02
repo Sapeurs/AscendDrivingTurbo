@@ -183,8 +183,12 @@ python3 <skill_dir>/scripts/check_dump.py ./dump_path   # 自动校验：完整�
 ## 5. dump 之后的下游动作（衔接）
 
 ```bash
-# NPU vs GPU（或两次运行）精度比对 → compare_result_*.csv/xlsx + advisor_*.txt
-msprobe compare -tp <target>/step0 -gp <golden>/step0 -o ./compare_out
+# NPU vs GPU（或两次运行）精度比对 → compare_result_*.xlsx + advisor_*.txt
+# ⚠️ compare 入参形态随版本而异（8.3.3 实测）：
+msprobe -f pytorch compare -i compare.json -o ./compare_out   # CLI：入参为比对配置文件（非 -tp/-gp）
+# 免配置文件的函数式（step 级目录直给，自动识别 rank/proc 与 stack.json）：
+python3 -c "from msprobe.pytorch import compare_distributed; \
+  compare_distributed('<target>/step0', '<golden>/step0', './compare_out')"
 
 # 分级可视化构图比对 → *.vis.db，再用 tensorboard 打开
 msprobe graph_visualize -tp <target_dump> -gp <golden_dump> -o ./vis_out
@@ -196,7 +200,12 @@ msprobe parse -d <dump_path> -t pt -o ./output
 
 结果解读（先看 `Result`/`Err_Message` 列 → 统计量误差 → `stack.json` 回溯代码）见 [references/verify-and-troubleshoot.md](references/verify-and-troubleshoot.md)。
 
-## 6. 新手避坑清单（Top 17）
+**📋 NPU vs GPU 比对分析报告交付规范（跨端比对任务必做）**：最终报告**必须包含且只需以下两大板块齐备**，缺一不交付：
+1. **dump 数据目录（NPU 与 GPU 双侧都要）**：两个 dump_root 绝对路径、step 目录清单、每 step 进程目录名（`rank` 还是 `proc{pid}`，双侧可不同、要写明）、dump.json 大小与 API 条目数、check_dump 校验结论、可比性证据（数据/代码/采样顺序如何钉住）。
+2. **比对结果与结论**：比对命令与输出目录（各 step 的 xlsx+advisor 路径）、总体统计（行数/匹配/Warning/未匹配与 NRE 分位数）、极端差异**按"配对假象 vs 真实发散"分类**（先做 API 家族计数对齐甄别，见 verify-and-troubleshoot.md §7）、advisor Suspect Nodes 的判读、与既有根因的对照、局限与下一步建议。
+模板与甄别流程全文：[references/verify-and-troubleshoot.md](references/verify-and-troubleshoot.md) §7。
+
+## 6. 新手避坑清单（Top 19）
 
 | # | 坑 | 对策 |
 |---|---|---|
@@ -215,8 +224,10 @@ msprobe parse -d <dump_path> -t pt -o ./output
 | 13 | Windows 上 `ModuleNotFoundError: No module named 'fcntl'` | `file_utils.py` 顶层 import fcntl（仅 json 建议锁）→ 用 [assets/msprobe_win_compat.py](assets/msprobe_win_compat.py) 置 no-op 桩 |
 | 14 | Windows 上所有路径都报 `contains special characters` | 工具内部 `os.path.realpath` 产出 `E:\...`，反斜杠不在白名单 → 同上垫片放开 `\\`；配置里一律写正斜杠 |
 | 15 | 用户只给了代码路径，就去探查目录/枚举脚本/排序挑"最像的"当训练入口 | **只给路径不算提供启动命令**：第一条回复即索要启动命令，索要前对该仓库零操作（ls/find/排序都算猜入口）；拿到后只沿"命令→脚本→循环"链条读文件 |
-| 16 | mix/L0 下首步 forward 即崩 `TypeError: mul(): argument 'input' (position 1) must be Tensor, not tuple`（量化模拟 shim，典型如 horizon_plugin_pytorch 的 `call_with_hooks` 手动复制 `module._call_impl`） | msprobe 给模块注册的 hook 与这类 shim 冲突 → **降级 `statistics+L1`**（API 数据完整，代价是无构图比对）；或注释 site-packages 中 `support_wrap_ops.yaml` 的冲突 API（`mul`/`add` 等，可能连锁多个）保 mix，但这些 API 不再被采集 → 详见 framework-integration.md §6 |
+| 16 | mix/L0 下首步 forward 即崩 `TypeError: mul(): argument 'input' (position 1) must be Tensor, not tuple`（量化模拟 shim，典型如 horizon_plugin_pytorch 的 `call_with_hooks` 手动复制 `module._call_impl`） | msprobe 给模块注册的 hook 与这类 shim 冲突 → **降级 `statistics+L1`**（API 数据完整，代价是无构图比对）；或注释 site-packages 中 `support_wrap_ops.yaml` 的冲突 API（`mul`/`add` 等，可能连锁多个）保 mix，但这些 API 不再被采集 → 详见 framework-integration.md §6。**勿只看命令有无 `--qat_*`**：量化模块常被无条件写进 backbone `__init__`（非 QAT 也崩），动手前 `grep -rn 'QuantizedMul\|QuantStub\|call_with_hooks' models/` 判别 |
 | 17 | ssh 远程收尾：`pkill -f "train.py --config"` 把当前远程 shell 一并误杀（模式匹配到了自己所在命令行），训练没停成；或只杀 worker 触发 torchrun elastic 重启覆盖 dump | 匹配串用 `[t]rain\.py` 括号法断开自匹配；先杀 agent 再杀 worker，杀完 `ls -l` 核对 dump 目录 mtime 未被刷新 |
+| 18 | 跨端 compare 直接崩：`dump_dir contains 'proc12345'. Expected 'rank'` 或 `The file path ... is not writable`（GPU/非分布式侧落盘目录是 `proc{pid}`，且在共享盘上属主是另一台机器的 root） | compare 要求两侧进程目录名为 `rank` 且 **bench 目录可写**：把 golden 侧 cp 成自己属主的 step 级副本并把 `proc{pid}` 重命名为 `rank` 再比（原始数据不动）→ verify-and-troubleshoot.md §7.2 |
+| 19 | NPU vs GPU 比对出现 NRE 1e7~1e14% 的吓人行、且 advisor 每步都报同一个 Suspect Node（如 `Tensor.__eq__.0.forward.input.1`，shape `[]`） | 多为**调用次数错位的配对假象**：Python 标量/操作符类 API（`__lt__/__eq__/__truediv__/sum` 等）两侧调用次数天然不同，按 `api.{index}` 严格配对会把不同代码行配成一对 → 先做家族计数 diff 甄别（§7.3 一条命令），计数一致的家族（conv2d/matmul/linear/grid_sample 等）才可信；计数不同的家族需 `data_mapping.yaml` 人工配对，8.3.3 的 `fuzzy_match` 自身有 bug 不可用（§7.4） |
 
 > Windows/CPU 无 NPU 环境的完整接入配方（可行性原理、镜像与源码直装、假包排查、无害日志清单、最小示例）：[references/no-npu-golden-dump.md](references/no-npu-golden-dump.md)。
 
@@ -229,6 +240,6 @@ msprobe parse -d <dump_path> -t pt -o ./output
 - [references/inference-eval-dump.md](references/inference-eval-dump.md) — vLLM/SGLang 评测采集、request_id/token_range、PD 分离、精度定位流程
 - [references/mindspore-dump.md](references/mindspore-dump.md) — MindSpore 静态图/动态图、MSAdapter、MsprobeStep 回调
 - [references/no-npu-golden-dump.md](references/no-npu-golden-dump.md) — **路径 E**：无 NPU（CPU/GPU/Windows）采 golden 数据、兼容垫片、step 从 0 等实测纠偏
-- [references/verify-and-troubleshoot.md](references/verify-and-troubleshoot.md) — 产物结构逐文件解读、性能/磁盘基线、完整 FAQ
+- [references/verify-and-troubleshoot.md](references/verify-and-troubleshoot.md) — 产物结构逐文件解读、性能/磁盘基线、完整 FAQ、NPU vs GPU 比对分析报告交付规范与配对假象甄别（§7）
 
 官方文档根：`references/msprobe-readme.md`（docs/zh 下有对应全文，联网时见 https://msprobe.readthedocs.io/zh-cn/latest/）。
