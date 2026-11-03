@@ -1,0 +1,30 @@
+run:
+  framework: mini
+  ckpt_dir: ./examples/_work/ckpt_fallback
+  save_interval: 2
+  ckpt_format: torch_dist
+
+identity:
+  num_workers: 0
+  micro_batch_size: 1
+  global_batch_size: 1
+  accum_steps: 1
+
+platform:
+  profile: gpu
+  rng_backend: cuda
+  deterministic: false
+  vram_estimate_mb: 1000000
+
+adapters:
+  backend: mini
+  dataposition: mini
+  rng: mini
+
+policy:
+  on_mismatch: degrade
+  target_level: L0
+
+verify:
+  steps: 4
+  report: resume_report_fallback.md

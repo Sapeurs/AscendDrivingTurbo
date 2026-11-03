@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "resume_guard"
+version = "0.1.0"
+description = "Lossless checkpoint-resume audit and verification toolkit for Megatron-style training"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "AscendDrivingTurbo Contributors"}
+]
+keywords = ["megatron", "checkpoint", "resume", "reproducibility", "training"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "PyYAML>=5.4.0",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.5.0",
+]
+dev = [
+    "pytest>=9.0.0",
+]
+
+[project.scripts]
+resume-guard = "resume_guard.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-v --tb=short"
+
+[tool.setuptools]
+packages = ["resume_guard", "resume_guard.adapters", "resume_guard.examples"]
+package-dir = {resume_guard = ".", "resume_guard.adapters" = "adapters", "resume_guard.examples" = "examples"}
