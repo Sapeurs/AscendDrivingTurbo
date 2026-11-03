@@ -159,7 +159,13 @@ class PlanningNet(BaseModel):
 
     # ---------------- 权重 ----------------
     def load_pretrained(self, path, strict=False):
-        """加载旧格式 ckpt（`torch.save(model.state_dict())` 或带外壳的 dict）。"""
+        """加载 Stage A 权重（MMEngine 训练产物或 `torch.save(state_dict())`）。
+
+        两种来源的键名前缀不同，都要抹掉才能对上 `self.model`（PlanningControlModel）：
+          - MMEngine Runner 存盘：`model.adapter.*`（外壳 PlanningNet.model 这一层）
+          - DataParallel：`module.adapter.*`
+          - 手写循环 / 裸 state_dict：`adapter.*`（原样使用）
+        """
         sd = torch.load(path, map_location="cpu", weights_only=False)
         for key in ("model_state_dict", "state_dict", "model"):
             if isinstance(sd, dict) and key in sd and isinstance(sd[key], dict):
@@ -167,8 +173,9 @@ class PlanningNet(BaseModel):
                 break
         fixed = {}
         for k, v in sd.items():
-            if k.startswith("module."):
-                k = k[len("module."):]
+            for prefix in ("module.", "model."):
+                if k.startswith(prefix):
+                    k = k[len(prefix):]
             fixed[k] = v
         # 交给 PlanningControlModel 的 load_state_dict：它带旧 ckpt 的键名映射
         # （selector.cross.* → selector.blocks.*）。若走 PlanningNet.load_state_dict，
