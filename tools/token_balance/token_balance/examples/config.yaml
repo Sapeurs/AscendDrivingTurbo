@@ -1,0 +1,53 @@
+data:
+  path: data/samples.jsonl
+  format: jsonl
+  schema:
+    text_field: text
+    image_field: images
+    video_field: videos
+    id_field: id
+    token_count_field: token_count
+    real_tokens_field: tokens_real
+    resolution_key: resolution
+    frames_key: frames
+    timestamps_key: timestamps
+    dataset_field: dataset
+  media:
+    root: .
+    loader: local
+proxy:
+  patch_size: 16
+  merge_size: 2
+  temporal_patch_size: 2
+  min_pixels: 3136
+  max_pixels: 12845056
+  image_resolution_cap: null
+  min_side: 32
+  default_image_tokens: 256
+  default_video_frames: 8
+  min_media_tokens: 1
+  estimator: qwen
+  device: cpu
+processor:
+  hf_path: null
+  trust_remote_code: true
+  revision: null
+sampling:
+  per_stratum: 500
+  strata: [dataset, modality, res_bucket, frame_bucket]
+  min_samples_per_stratum: 8
+  seed: 0
+  builder: default
+calibration:
+  model: multiplicative
+  output: calibration.json
+  fallback_global: true
+balance:
+  world_size: 8
+  accum_steps: 2
+  seed: 0
+  mode: offline
+  algorithm: lpt
+  baseline_random_plans: 3
+report:
+  output: report.md
