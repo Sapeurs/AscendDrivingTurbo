@@ -1,0 +1,29 @@
+run:
+  framework: mini
+  ckpt_dir: ./examples/_work/ckpt
+  save_interval: 4
+  ckpt_format: torch_dist
+  launch_script: ../../train/e2e/tools/dist_train.sh
+
+identity:
+  num_workers: 2
+  micro_batch_size: 2
+  global_batch_size: 4
+  accum_steps: 2
+
+platform:
+  profile: cpu
+  rng_backend: cpu
+
+adapters:
+  backend: mini
+  dataposition: mini
+  rng: mini
+
+policy:
+  on_mismatch: refuse
+  target_level: L0
+
+verify:
+  steps: 4
+  report: resume_report.md

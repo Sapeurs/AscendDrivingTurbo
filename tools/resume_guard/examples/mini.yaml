@@ -1,0 +1,37 @@
+run:
+  framework: mini
+  ckpt_dir: ./examples/_work/ckpt
+  save_interval: 4
+  ckpt_format: torch_dist
+
+identity:
+  seed_offset: 0
+  world_size: 1
+  tp: 1
+  pp: 1
+  cp: 1
+  dp: 1
+  num_workers: 2
+  micro_batch_size: 2
+  global_batch_size: 4
+  accum_steps: 2
+  data_version: "synthetic-v1"
+
+platform:
+  profile: cpu
+  rng_backend: cpu
+  deterministic: true
+  offload: false
+
+adapters:
+  backend: mini
+  dataposition: mini
+  rng: mini
+
+policy:
+  on_mismatch: refuse
+  target_level: L0
+
+verify:
+  steps: 8
+  report: resume_report.md

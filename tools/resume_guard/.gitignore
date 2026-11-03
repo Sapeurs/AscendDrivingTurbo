@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+examples/_work/
+diagnose_report.md
+audit_report.md
+resume_report.md
+resume_report_fallback.md
+baseline.json
+replay.json
+hash_table.json
+hash_table.md
+manifest.json
+manifest.sha256
+resume_guard_patch/build/
