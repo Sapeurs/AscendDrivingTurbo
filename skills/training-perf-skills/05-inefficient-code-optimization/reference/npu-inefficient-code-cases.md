@@ -530,6 +530,119 @@ del module.lora_A, module.lora_B   # 释放 LoRA 参数显存
 
 **注意事项**：融合不可逆（覆盖 W 与 A/B）——保留原始模型用于微调，仅在推理部署时融合。
 
+### 案例 3.7：Linear 层性能优化（in_channels 16 对齐）
+
+> **严重度：🟡 P1 重要** | **预估收益：60倍**（实测单层 Linear 耗时从 12ms 降至 0.2ms）
+
+**问题代码**：
+```python
+# in_channels = 9
+self.linear = nn.Linear(in_channels, self.units, bias=False) 
+```
+
+**根因**：
+NPU（Neural Processing Unit）在执行矩阵乘法时，硬件底层依赖向量化指令（如 16 宽度的 SIMD 单元），要求参与运算的矩阵维度必须按 16 对齐。当维度不满足 16 的整数倍时，NPU 无法充分利用向量化计算单元，导致：
+- 硬件计算单元利用率低下
+- 需要额外的标量回退路径处理未对齐的尾部数据
+- 内存访问模式不友好，无法触发高效的 burst 读取
+
+**修复方案**：
+```python
+padded_in_channels = ((in_channels + 15) // 16) * 16
+# 当 in_channels=9 时: ((9 + 15) // 16) * 16 = 16
+self.linear = PadLinear(padded_in_channels, self.units, in_channels)
+
+class PadLinear(nn.Linear):
+    def __init__(self, in_features_padded, out_features,          in_features_orig, bias=False):
+        self.in_features_orig = in_features_orig
+        super().__init__(in_features_padded, out_features, bias=bias)
+        self._register_load_state_dict_pre_hook(self._convert_weight_hook)
+    
+    def reset_parameters(self):
+        bound = 1.0 / (self.in_features_orig ** 0.5)
+        with torch.no_grad():
+            self.weight[:, :self.in_features_orig].uniform_(-bound, bound)
+            self.weight[:, self.in_features_orig:].zero_()
+        if self.bias is not None:
+            nn.init.uniform_(self.bias, -bound, bound)
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars=False):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        active = self.weight[:, :self.in_features_orig]
+        destination[prefix + 'weight'] = (active if keep_vars else active.detach()).contiguous()
+    
+    def _convert_weight_hook(self, state_dict, prefix, ...):
+        key = prefix + 'weight'
+        if key in state_dict:
+            w = state_dict[key]
+            if w.shape == (self.out_features, self.in_features_orig):
+                new_w = torch.zeros((self.out_features, self.in_features), dtype=w.dtype, device=w.device)
+                new_w[:, :self.in_features_orig] = w
+                state_dict[key] = new_w
+
+```
+在 PFNLayer 的 forward 中：
+```python
+def forward(self, inputs):
+    if self.padded_in_channels > self.in_channels:
+        inputs = F.pad(inputs, (0, self.padded_in_channels - self.in_channels))
+    x = self.linear(inputs)
+```
+
+**关键收益**
+- 60 倍加速：单层 Linear 耗时从 12ms 降至 0.2ms
+- 零精度损失：数学等价，输出结果完全一致
+- Checkpoint 兼容：保存/加载钩子确保与原始模型权重互通，无需重新训练
+- RNG 一致性：参数初始化消耗相同的随机数序列，下游层初始化不受影响
+- 最小侵入：仅需替换 nn.Linear 为 PadLinear，并在 forward 中添加 F.pad
+
+**适用条件**
+- NPU 硬件要求矩阵维度 16 对齐
+- in_channels 不是 16 的整数倍时收益显著
+- 当 in_channels 已经是 16 的倍数时，padded_in_channels == in_channels，不引入额外开销
+
+### 案例 3.8：bevpoolV3算子替换优化bevpoolV2
+> **严重度：🟡 P1 重要** | **预估收益：60倍**（实测单层 Linear 耗时从 12ms 降至 0.2ms）
+
+**问题代码**：
+```python
+import torch, torch_npu
+from mx_driving import bev_pool_v2
+depth = torch.rand(2, 1, 8, 256, 256).npu()
+feat = torch.rand(2, 1, 256, 256, 64).npu()
+feat.requires_grad_()
+ranks_depth = torch.tensor([0, 1], dtype=torch.int32).npu()
+ranks_feat = torch.tensor([0, 1], dtype=torch.int32).npu()
+ranks_bev = torch.tensor([0, 1], dtype=torch.int32).npu()
+bev_feat_shape = [2, 8, 256, 256, 64]
+interval_starts = torch.tensor([0], dtype=torch.int32).npu()
+interval_lengths = torch.tensor([2], dtype=torch.int32).npu()
+bev_pooled_feat = bev_pool_v2(depth, feat, ranks_depth, ranks_feat, ranks_bev, bev_feat_shape, interval_starts, interval_lengths)
+bev_pooled_feat.backward(torch.ones_like(bev_pooled_feat))
+```
+
+**bev_pool_v3优化点**：
+- 避免使用sort来进行bev格子的排序，从而避免了相机特征和深度（v2）的重排序（在Ascend平台上不亲和，且收益不大）。
+- 避免计算interval_starts和interval_lengths，使用了原子加的方式并行处理一个bev格子的数据，当输出空间固定时，性能提升会随特征数（n_ranks）的增加而增加；另一方面，当输出空间过大（B*D*H*W*C数量级在1e8）时，性能的提升并不明显。
+
+**修复方案：**
+```python
+import torch, torch_npu
+from mx_driving import bev_pool_v3
+depth = torch.rand(2, 1, 8, 256, 256).npu()
+feat = torch.rand(2, 1, 256, 256, 64).npu()
+feat.requires_grad_()
+depth.requires_grad_()
+ranks_depth = torch.tensor([0, 1], dtype=torch.int32).npu()
+ranks_feat = torch.tensor([0, 1], dtype=torch.int32).npu()
+ranks_bev = torch.tensor([0, 1], dtype=torch.int32).npu()
+bev_feat_shape = [2, 8, 256, 256, 64]
+bev_pooled_feat = bev_pool_v3(depth, feat, ranks_depth, ranks_feat, ranks_bev, bev_feat_shape)
+bev_pooled_feat.backward(torch.ones_like(bev_pooled_feat))
+```
+**建议：**
+替换bev_pool_v2时，应该关注bev_pool_v2调用前的计算部分，一般叫voxel_pooling_prepare_v2函数，保留ranks_feat，ranks_depth，ranks_bev计算部分，去除之后的排序，interval_lengths和interval_starts的相关计算。
+
 ---
 
 ## 四、CPU 端低效算法
