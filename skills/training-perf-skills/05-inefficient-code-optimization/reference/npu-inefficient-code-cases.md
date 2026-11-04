@@ -1905,6 +1905,370 @@ def __getitem__(self, idx):
 ```
 
 ---
+###  案例 7.26：torch.where + 索引赋值 替换为 masked_fill_
+> **严重度：🟡 P1 重要** | **预估收益：2-4%**（省掉每步每层 [B, H, S, S] 的临时张量与反向额外一轮读写，显存收益常大于耗时收益）
+
+**问题代码**：
+```python
+# attention score 计算：q @ k^T 之后、softmax 之前需要屏蔽无效位置
+scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(head_dim)
+# scores.shape = [B, H, S, S]
+# 反模式 A：torch.where —— 新建一个同形状输出张量
+scores = torch.where(attn_mask, scores, torch.full_like(scores, float("-inf")))
+# 反模式 B：布尔索引赋值 —— 底层走 index_put_ / scatter
+scores[~attn_mask] = float("-inf")
+# 反模式 C：乘性 mask 模拟 —— 反向可能产生 0 * inf = nan
+scores = scores * attn_mask + (1 - attn_mask) * -1e9
+attn = torch.softmax(scores, dim=-1)
+```
+**根因**：
+- torch.where 是纯函数式算子：正向必须分配一个与 scores 同形状的 [B, H, S, S] 新张量，多一次完整 HBM 写入；反向还要再跑一次 where 把梯度按 mask 分流给两路输入，等于又一轮读写。
+- scores[~attn_mask] = -inf 底层是 index_put_：bool mask 需先展开成线性索引（内部常伴随一次 nonzero 类扫描并分配索引张量），额外一次 pass + 额外显存；写入位置在内存中不连续，走 gather/scatter 语义，无法像 elementwise 那样充分向量化；反向退化为 index_add（scatter-add），比 elementwise 更贵。
+**修复方案**：
+```python
+# 同一处 attention score 计算，仅改变 mask 的落法
+scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(head_dim)
+# 原地、单 kernel 覆盖：直接把无效位置填成 -inf
+scores.masked_fill_(~attn_mask, float("-inf"))
+attn = torch.softmax(scores, dim=-1)
+```
+
+---
+
+### 案例 7.27：用布尔索引 `tensor[mask]` 做 masked 求和 — 触发 D2H 同步与 scatter 反向
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（消除每步的 host-device 同步与 gather/scatter 反向；在图模式 / `torch.compile` 下收益可放大到 5%+）
+
+**问题代码**：
+```python
+import torch.functional as F
+# token 级交叉熵：只对有效 token 求均值（每 step 都要算）
+ce = F.cross_entropy(
+    logits.view(-1, vocab_size), labels.view(-1), reduction="none"
+)                                        # [B*S]，fp32
+loss_mask = (labels.view(-1) != -100)    # bool, [B*S]
+# 反模式 A：布尔索引取出有效位置再求和
+loss = ce[loss_mask].sum() / loss_mask.sum()
+# 反模式 B：先 nonzero 取索引再 gather
+idx = torch.nonzero(loss_mask).squeeze(-1)
+loss = ce[idx].sum() / idx.numel()
+# 反模式 C：把分母取回 host（额外一次显式同步）
+loss = ce[loss_mask].sum() / int(loss_mask.sum())
+```
+
+**根因**：
+- `ce[loss_mask]` 的输出形状是 `[num_valid]`，属于 **数据相关（data-dependent）的动态形状**。PyTorch 内部走 `nonzero` 路径：先在设备上统计 True 的个数 → 把这个 count 从设备拷回 host（**D2H 同步**）→ 才能分配输出张量 → 再做一次 gather。
+- gather 是对不连续位置的读，走 gather/scatter 语义，无法像 elementwise 那样充分向量化；同时要多分配一个大小不定的中间张量，给显存分配器带来额外碎片压力。
+- 反向是 `index_put_` / `index_add`（scatter-add），比 elementwise 的 broadcast 反向更贵；更麻烦的是 scatter-add 依赖原子加，**结果非确定性**，在大模型训练排查 loss 抖动、对齐 baseline 时会成为干扰项。
+- `int(mask.sum())` / `.item()` 又引入一次显式同步，把前面可能残留的异步执行全部打断。
+
+**修复方案**：
+```python
+# 同一处 token 级 loss 聚合，仅改变 masked 求和的落法
+ce = F.cross_entropy(
+    logits.view(-1, vocab_size), labels.view(-1), reduction="none"
+)                                                    # [B*S]
+loss_mask = (labels.view(-1) != -100).to(ce.dtype)   # 转为与 ce 同 dtype，[B*S]
+
+# elementwise 相乘后再归约：形状固定为标量，无同步、无 gather
+loss = (ce * loss_mask).sum() / loss_mask.sum().clamp(min=1)
+```
+
+**注意**：
+1. **nan/inf 传播是改写时最容易踩的坑**：布尔索引是"剔除"语义，乘性 mask 是"置零"语义。`nan * 0 = nan`、`inf * 0 = nan`，如果被屏蔽位置本身含 nan/inf（如 `log(0)`），乘性写法会把它们带进 `sum()` 污染整批。此时先 sanitize 再乘：
+   ```python
+   ce = torch.nan_to_num(ce, nan=0.0, posinf=0.0, neginf=0.0)
+   loss = (ce * loss_mask).sum() / loss_mask.sum().clamp(min=1)
+   ```
+   或改用 `torch.where(loss_mask.bool(), ce, torch.zeros_like(ce)).sum()`（保留 where 的语义安全，但仍有临时张量开销）。
+2. **分母必须保护**：整批全是 pad 时 `mask.sum() == 0`，用 `.clamp(min=1)`（或 `min=1e-8`）避免除 0 产生 nan。
+3. **显式转 dtype**：bool 与 fp32/bf16 相乘会触发类型提升，虽然结果正确，但会插入隐式 cast kernel。统一 `.to(ce.dtype)` 后再乘，可省掉一次 cast，也避免 bf16 训练下与 fp32 mask 混算的精度歧义。
+4. **全程不要 `.item()`**：一旦写成 `/ int(mask.sum())` 或 `/ mask.sum().item()`，同步点又被引入，本次优化基本失效。需要打日志时，用 `.detach()` 后异步取回，或降低打印频率。
+
+---
+
+### 案例 7.28：变长序列未做 shape 分档 — 每步一个 shape，触发重编译与显存碎片
+
+> **严重度：🟡 P1 重要** | **预估收益：3-10%**（eager 下主要来自显存碎片与算子 tuning 复用；配合图模式 / 静态图捕获后可放大到 10%+）
+
+**问题代码**：
+```python
+# 反模式 A：pad 到 batch 内实际最长长度，S 每步都在变
+def collate(batch):
+    S = max(len(x) for x in batch)      # S ∈ [128, 4096]，取值近乎连续
+    input_ids = pad_sequence(batch, S)   # [B, S_dynamic]
+    attn_mask = make_attention_mask(batch, S)
+    labels    = make_labels(batch, S)
+    return input_ids, attn_mask, labels
+
+loader = DataLoader(dataset, batch_size=32, collate_fn=collate, ...)
+
+# 反模式 B：动态 shape 编译，每出现一个新 shape 触发一次重编译
+model = torch.compile(model)            # 未约束 dynamic
+for input_ids, attn_mask, labels in loader:
+    loss = model(input_ids, attn_mask, labels=labels).loss
+    loss.backward()
+```
+
+**根因**：
+- 序列长度 `S` 在真实语料上近似连续分布，几千个 step 就会产生成百上千种 shape 组合。**每出现一种新 shape 就触发一次图重编译 / 一次算子 autotune / 一次新规格的 workspace 申请**，前几百步几乎每步都在编译，warmup 极慢，短训练与频繁重启场景被显著放大。
+- 显存分配器碎片化：不同 `S` 反复申请/释放不同大小的 block，caching allocator 里堆积大量无法复用的碎片，`reserved` 远高于 `max_memory_allocated`，峰值显存被抬高，长序列下更容易提前 OOM。
+- padding 到"batch 内实际最长"看似省算力，实际上把算力节省换成了 shape 不稳定，本末倒置——shape 稳定带来的编译复用与图捕获收益通常远大于那点 padding 浪费。
+
+**修复方案**：
+```python
+# 档位按语料长度分布（P50/P90/P99 或 token 数覆盖最多的区间）选定，而非均匀分布
+BUCKETS = (512, 1024, 2048, 4096)
+
+def to_bucket(n: int) -> int:
+    for b in BUCKETS:
+        if n <= b:
+            return b
+    return -1          # 超长样本：截断或单独立 dynamic 档
+
+# 同一处 collate，仅把 S 从"实际最长"对齐到"固定档位"
+def collate(batch):
+    S = to_bucket(max(len(x) for x in batch))   # S 只可能取 4 个值
+    input_ids = pad_sequence(batch, S)           # [B, 512|1024|2048|4096]
+    attn_mask = make_attention_mask(batch, S)
+    labels    = make_labels(batch, S)            # pad 位置置 -100
+    return input_ids, attn_mask, labels
+
+# 档位有限 → 编译产物可缓存复用 → shape 可静态化
+model = torch.compile(model, dynamic=False)
+
+for input_ids, attn_mask, labels in loader:
+    loss = model(input_ids, attn_mask, labels=labels).loss
+    loss.backward()
+```
+
+**注意**：
+1. **档位粒度是核心 tradeoff**：档位太少 → padding 浪费算力；档位太多 → 编译缓存膨胀且静态图捕获数量上升。优先 2 的幂或 256 的整数倍。
+2. **档位必须贴合真实数据分布**：先统计语料长度直方图，按分位数或"token 数覆盖贡献最大的区间"定档，均匀分布往往导致大档位样本稀疏、小档位 padding 严重。数据分布变化后（换数据集、换截断长度）要重新定档。
+3. **padding 正确性必须同步**：本案例把 `S` 从"实际最长"抬到档位上界，多出来的位置是无效 token，`attention_mask` 与 `labels`（pad 置 `-100`）必须同步补齐，否则 pad 会参与 attention 与 loss。
+4. **超长样本要有明确策略**：超出最大档位的样本，要么截断（会丢信息，需评估对效果的容忍度）、要么单独走 dynamic 档（接受该档不被编译/不被图捕获）、要么直接过滤。
+
+---
+
+### 案例 7.29：多维高级索引 `tensor[idx_grid]`
+
+> **严重度：🟡 P1 重要** | **预估收益：2-8%**（消除隐式 flatten 与多余中间张量；embed 表大、索引量大的场景收益更明显，显存收益常大于耗时收益）
+
+**问题代码**：
+```python
+# embedding 表中按当前 batch 的 token id 查表（每步前向都要做）
+# W.shape = [V, D]，V=151936, D=4096
+# input_ids.shape = [B, S]，input_ids 是 token id
+
+# 反模式 A：直接多维索引（advanced indexing）
+emb = W[input_ids]                          # -> [B, S, D]
+# 反模式 B：多点索引，索引张量形状不一致，触发 broadcast
+emb = W[row_ids, col_ids]                   # -> [B, S, D]，内部先 broadcast 再 gather
+# 反模式 C：先 gather 再 reshape，多一次 view/copy
+emb = W[input_ids].view(B, S, D)            # 若 W[input_ids] 非连续，view 退化为 copy
+```
+
+**根因**：
+- `W[input_ids]` 是 **advanced indexing**，语义上等价于 `W.view(-1, D)[input_ids.reshape(-1)]`，但 PyTorch 内部会：先把 `input_ids` 展平成一维，再走 `index_select` 路径 gather，最后把结果 reshape 回 `[B, S, D]`。
+- 高级索引天然返回**新分配的张量**，不会复用已有 buffer；索引形状变化（变长 batch、动态 `S`）时分配大小随之波动，加重 caching allocator 的碎片压力。
+- `W[row_ids, col_ids]` 这类多点索引更贵：索引张量形状不一致时先 broadcast 到公共形状，再按该形状逐个 gather，索引元素数量被放大，且路径比单维 `index_select` 长得多。
+- gather 是对**不连续位置**的读，无法像连续拷贝那样充分向量化；当 `D` 较大（如 4096/8192）时，单个索引元素要搬运的行宽很大，访存效率对 kernel 实现敏感，高级索引路径拿不到 `index_select` 那种针对大 `D` 的行拷贝优化。
+
+**修复方案**：
+```python
+# 同一处 embedding 查表，仅把索引从多维改为 1D index_select
+# W.shape = [V, D]，input_ids.shape = [B, S]
+
+emb = torch.index_select(W, dim=0, index=input_ids.reshape(-1))   # -> [B*S, D]
+emb = emb.view(B, S, D)                                            # 1D 结果天然连续
+```
+
+若输入已是一维（如 packed 序列、无 padding 的 1D token 流），可省掉 reshape 直接调用：
+
+```python
+# packed 输入：ids 本身是 [N]
+emb = torch.index_select(W, 0, ids)      # -> [N, D]
+```
+
+**注意**：
+1. `index_select` 的 `index` **必须是一维 int64/long 张量**，且必须在同一设备上。传入多维索引会直接报错，需先 `reshape(-1)`。
+2. **`index_select` 不支持负索引**，越界会抛 runtime error。
+3. `index_select` 返回的是**新张量**（按索引顺序复制出的行），与 `W` 不共享存储，
+
+---
+
+### 案例 7.30：循环内冗余 `reshape` — 同一步重复调用、循环外可完成、与 permute 相互抵消
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（减少每步多余的拷⻉与 kernel 发射，大张量场景更明显）
+
+**问题代码**：
+```python
+# 反模式 A：同一份张量在同一步里被 reshape 了两次，形状完全相同
+for step, batch in enumerate(loader):
+    logits = model(input_ids)                     # [B, S, V]
+    ce = F.cross_entropy(
+        logits.reshape(B * S, V),                 # reshape 1
+        labels.reshape(B * S), reduction="none"
+    )
+    if step % log_interval == 0:
+        pred = logits.reshape(B * S, V).argmax(-1)  # reshape 2：与 reshape 1 重复
+
+# 反模式 B：形状与 step 无关，却在循环内每步 reshape
+for step, batch in enumerate(loader):
+    labels = batch["labels"].reshape(B * S)       # 每步重算，值只取决于 dataset
+    mask   = batch["loss_mask"].reshape(B * S)    # 同上
+
+# 反模式 C：reshape 与 permute 形成 A→B→A 的抵消链
+q = qkv[:, :, :D]                                 # [B, S, H, D]
+q = q.permute(0, 2, 1, 3).reshape(B, H, S, D)     # reshape 3
+q = q.reshape(B, H, S, D).transpose(1, 2)         # 又 reshape 回 [B, H, S, D]，再换回原布局
+```
+
+**根因**：
+- `reshape` 在输入非连续时退化为一次完整拷⻉，`permute(...).reshape(...)` 尤其容易触发，拷⻉量与张量大小成正比。
+- 除拷⻉外，每次调用还有独立的 kernel 发射与 stride 计算开销；在循环里按 "层数 × 步数" 放大。
+
+**修复方案**：
+
+```python
+# 反模式 A —— 复用第一次的结果，**消除第二次调用**
+for step, batch in enumerate(loader):
+    logits = model(input_ids)
+    logits_flat = logits.reshape(B * S, V)        # 只 reshape 一次
+    ce = F.cross_entropy(logits_flat, labels.reshape(B * S), reduction="none")
+    if step % log_interval == 0:
+        pred = logits_flat.argmax(-1)             # 直接复用，消除 reshape 2
+```
+
+```python
+# 反模式 B —— 在 **DataLoader 侧产出最终形状**，循环内一次都不调用
+def collate(batch):
+    return {
+        "input_ids": pad_ids(batch),              # [B, S]
+        "labels":    pad_labels(batch).reshape(-1),        # 直接产出 [B*S]
+        "loss_mask": pad_mask(batch).reshape(-1).bool(),   # 直接产出 [B*S]
+    }
+
+for step, batch in enumerate(loader):
+    ce = F.cross_entropy(logits_flat, batch["labels"], reduction="none")
+    loss = (ce * batch["loss_mask"]).sum() / batch["loss_mask"].sum().clamp(min=1)
+```
+
+```python
+# 反模式 C —— 抵消链直接删掉中间两次 reshape，保留最终要的布局
+q = qkv[:, :, :D].transpose(1, 2)                 # [B, H, S, D]，reshape 全部消除
+```
+
+**注意**：
+1. 复用 reshape 结果时，注意别对它做 in-place 修改，否则会污染同一份数据的其他使用者。
+2. 移到 collate 的 reshape 只在样本级执行一次，但要确认 DataLoader 的 `num_workers` 与 `pin_memory` 配置同步生效，别把开销搬去主进程。
+3. 消除抵消链前先确认 `transpose` 后的张量是否仍满足下游算子的连续性要求；若下游需要连续内存，只保留最后一次 `contiguous()`，不要恢复被删掉的 reshape。
+
+---
+
+### 案例 7.31：`torch.bincount` 的 `minlength` 未显式转为 int — 隐式同步与图编译失败
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（消除每步的 host-device 同步，图模式下收益更明显）
+
+**问题代码**：
+```python
+ids = labels.view(-1)
+ids = ids[ids != -100]                       # 有效 token id，1D
+
+# 反模式 A：minlength 传设备侧 0-d 张量，值需从设备上读回
+counts = torch.bincount(ids, minlength=ids.max() + 1)
+
+# 反模式 B：minlength 传 float，dtype 不合规
+counts = torch.bincount(ids, minlength=float(vocab_size))
+
+# 反模式 C：minlength 每步从张量重新构造
+for step, batch in enumerate(loader):
+    ids = batch["labels"].view(-1)
+    ids = ids[ids != -100]
+    counts = torch.bincount(ids, minlength=torch.tensor(vocab_size))
+```
+
+**根因**：
+- `minlength` 要求是编译期整数常量。传 0-d 张量时需把设备上的值读回 host 才能确定输出长度，触发一次 D2H 同步，打断异步流水线。
+- 传 float 会触发隐式类型转换，输出长度无法静态确定，图编译与静态图捕获失败。
+- 循环内反复构造同一个值属于纯浪费。
+
+**修复方案**：
+```python
+ids = labels.view(-1)
+ids = ids[ids != -100]
+
+# 修复 A：改为循环外已确定的 int 常量，不做设备侧求值
+counts = torch.bincount(ids, minlength=vocab_size)
+
+# 修复 B：显式转 int，dtype 合规
+counts = torch.bincount(ids, minlength=int(vocab_size))
+
+# 修复 C：循环外一次算好，循环内只传常量
+vocab_size = int(torch.tensor(vocab_size).int())   # 循环外，落到 host 侧 Python int
+for step, batch in enumerate(loader):
+    ids = batch["labels"].view(-1)
+    ids = ids[ids != -100]
+    counts = torch.bincount(ids, minlength=vocab_size)
+```
+
+**注意**：
+1. `bincount` 输入必须为非负整数张量，`-100` 这类哨兵值需先过滤。
+2. `minlength` 决定输出长度，取 vocab 上界即可，过小会截断统计结果。
+3. 转换放循环外，避免每步重复计算与同步。
+
+---
+
+### 案例 7.32：多维散射回写 — 索引展开到元素级、写回离散
+
+> **严重度：🟡 P1 重要** | **预估收益：2-6%**（索引元素量按 `D` 倍缩小，写回从逐点变整块；MoE 每层每步都执行，收益按 `层数 × 步数` 放大）
+
+**问题代码**：
+```python
+# MoE：把各专家算完的结果按 token 原位置散射回 hidden
+# hidden.shape = [T, D]      out.shape = [E*C, D]
+# flat_slot：每个 token 分到的目标行号，[E*C]      e_idx：专家号，[E*C]
+
+# 反模式 A：索引 expand 到含 D 维，逐元素散射
+row_idx = flat_slot.view(E * C, 1).expand(E * C, D)
+col_idx = torch.arange(D).view(1, D).expand(E * C, D)
+hidden[row_idx, col_idx] = out
+
+# 反模式 B：index_put_ 传展开后的二维索引
+row_idx = flat_slot.view(E * C, 1).expand(E * C, D)
+col_idx = torch.arange(D).view(1, D).expand(E * C, D)
+hidden.index_put_((row_idx, col_idx), out)
+
+# 反模式 C：把多维索引 flatten 成一维后逐元素拷⻉
+flat_idx = (flat_slot.view(E * C, 1) * D + torch.arange(D).view(1, D)).reshape(-1)
+hidden.view(-1).index_copy_(0, flat_idx, out.reshape(-1))
+```
+
+**根因**：
+- 索引被 expand 到 `E*C × D`，**元素量放大 `D` 倍**（D=4096 时即数千倍），构造索引的开销远超写入本身。
+- 逐元素散射每个位置只写 1 个元素，写回地址离散，无法利用 `D` 维的连续行拷⻉。
+- 反模式 C 的 `hidden.view(-1)` 在 `hidden` 非连续时退化为一次全尺寸拷⻉。
+
+**修复方案**：
+```python
+# 修复 A：索引不展开 D 维，按行整块散射
+row_idx = flat_slot.view(E * C)
+hidden[row_idx] = out
+
+# 修复 B：index_put_ 只传一维行索引
+row_idx = flat_slot.view(E * C)
+hidden.index_put_((row_idx,), out)
+
+# 修复 C：直接用一维 slot 在行维上做整块 index_copy_
+hidden.index_copy_(0, flat_slot, out)
+```
+
+**注意**：
+1. 索引只到"行"的粒度，`D` 维的连续性交给拷⻉算子自己利用，不要展开。
+2. `flat_slot` 需为 int64 且与 `hidden` 同设备。
+3. `index_copy_` 要求 `source` 与 `self` 在**非 index 维度上形状一致**，改完确认 `out` 形状未变。
+
+---
 
 ## 附录：代码级排查清单
 
