@@ -17,6 +17,7 @@
   - [7.5-7.6 周期性冲高与复杂数据](#案例-75dataloader-worker-慢处理--round-robin-顺序消费阻塞--周期性冲高)
   - [7.7-7.16 Shapely 几何操作反模式](#案例-77strtree-构建了但未使用--逐点逐多边形线性扫描)
   - [7.17-7.25 DataLoader 源码级反模式（网络调研补充）](#案例-717__getitem__-返回-pil-图像--python-对象--跨进程序列化开销)
+  - [7.26-7.33 训练管线代码反模式（含预处理批量化）](#案例-726torchwhere--索引赋值-替换为-masked_fill_)
 - [附录：代码级排查清单](#附录代码级排查清单)
 - [附录：影响评估总表](#附录影响评估总表)
 
@@ -2270,6 +2271,65 @@ hidden.index_copy_(0, flat_slot, out)
 
 ---
 
+### 案例 7.33：DataPreprocessor 逐图预处理循环 — Python 循环 + 小 Kernel Launch 叠加
+
+> **严重度：🟡 P1 重要** | **预估收益：3-8%**（消除 N×M 次 Python 循环 + 小 kernel launch，提升 NPU 批处理利用率）
+
+**问题代码**：
+```python
+# 反模式：collate_data 中逐图调用 preprocess_img
+for _batch_img in _batch_imgs:
+    if img_dim == 3:  # 标准单视图
+        _batch_img = self.preprocess_img(_batch_img)   # 逐图：通道转换 + float + 归一化
+    elif img_dim == 4:  # 多视图（如 6 路相机）
+        _batch_img = [
+            self.preprocess_img(_img) for _img in _batch_img  # 嵌套逐图，N×M 次
+        ]
+        _batch_img = torch.stack(_batch_img, dim=0)
+    batch_imgs.append(_batch_img)
+```
+
+**根因**：
+- 每个 batch 中 N 张图像 × M 个视角 = N×M 次 Python 级迭代，每次独立执行通道转换、float 转换、归一化三个小 kernel
+- NPU 上小 kernel launch 开销显著，大量小 tensor 操作无法充分利用 AI Core 向量化计算单元
+- 多视图 4D 图像的嵌套循环使开销翻倍：`for _img in _batch_img: preprocess_img(_img)` 二级循环
+
+**修复方案**：
+```python
+# 先堆叠后批处理，消除 Python 循环
+def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
+    if img_dim == 3:
+        stacked = torch.stack(_batch_imgs, dim=0)    # ① 先堆叠成大 tensor
+        if self._channel_conversion:
+            stacked = stacked[:, [2, 1, 0], ...]     # ② 批量通道转换 (BGR→RGB)
+        stacked = stacked.float()                     # ③ 批量 float 转换
+        if self._enable_normalize:
+            stacked = (stacked - self.mean) / self.std  # ④ 批量归一化
+        return [stacked[i] for i in range(stacked.shape[0])]
+
+    elif img_dim == 4:
+        num_views = _batch_imgs[0].shape[0]
+        stacked = torch.cat(_batch_imgs, dim=0)       # 多视图拼接 (N×M, C, H, W)
+        # ②③④ 同上批量处理
+        reshaped = stacked.view(len(_batch_imgs), num_views, *stacked.shape[1:])
+        return [reshaped[i] for i in range(reshaped.shape[0])]
+```
+
+**优化效果**：
+
+| 维度 | 原始 | 优化后 |
+|------|------|--------|
+| Python 循环次数 | N（单视图）或 N×M（多视图） | 1 次 stack/cat |
+| 算子调用次数 | N×M × 3（通道+float+归一化） | 1×3（批量执行） |
+| NPU/GPU 利用率 | 低（大量小 kernel launch） | 高（单次大 tensor 操作） |
+
+**配套优化**：
+- `cast_data` 前置分离：新增 `cast_batch_data()` 在 `collate_data` 前完成数据搬运与 `pad_shape` 预计算，`collate_data_patch` 不再重复调用 `cast_data`
+- 避免重复 collate：`simple_process_patch` 通过 `_already_collated` 标志跳过冗余 collate，直接复用预计算的 `batch_pad_shape`
+- 安全补丁机制：`is_same_functions` 校验原始函数一致性后再替换，防止源码变更导致静默失败
+
+---
+
 ## 附录：代码级排查清单
 
 ### P0：D2H/H2D 同步反模式
@@ -2319,7 +2379,7 @@ hidden.index_copy_(0, flat_slot, out)
 - [ ] `forward` 中是否有 `torch.npu.synchronize()` 埋点？
 - [ ] 是否有 for 循环内逐次 D2H/H2D（reshape 场景）？
 
-### P2：数据流水线
+### P1：数据流水线
 
 - [ ] 是否有多类型分支处理可以用 numpy 统一？
 - [ ] DataLoader worker 是否有单样本处理 > 4s 的慢函数？（导致 round-robin 周期性阻塞）
@@ -2334,6 +2394,7 @@ hidden.index_copy_(0, flat_slot, out)
 - [ ] 是否有 `[g for g in geoms if g.intersects(poly)]` 线性扫描？（应用 STRtree 预过滤）
 - [ ] 是否有 `copy.deepcopy(numpy_array)`？（应改为 `.copy()` 或 `np.array()`）
 - [ ] 是否有 `[[x[i], y[i]] for i in range(len(x))]` 手动索引循环？（应用 `np.column_stack`）
+- [ ] DataPreprocessor 中是否有逐图 `preprocess_img()` 循环？（应先 `stack/cat` 后批量处理，见 7.33）
 
 ### P0：DataLoader 配置与架构
 
@@ -2374,7 +2435,7 @@ hidden.index_copy_(0, flat_slot, out)
 | 7.20 | `num_workers=0` 单进程数据加载 | 10-20% | GPU 频繁等待 CPU |
 | 7.24 | 大量小文件逐文件读取 IOPS 饱和 | 5-10% | 磁盘 IOPS 瓶颈 |
 
-### 🟡 P1 重要（应尽快修复）— 30 个案例（含 2 个交叉引用）
+### 🟡 P1 重要（应尽快修复）— 31 个案例（含 2 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
@@ -2408,6 +2469,7 @@ hidden.index_copy_(0, flat_slot, out)
 | 7.22 | 每 epoch 重复确定性预处理 | 2-4% |
 | 7.23 | `__getitem__` 中 GIL 阻塞 | 2-5% |
 | 7.25 | PIL ↔ numpy ↔ tensor 多次转换 | 1-3% |
+| 7.33 | DataPreprocessor 逐图预处理循环 | 3-8% |
 
 ### 🟢 P2 一般（有时间再修）— 5 个案例
 
@@ -2421,6 +2483,6 @@ hidden.index_copy_(0, flat_slot, out)
 
 ---
 
-> **文档版本**：v1.3
-> **最后更新**：2026-11-02
-> **案例总数**：49 个独立案例 + 2 个交叉引用（🔴 P0: 16 个, 🟡 P1: 28 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **文档版本**：v1.4
+> **最后更新**：2026-11-05
+> **案例总数**：50 个独立案例 + 2 个交叉引用（🔴 P0: 16 个, 🟡 P1: 29 个独立 + 2 个引用, 🟢 P2: 5 个）
