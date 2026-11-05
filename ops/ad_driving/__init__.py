@@ -61,6 +61,7 @@ from .ops.scatter_min import scatter_min
 from .ops.gru import npu_gru_forward
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
+from .ops.farthest_point_sampling import farthest_point_sampling
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
 from .ops.knn_query import knn_query
 from .ops.grouping import grouping
