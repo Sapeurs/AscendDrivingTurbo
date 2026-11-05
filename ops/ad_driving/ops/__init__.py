@@ -39,3 +39,4 @@ _make_module_callable(_dot_prod_with_idx_v3_mod, dot_prod_with_idx_v3_fn)
 from .attention_step2 import attention_step2  # noqa: F401
 from .attention_step1_v2 import attention_step1_v2  # noqa: F401
 from .attention_step2_with_rel_pos_value_v2 import attention_step2_with_rel_pos_value_v2  # noqa: F401
+from .furthestsampling import FurthestSampling, furthestsampling  # noqa: F401
