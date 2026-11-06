@@ -328,7 +328,7 @@ def check_npu_override():
 
     # 检查常见 NPU plugin 覆盖目录
     npu_dirs = [
-        "npu_plugin/bind_core_opt",
+        "npu_plugin/core_binding",
         "custom_npu_plugin",
         "npu_plugin/override",
     ]

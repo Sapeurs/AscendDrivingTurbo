@@ -13,7 +13,7 @@
 # 参数:
 #   CONFIG_FILE:   训练配置文件路径
 #   NPU_PER_NODE:  每节点 NPU 数量，默认 8
-#   EXTRA_ARGS:    传递给 dist_train 的额外参数
+#   EXTRA_ARGS:    传递给 train 的额外参数
 #
 # 环境变量（可选，有默认值）:
 #   BIND_SCHEME:     绑核方案 (a/b/c/d)，默认 b
@@ -29,13 +29,13 @@ set -e
 # ============================================================================
 # 1. 基础配置
 # ============================================================================
-CONFIG_FILE=${1:-"configs_v2/task/bevrg/bevrg.py"}
+CONFIG_FILE=${1:-"configs/your_task/your_task.py"}
 NPU_PER_NODE=${2:-8}
 shift 2 2>/dev/null || true
 EXTRA_ARGS="$@"
 
 ROOT_DIR=${ROOT_DIR:-"$(cd "$(dirname "$0")/.." && pwd)"}
-BIND_CORE_DIR="${ROOT_DIR}/npu_plugin/bind_core_opt"
+BIND_CORE_DIR="${ROOT_DIR}/npu_plugin/core_binding"
 SKILL_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ============================================================================
@@ -242,6 +242,6 @@ echo "============================================================"
 
 # 执行训练
 cd "$ROOT_DIR"
-bash "${SCRIPT_DIR}/dist_train.sh" "$CONFIG_FILE" "$NPU_PER_NODE" \
+bash "${SCRIPT_DIR}/train.sh" "$CONFIG_FILE" "$NPU_PER_NODE" \
     --work-dir "$WORK_DIR" \
     $EXTRA_ARGS

@@ -8,16 +8,16 @@ step 数据对比工具，解析 mmengine 训练日志，提取每步 time/data_
 
 本工具可独立下载作为命令行小工具使用，无需安装到 opencode skills 目录。
 
-**下载**: 将整个 `log_analysis_skill/` 目录拷贝到任意位置即可。
+**下载**: 将整个 `07-step-data-comparison-tool/` 目录拷贝到任意位置即可。
 
 **命令行运行**:
 
 ```bash
 # Windows CMD / PowerShell
-python log_analysis_skill\scripts\parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N]
+python scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N]
 
 # Linux
-python log_analysis_skill/scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N]
+python scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N]
 ```
 
 **依赖**: Python 3.6+，`openpyxl`（首次运行会自动安装）。
@@ -39,10 +39,10 @@ python log_analysis_skill/scripts/parse_training_log.py <log1> <log2> -o output.
 
 ```powershell
 # Windows
-Copy-Item -Recurse .\log_analysis_skill "$env:USERPROFILE\.config\opencode\skills\step-data-compare"
+Copy-Item -Recurse .\07-step-data-comparison-tool "$env:USERPROFILE\.config\opencode\skills\step-data-compare"
 
 # Linux/Mac
-cp -r ./log_analysis_skill ~/.config/opencode/skills/step-data-compare
+cp -r ./07-step-data-comparison-tool ~/.config/opencode/skills/step-data-compare
 ```
 
 ### 方法 2：使用 opencode skill 命令（如果支持）

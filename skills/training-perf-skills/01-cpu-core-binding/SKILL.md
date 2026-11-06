@@ -53,9 +53,6 @@ triggers:
   - spike detection
   - NPU training optimization
   - linear scaling
-version: "1.0.0"
-author: "Performance Engineering Team"
-last_updated: "2026-09-05"
 compatibility:
   hardware:
     - Huawei Ascend NPU (560T / 752T / 910B)
@@ -83,7 +80,6 @@ supported_agents:
 
 # CPU 绑核优化 — 操作手册
 
-> **Skill 版本**: 1.0.0
 > **适用场景**: 昇腾 NPU 大模型训练（mmengine/MMDetection3D 体系）
 > **核心能力**: 环境探测 → 绑核配置 → 训练验证 → 效果评估 → 迭代优化
 
@@ -95,7 +91,6 @@ supported_agents:
 > 将汇总为端到端的「训练调优」Skill，一键完成日志注入 → 绑核优化 → 效果对比全流程。
 
 ---
-
 
 ## 多 Agent 兼容
 
@@ -456,9 +451,9 @@ echo "CPU_AFFINITY_CONF=$CPU_AFFINITY_CONF"
 
 > **业务代码目录查找**:
 > - 优先查找启动脚本中是否已定义 `BIND_CORE_DIR` 或类似变量
-> - 常见路径：`$ROOT_DIR/npu_plugin/bind_core_opt/`
+> - 常见路径：`$ROOT_DIR/npu_plugin/core_binding/`
 > - 如果目录不存在，需根据启动脚本中的路径自行创建
-> - 如果启动脚本中未定义，可在业务代码根目录下创建 `npu_plugin/bind_core_opt/`
+> - 如果启动脚本中未定义，可在业务代码根目录下创建 `npu_plugin/core_binding/`
 
 > **绑核文件识别**:
 > - ✅ 绑核相关文件：`worker.py`（DataLoader 绑核）、`local_elastic_agent.py`（Python 进程绑核）、`CPU_AFFINITY_CONF`（NPU 亲和性配置）
@@ -469,7 +464,7 @@ echo "CPU_AFFINITY_CONF=$CPU_AFFINITY_CONF"
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ 业务代码目录: $ROOT_DIR/npu_plugin/bind_core_opt/                       │
+│ 业务代码目录: $ROOT_DIR/npu_plugin/core_binding/                       │
 │                                                                          │
 │ 文件 1: worker.py（DataLoader worker 绑核）                               │
 │   来源: 基于 PyTorch 框架 $TORCH_PATH/utils/data/_utils/worker.py        │
@@ -574,7 +569,7 @@ if [ "$HAS_ROOT" = "YES" ]; then
 fi
 
 # 6. 覆盖框架文件（从业务代码目录 cp 到 PyTorch 框架目录）
-BIND_CORE_DIR=$ROOT_DIR/npu_plugin/bind_core_opt
+BIND_CORE_DIR=$ROOT_DIR/npu_plugin/core_binding
 TORCH_PATH=$(pip show torch | grep Location | awk '{print $2"/torch"}')
 # worker.py → DataLoader worker 绑核
 cp -rf $BIND_CORE_DIR/worker.py $TORCH_PATH/utils/data/_utils/
@@ -649,7 +644,7 @@ if [ "$HAS_ROOT" = "YES" ]; then
 fi
 
 # 步骤 4: 启动训练（后台运行）
-nohup bash tools/dist_train.sh configs/xxx.py 8 \
+nohup bash tools/train.sh configs/xxx.py 8 \
     --work-dir /path/to/workdir > /path/to/workdir/train.log 2>&1 &
 
 # 步骤 5: 等待训练进程启动（约 30~60s）
@@ -737,22 +732,22 @@ scp -r user@host:/path/to/workdir/logs/ ./local_path/logs/
 
 ### 3.4 健壮进程清理流程（⚠️ 强制执行）
 
-> **背景**: 分布式训练 `dist_train.sh 8` 会启动 1 个父 shell + 8 个 Python worker + 可能的 HCCL 通信进程。
-> 简单的 `kill $(pgrep -f dist_train)` 只杀父进程，worker 变成孤儿进程继续持有端口，
+> **背景**: 分布式训练 `train.sh 8` 会启动 1 个父 shell + 8 个 Python worker + 可能的 HCCL 通信进程。
+> 简单的 `kill $(pgrep -f train)` 只杀父进程，worker 变成孤儿进程继续持有端口，
 > 导致下一次训练启动时报 `port 29501 already in use`。
 
 #### 3.4.1 为什么简单 kill 会失败
 
 ```
-dist_train.sh 8
-  ├─ bash dist_train.sh (父进程, PID 12345)
+train.sh 8
+  ├─ bash train.sh (父进程, PID 12345)
   ├─ python train.py --rank 0 (worker 0, PID 12346) ← 持有 GPU 0 + 端口
   ├─ python train.py --rank 1 (worker 1, PID 12347) ← 持有 GPU 1 + 端口
   ├─ ...
   └─ python train.py --rank 7 (worker 7, PID 12353) ← 持有 GPU 7 + 端口
 
 ❌ kill 12345 → 父进程死亡，worker 0-7 变成孤儿进程，端口仍被占用
-❌ kill $(pgrep -f dist_train) → 可能只匹配父进程，worker 未清理
+❌ kill $(pgrep -f train) → 可能只匹配父进程，worker 未清理
 ❌ kill -SIGINT 12345 → PyTorch 捕获信号执行 graceful shutdown（10-30s），期间端口仍占用
 ```
 
@@ -765,7 +760,7 @@ dist_train.sh 8
 
 # 步骤 1: 杀死所有相关进程（SIGKILL，立即杀死，不给 graceful shutdown 机会）
 # 使用 -9 (SIGKILL) 而非默认 -15 (SIGTERM)，因为 PyTorch 会捕获 SIGTERM 做清理
-pkill -9 -f "dist_train" 2>/dev/null
+pkill -9 -f "train" 2>/dev/null
 pkill -9 -f "torchrun" 2>/dev/null
 pkill -9 -f "python.*train" 2>/dev/null
 
@@ -773,10 +768,10 @@ pkill -9 -f "python.*train" 2>/dev/null
 sleep 5
 
 # 步骤 3: 验证进程已死亡，如有残留再次强杀
-REMAINING=$(pgrep -f "dist_train|torchrun|python.*train" 2>/dev/null | wc -l)
+REMAINING=$(pgrep -f "train|torchrun|python.*train" 2>/dev/null | wc -l)
 if [ "$REMAINING" -gt 0 ]; then
     echo "⚠️ 警告: 仍有 $REMAINING 个进程存活，强制杀死..."
-    pgrep -f "dist_train|torchrun|python.*train" | xargs kill -9 2>/dev/null
+    pgrep -f "train|torchrun|python.*train" | xargs kill -9 2>/dev/null
     sleep 3
 fi
 
@@ -824,16 +819,16 @@ echo "✅ 进程清理完成，可以启动下一次训练"
 # ═══════════════════════════════════════════════════════════
 
 # 步骤 1: 远程杀死所有相关进程
-ssh {user}@{host} 'pkill -9 -f "dist_train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
+ssh {user}@{host} 'pkill -9 -f "train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
 
 # 步骤 2: 等待
 sleep 5
 
 # 步骤 3: 远程验证进程已死亡
-REMAINING=$(ssh {user}@{host} 'pgrep -f "dist_train|torchrun|python.*train" 2>/dev/null | wc -l')
+REMAINING=$(ssh {user}@{host} 'pgrep -f "train|torchrun|python.*train" 2>/dev/null | wc -l')
 if [ "$REMAINING" -gt 0 ]; then
     echo "⚠️ 警告: 远程仍有 $REMAINING 个进程存活"
-    ssh {user}@{host} 'pgrep -f "dist_train|torchrun|python.*train" | xargs kill -9 2>/dev/null'
+    ssh {user}@{host} 'pgrep -f "train|torchrun|python.*train" | xargs kill -9 2>/dev/null'
     sleep 3
 fi
 
@@ -872,11 +867,11 @@ while true; do
     if [ "$STEPS" -ge "$TARGET_STEPS" ]; then
         echo "=== 达到目标步数，执行健壮清理 ==="
         # 调用健壮清理流程（见 §3.4.3）
-        ssh {user}@{host} 'pkill -9 -f "dist_train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
+        ssh {user}@{host} 'pkill -9 -f "train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
         sleep 5
         # 验证
-        REMAINING=$(ssh {user}@{host} 'pgrep -f "dist_train|torchrun" 2>/dev/null | wc -l')
-        [ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "dist_train|torchrun" | xargs kill -9 2>/dev/null'
+        REMAINING=$(ssh {user}@{host} 'pgrep -f "train|torchrun" 2>/dev/null | wc -l')
+        [ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "train|torchrun" | xargs kill -9 2>/dev/null'
         # 等待端口释放
         for i in $(seq 1 10); do
             PORT_STATUS=$(ssh {user}@{host} "ss -tlnp 2>/dev/null | grep ':29501 ' || echo 'FREE'")
@@ -887,7 +882,7 @@ while true; do
     fi
 
     # 检查进程是否还活着
-    PROC=$(ssh {user}@{host} 'pgrep -f "dist_train" 2>/dev/null | head -1')
+    PROC=$(ssh {user}@{host} 'pgrep -f "train" 2>/dev/null | head -1')
     [ -z "$PROC" ] && echo "=== 训练进程已退出 ===" && break
 
     sleep 30
@@ -899,7 +894,7 @@ done
 | 要点 | 错误做法 | 正确做法 |
 |------|---------|---------|
 | 信号类型 | `kill` (SIGTERM) → PyTorch 捕获做 graceful shutdown | `kill -9` (SIGKILL) → 立即杀死 |
-| 进程范围 | `kill $(pgrep -f dist_train)` → 只杀父进程 | `pkill -9 -f "dist_train\|torchrun\|python.*train"` → 杀全部 |
+| 进程范围 | `kill $(pgrep -f train)` → 只杀父进程 | `pkill -9 -f "train\|torchrun\|python.*train"` → 杀全部 |
 | 验证死亡 | `sleep 3` 后直接退出 | 检查 `pgrep` 返回值，残留则再次强杀 |
 | 端口释放 | 不检查，直接启动下一次 | `ss -tlnp \| grep :29501` 检查端口，等待释放 |
 | 超时保护 | 无 | 最多等待 30 秒，超时则强制清理占用端口的进程 |
@@ -1038,7 +1033,7 @@ binding_optimization_report/
 ```bash
 export CODE_PATH=/path/to/project           # 项目路径
 export TRAIN_CMD="bash tools/train.sh"      # 训练命令
-export BIND_CORE_DIR=/path/to/bind_core_opt # 绑核文件目录
+export BIND_CORE_DIR=/path/to/core_binding # 绑核文件目录
 export DIE_CPU_COUNT=20                     # 每 Rank 核心数
 export DIE_COUNT=16                         # NPU 数量
 export TRAIN_STEPS=100                      # 每方案训练步数
@@ -1195,10 +1190,10 @@ export TRAIN_PORT=29505                     # 训练端口
 - 认证: 密码 xxxxxx
 
 ## 启动信息
-- 代码路径: /home/user/model_factory/
-- 启动脚本: tools/dist_train.sh
+- 代码路径: /home/user/your_project/
+- 启动脚本: tools/train.sh
 - 配置文件: configs/task/model/model.py
-- 日志输出路径: /home/user/model_factory/workdir/output/
+- 日志输出路径: /home/user/your_project/workdir/output/
 - 训练步数: 200
 
 ## 权限信息
@@ -1262,7 +1257,7 @@ export TRAIN_PORT=29505                     # 训练端口
 | 绑核对比报告生成脚本 | `templates/bind_compare_report.py` | ✅ 已有 | Phase 4 生成对比报告时 |
 | 绑核优化全过程总结 | `reference/cpu-core-binding-optimization-summary.md` | ✅ 已有 | Phase 1 了解绑核原理/经验数据时 |
 | **Skill 06** | `skill/06-training-debug-log-framework/` | ✅ 已有 | Phase 2 集成 DEBUG 日志注入时 |
-| **Skill 07** | `skill/07-step-data-comparison-tool/log_analysis_skill/` | ✅ 已有 | Phase 4 生成对比 Excel 时 |
+| **Skill 07** | `skill/07-step-data-comparison-tool/` | ✅ 已有 | Phase 4 生成对比 Excel 时 |
 
 ---
 

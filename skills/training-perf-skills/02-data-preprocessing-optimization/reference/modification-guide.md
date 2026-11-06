@@ -1,278 +1,127 @@
-# 数据预处理优化 — 修改指导
+# 数据预处理优化 — 修改指导（通用版）
 
-本文档提供逐文件修改步骤、代码 diff 和验证方法，帮助将训练数据预处理改造为异步模式。
+本文档提供按"文件角色"组织的修改步骤与验证方法。
+**所有键名、类名、路径均为占位符**——目标仓库中的实际落点由扫描/诊断步骤确定，
+禁止照抄任何业务仓库的具体名称。
 
 ---
 
 ## 一、修改概览
 
-| 序号 | 文件 | 改动类型 | 改动量 |
-|------|------|---------|--------|
-| 1 | `models/perception/model_main.py` | 新增 `NoneDataPreprocessor` 类 | ~10 行 |
-| 2 | `configs_v2/xxx/perception_onemodel.py` | 配置 `data_preprocessor` | ~5 行 |
-| 3 | `engine/loops/train_loop.py` | 新增 `async_prefetch` + `npu_run_epoch` | ~60 行 |
-| 4 | `models/perception/model_main.py` | `forward_train` 适配 NPU 元数据 | ~10 行 |
+| 序号 | 文件角色 | 改动类型 | 改动量 |
+|------|---------|---------|--------|
+| 1 | 模型主文件（BaseModel 派生所在） | 新增 `PassthroughDataPreprocessor` 注册 | ~10 行 |
+| 2 | 训练配置文件（model dict 所在） | 配置 `data_preprocessor` | ~5 行 |
+| 3 | 训练循环文件（TrainLoop 派生所在） | 新增 async 预取 + 双缓冲循环 | ~60 行 |
+| 4 | 模型主文件训练入口 | 消费预取元数据（保留原路径 fallback） | ~10 行 |
 
-**总计**：~85 行新增/修改代码
+**定位方法（按角色找文件，不背路径）**：
+
+```bash
+# 角色 1/4：模型主文件与训练入口（入口名 mmengine 约定为 forward_train，
+# 也可能是直接重写的 loss/forward）
+grep -rn "def forward_train\|def loss\|def forward\|@MODELS.register_module" <code_path> --include="*.py"
+
+# 角色 2：训练配置
+grep -rn "model\s*=\s*dict\|data_preprocessor" <config_dir> --include="*.py"
+
+# 角色 3：训练循环
+grep -rn "class.*TrainLoop\|def.*run_epoch" <code_path> --include="*.py"
+
+# 需前移的元数据搬运段（决定键名）：在训练入口里找"逐条 to(device)"逻辑
+# （metainfo[ 仅 mmengine BaseDataElement 形态会命中；老式 list[dict] 元数据
+#   无此属性，以 .to(device) 模式定位为准）
+grep -rn "\.to(device)\|to_device\|metainfo\[" <模型主文件>
+```
+
+> 若目标仓库中上述改动点已存在但被注释（历史尝试残留），优先**审视后激活**而非
+> 重写——但必须逐条对照 SKILL.md §11.4 七条铁律检查旧注释代码的语义
+> （尤其 non_blocking、device 键名、容器类型）。
 
 ---
 
-## 二、逐文件修改步骤
+## 二、逐角色修改步骤
 
-### 步骤 1：注册 NoneDataPreprocessor
+### 步骤 1：注册 PassthroughDataPreprocessor
 
-**文件**：`models/perception/model_main.py`
-
-**位置**：在 `IS_NPU_AVAILABLE` 定义之后、`from mmcv.cnn import DepthwiseSeparableConvModule` 之前
-
-**修改前**（原始代码，约 L29-42）：
+**位置**：模型主文件模块级、`NPU_AVAILABLE` 定义之后。
 
 ```python
-IS_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
-
-_npu_sync = lambda: torch.npu.synchronize() if IS_NPU_AVAILABLE else None
-
-if IS_NPU_AVAILABLE:
-    from npu_plugin.utils import check_loss_graph_consistency
-
-    # @MODELS.register_module()
-    # class NoneDataPreprocessor(nn.Module):
-    #     # a hook DataPreprocessor for npu.
-    #     def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
-    #         return data  # type: ignore
-
-from mmcv.cnn import DepthwiseSeparableConvModule
-```
-
-**修改后**：
-
-```python
-IS_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
-
-_npu_sync = lambda: torch.npu.synchronize() if IS_NPU_AVAILABLE else None
-
-if IS_NPU_AVAILABLE:
-    from npu_plugin.utils import check_loss_graph_consistency
-
+if NPU_AVAILABLE:
     @MODELS.register_module()
-    class NoneDataPreprocessor(nn.Module):
+    class PassthroughDataPreprocessor(nn.Module):
         """NPU 专用空操作 DataPreprocessor。
 
-        替换 mmengine 默认的 BaseDataPreprocessor，
-        使其不在主训练线程做 H2D 传输。
-        实际的 H2D 由 async_prefetch 在异步线程中完成。
+        替换 mmengine 默认 BaseDataPreprocessor，使其不在主线程做 H2D；
+        实际 H2D 由训练循环的异步预取线程完成。
         """
         def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
             return data  # type: ignore
-
-from mmcv.cnn import DepthwiseSeparableConvModule
 ```
 
-**关键变更**：
-- 取消注释 `@MODELS.register_module()` 装饰器
-- 取消注释 `NoneDataPreprocessor` 类定义
-- 添加完整 docstring 说明设计动机
+**检查点**：
+- `Union`/`nn`/`MODELS` 等 import 齐全，注册后 `python -m py_compile` 通过；
+- 仅 NPU 条件块内注册，GPU 行为不变；
+- **副作用检查**（启用前必做）：该透传对 val/test 同样生效——确认验证不会在
+  验证窗口外被触发，或 val 路径保留默认预处理器。
 
----
+### 步骤 2：配置 data_preprocessor
 
-### 步骤 2：配置文件启用 NoneDataPreprocessor
-
-**文件**：`configs_v2/perception_onemodel/perception_onemodel.py`
-
-**位置**：在 `model = dict(...)` 之前
-
-**修改前**（原始代码，约 L124-135）：
+**位置**：训练配置文件，model dict 之前。
 
 ```python
-# If data_preprocessor is None, mmengine will call default data preprcosessor in gpu.
-# for npu, ww change it to hookNone, mmengine will call custom class 'NoneDataPreprocessor' in npu.
-# we will change it to prefeatch which can speedup h2d action.""
-# if IS_NPU_AVAILABLE:
-#     data_preprocessor_ = dict(type="NoneDataPreprocessor")
-# else:
-#     data_preprocessor_ = None
-
-model = dict(
-    type="PerceptionOneModelV2",
-    # mode='test',
-    # data_preprocessor=data_preprocessor_,
-    img_norm_cfg=img_norm_cfg,
-    ...
-```
-
-**修改后**：
-
-```python
-# NPU 使用 NoneDataPreprocessor（跳过主线程 H2D）
-# GPU 保持默认（None = mmengine 自动创建 BaseDataPreprocessor）
-if IS_NPU_AVAILABLE:
-    data_preprocessor_ = dict(type="NoneDataPreprocessor")
+if NPU_AVAILABLE:
+    data_preprocessor_ = dict(type="PassthroughDataPreprocessor")
 else:
     data_preprocessor_ = None
 
 model = dict(
-    type="PerceptionOneModelV2",
-    data_preprocessor=data_preprocessor_,
-    img_norm_cfg=img_norm_cfg,
-    ...
+    ...,
+    data_preprocessor=data_preprocessor_,   # ← 新增
+)
 ```
 
-**关键变更**：
-- 取消注释 `data_preprocessor_` 定义
-- 取消注释 `model` 中的 `data_preprocessor=data_preprocessor_`
-- 清理注释，使意图更清晰
+### 步骤 3：实现异步预取训练循环
 
----
+以 `templates/async_prefetch_loop.py` 为骨架。三个必查点：
 
-### 步骤 3：实现 async_prefetch 训练循环
+1. **`__init__` 三组件**（NPU 条件块内）：
+   ```python
+   self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+   self.data_preprocessor = MODELS.build(dict(type='BaseDataPreprocessor')).npu()
+   self.stream = torch.npu.Stream()
+   ```
+2. **`cast_metadata`**：
+   - 拷贝默认 **host 阻塞**（`non_blocking` 缺省 False；升 async 需先落实
+     SKILL.md §11.5 环境护栏——torch_npu 侧流非阻塞有实测流同步失败竞态）；
+   - 元数据容器键/字段键来自**步骤 0 诊断配置**，不硬编码；
+   - device 取 `self.data_preprocessor.device`，不依赖业务数据键名；
+   - 产出 **plain dict** 存入约定键（铁律 7：dict 子类进 DDP kwargs 会崩）。
+3. **双缓冲主循环**：
+   - `future.result()` → 判停 → **先提交下一步** → `run_iter(当前)`；
+   - 主数据搬运必须调用真实 `BaseDataPreprocessor` 实例（禁止手写复刻 cast_data）；
+   - 全程不出现 Event/record_stream/wait/synchronize（铁律 2/3）；
+   - `run()` 结束时 `executor.shutdown(wait=True)`。
 
-**文件**：`engine/loops/train_loop.py`
-
-**修改 3.1：`__init__` 方法**
-
-**位置**：在 `CustomTrainLoop.__init__` 的末尾，`if IS_NPU_AVAILABLE:` 块内
-
-**修改前**（原始代码，约 L86-98）：
+**验证断言**：
 
 ```python
-        self._slow_prefetch_log = []
-        if IS_NPU_AVAILABLE:
-        #     # 创建线程池
-        #     import concurrent.futures
-        #     self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-
-        #     # prefeatch data_preprocessor
-        #     self.data_preprocessor = MODELS.build(dict(type='BaseDataPreprocessor')).npu()
-        #     # 创建npu事件流
-        #     self.stream = torch.npu.Stream()
-
-            # 创建prof和precision采集对象
-            self.npu_profiler = init_npu_profiler()
-            self.npu_debugger = init_npu_precision_debugger(self.runner.model)
+assert hasattr(self, 'executor') and hasattr(self, 'data_preprocessor') \
+    and hasattr(self, 'stream')
+assert self.data_preprocessor.device.type == 'npu'
 ```
 
-**修改后**：
+### 步骤 4：模型训练入口消费预取元数据
+
+在原"逐条把嵌套元数据搬上卡"的代码段处加分支：
 
 ```python
-        self._slow_prefetch_log = []
-        if IS_NPU_AVAILABLE:
-            # 创建线程池
-            import concurrent.futures
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-
-            # 在 NPU 上创建用于异步 H2D 的 DataPreprocessor
-            self.data_preprocessor = MODELS.build(dict(type='BaseDataPreprocessor')).npu()
-
-            # 创建独立的 NPU 事件流，用于异步 H2D 传输
-            self.stream = torch.npu.Stream()
-
-            # 创建prof和precision采集对象
-            self.npu_profiler = init_npu_profiler()
-            self.npu_debugger = init_npu_precision_debugger(self.runner.model)
+if NPU_AVAILABLE and "<PREPRO_META_KEY>" in data:
+    # 键名与产出结构 = 步骤 0 诊断 + 循环侧 cast_metadata 的配置
+    data["<原消费键>"] = data["<PREPRO_META_KEY>"]
+else:
+    ...  # 原同步路径保留为 fallback（含 GPU）
 ```
-
-**关键变更**：
-- 取消注释 `ThreadPoolExecutor` 初始化
-- 取消注释 `BaseDataPreprocessor` 初始化
-- 取消注释 `torch.npu.Stream()` 初始化
-- 添加注释说明各组件作用
-
-**修改 3.2：`npu_run_epoch` 方法**
-
-**位置**：整个 `npu_run_epoch` 方法（约 L271-341）
-
-**修改前**（原始代码已包含 async_prefetch，但需确认完整性）：
-
-原始代码中的 `async_prefetch` 函数已经实现，主要检查点：
-
-1. `cast_metadata` 函数是否正确实现：
-   - 使用 `non_blocking=True` 进行异步传输
-   - 结果存入 `data_['metadata_npu']`
-
-2. `_prefetch` 函数是否在独立 Stream 中执行：
-   - `with torch.npu.stream(self.stream):`
-
-3. 主循环是否正确交替执行：
-   - 等待当前步 → 提交下一步 → 执行当前步
-
-**验证清单**：
-
-```python
-# 检查 1：ThreadPoolExecutor 是否初始化
-assert hasattr(self, 'executor'), "self.executor 未初始化"
-
-# 检查 2：BaseDataPreprocessor 是否在 NPU 上
-assert hasattr(self, 'data_preprocessor'), "self.data_preprocessor 未初始化"
-assert next(self.data_preprocessor.parameters()).device.type == 'npu', \
-    "data_preprocessor 不在 NPU 上"
-
-# 检查 3：NPU Stream 是否创建
-assert hasattr(self, 'stream'), "self.stream 未初始化"
-```
-
----
-
-### 步骤 4：模型 forward_train 适配 NPU 元数据
-
-**文件**：`models/perception/model_main.py`
-
-**位置**：`forward_train` 方法中，处理 `map_list_info` 的部分（约 L989-1019）
-
-**修改前**（原始代码）：
-
-```python
-        # if IS_NPU_AVAILABLE:
-        #     # metadata_npu's values are preprocessed in train_loop.npu_run_epoch function.
-        #     data["map_list_info"] = {
-        #         item.name: item.value for item in data["metadata_npu"]
-        #     }
-        # else:
-        #     device = data["img_feat"].device
-        #     targets_list = defaultdict(list)
-        #     for meta in data["data_metas"]:
-        #         map_targets = meta.metainfo["map_targets"]
-        #         for key, value in map_targets.items():
-        #             if isinstance(value, list):
-        #                 for v in value:
-        #                     targets_list[key].append(to_device(v, device))
-        #     data["map_list_info"] = targets_list
-        device = data["img_feat"].device
-        targets_list = defaultdict(list)
-        for meta in data["data_metas"]:
-            map_targets = meta.metainfo["map_targets"]
-            for key, value in map_targets.items():
-                if isinstance(value, list):
-                    for v in value:
-                        targets_list[key].append(to_device(v, device))
-        data['map_list_info'] = targets_list
-```
-
-**修改后**：
-
-```python
-        if IS_NPU_AVAILABLE:
-            # NPU 模式：元数据已在 async_prefetch 中预处理
-            # metadata_npu's values are preprocessed in train_loop.npu_run_epoch
-            data["map_list_info"] = {
-                item.name: item.value for item in data["metadata_npu"]
-            }
-        else:
-            # GPU 模式：原有的同步处理逻辑
-            device = data["img_feat"].device
-            targets_list = defaultdict(list)
-            for meta in data["data_metas"]:
-                map_targets = meta.metainfo["map_targets"]
-                for key, value in map_targets.items():
-                    if isinstance(value, list):
-                        for v in value:
-                            targets_list[key].append(to_device(v, device))
-            data['map_list_info'] = targets_list
-```
-
-**关键变更**：
-- 取消注释 NPU 分支
-- 保留 GPU 分支作为 fallback
-- 添加注释说明数据来源
 
 ---
 
@@ -280,131 +129,90 @@ assert hasattr(self, 'stream'), "self.stream 未初始化"
 
 ### 3.1 功能验证
 
-**目标**：确保修改后训练结果与修改前一致。
-
-**方法**：
-
-1. **对比 loss 曲线**：
-   - 修改前后各跑 100 步
-   - 对比 loss 值，应完全一致（或差异 < 1e-5）
-
-2. **对比模型输出**：
-   - 使用相同的随机种子
-   - 对比第一个 batch 的输出 tensor
-   - 应完全一致（`torch.allclose(a, b, atol=1e-5)`）
-
-3. **检查元数据搬运**：
-   - 在 `forward_train` 中打印 `data["map_list_info"]` 的 key 和 shape
-   - 对比修改前后，应完全一致
+1. **loss 一致性**：
+   - 配置有 seed：对比修改前后 loss 曲线，应逐条一致（差异 < 1e-5）；
+   - 配置无 seed（采样顺序天然不可复现）：口径改为 **loss 量级/趋势一致 + 无 NaN**，
+     不要试图逐条对齐（SKILL.md 铁律 6）。
+2. **元数据消费核对**：在训练入口打印预取产物的键、shape、dtype、device，
+   与同步路径产出对比应一致。
+3. **首个 step 重点观察**：PassthroughDataPreprocessor 改变了容器透传语义，
+   step 0 崩溃优先怀疑容器类型问题（铁律 7）。
 
 ### 3.2 性能验证
 
-**目标**：确认数据搬运时间被异步隐藏。
-
-**方法**：
-
-1. **对比 step 耗时**：
-   - 修改前后各跑 100 步
-   - 关注 `[STEP]` 日志中的 `before` 时间（数据准备时间）
-   - 修改后 `before` 时间应显著下降
-
-2. **监控 NPU 利用率**：
-   - 使用 `npu-smi info` 监控
-   - 修改后 NPU 利用率应提升（数据搬运期间不再空闲）
-
-3. **分析异步效果**：
-   - 在 `async_prefetch` 前后添加时间戳
-   - 计算异步预取的实际耗时
-   - 确认与训练计算有重叠
+1. 对比 step 11~200 均值（Skill 07 解析）；
+2. `data_time` 应显著下降（预处理离场的直接计量）；
+3. NPU 利用率提升（`npu-smi`）；
+4. 收益与"可隐藏耗时 ×0.8"承诺对照，偏差大要归因（见 §11.5 环境层缺失、
+   模型侧脆弱算子、瓶颈本不在数据）。
 
 ### 3.3 压力测试
 
-**目标**：确保异步预取在长时间训练中稳定。
-
-**方法**：
-
-1. **长时间训练**：
-   - 跑 1000 步以上
-   - 监控内存/显存是否持续增长（内存泄漏）
-   - 监控是否有异常报错
-
-2. **多 epoch 训练**：
-   - 跑 3 个 epoch 以上
-   - 确认 epoch 切换时异步预取正常工作
-   - 确认 DataLoader 重置时没有异常
+1. 长跑 ≥1000 步：监控显存是否持续增长（预取驻留泄漏）、epoch 切换是否正常；
+2. 多 epoch：确认 dataloader 重置后预取循环无悬挂 future；
+3. 崩溃/终止后执行 §11.5 进程卫生（torchrun 自动重启残留会污染下一轮实验）。
 
 ---
 
 ## 四、常见问题
 
-### Q1：修改后 loss 不一致
-
-**原因**：元数据搬运逻辑有误。
+### Q1：修改后 loss 不一致 / 随机 step 崩溃
 
 **排查**：
-1. 检查 `cast_metadata` 中的 `to_device` 函数是否正确处理所有类型
-2. 检查 `MapItem` 是否正确封装了 key-value 对
-3. 在 `forward_train` 中打印 `data["map_list_info"]` 对比
+1. `cast_metadata` 的 `to_device` 是否把真实 cast_data **不会**搬运的类型
+   （如 np.ndarray）也搬上了卡（违反铁律 1）；
+2. 是否混入流序原语（违反铁律 2/3）；
+3. 模型侧 `.cpu()/.cuda()` 往返、大索引 `torch.where` 等脆弱算子在时序变化后
+   暴露（铁律 5）——崩溃栈落在此类算子时先改写算子再归因预处理。
 
-### Q2：训练报错 "CUDA out of memory" 或 "NPU out of memory"
+### Q2：训练报 "out of memory"
 
-**原因**：异步预取同时持有当前步和下一步的数据，显存占用增加。
-
-**解决**：
-1. 减小 `ThreadPoolExecutor(max_workers=2)` 中的 `max_workers`
-2. 减小 DataLoader 的 `prefetch_factor`
-3. 减小 batch size
+双缓冲同时持有当前步+下一步数据，驻留 +1 batch。
+**解决**：减小 `max_workers`、DataLoader `prefetch_factor`、batch size；
+核查是否有其他进程占用（共享主机按 §11.5 归属核验，勿误杀）。
 
 ### Q3：性能没有提升
 
-**原因**：数据搬运不是瓶颈，或者异步预取没有正确重叠。
+1. `data_time` 本身很小 → 瓶颈不在数据搬运，本 Skill 收益有限，转 Skill 05/03/04；
+2. 预取与计算未重叠 → 检查主循环"先提交下一步再 run_iter"的顺序；
+3. CPU/NUMA 争抢 → 对照 §11.5 环境护栏（OMP_NUM_THREADS、绑核、tcmalloc）。
 
-**排查**：
-1. 检查 `[STEP]` 日志中的 `data_load` 时间
-   - 如果 `data_load` 本身很小（< 0.1s），说明数据搬运不是瓶颈
-2. 检查异步预取是否正确执行
-   - 在 `_prefetch` 中添加时间戳日志
-   - 确认异步任务与训练计算有重叠
+### Q4：`TypeError: first argument must be callable or None`（DDP `_to_kwargs`）
 
-### Q4：`MapItem` 导入失败
+进入模型 kwargs 的 dict 子类（defaultdict 等）被 `type(obj)(pairs)` 重构。
+**解决**：预构建容器 `dict(...)` 落地（铁律 7）；这是 PassthroughDataPreprocessor
+移除默认 cast_data"隐性消毒"后暴露的问题，与预取逻辑本身无关。
 
-**原因**：`MapItem` 是 `npu_plugin` 中的 NPU 特有数据结构。
+### Q5：仓库里有旧注释的同类实现，能直接激活吗？
 
-**解决**：
-- 如果不在 NPU 平台，需要替换为普通的 dict 或 namedtuple：
-  ```python
-  from collections import namedtuple
-  MapItem = namedtuple('MapItem', ['name', 'value'])
-  ```
+先对照七条铁律逐条审查：旧代码常见 `non_blocking=True` 裸用（铁律 3/4）、
+自造数据结构（未必违反铁律,但要求消费端同步存在）、device 靠写死键名获取
+（步骤 0 重新核对）。审查后满足再激活，否则按本指南骨架重写。
 
 ---
 
 ## 五、检查清单
 
-在提交修改前，请确认以下事项：
-
-- [ ] `NoneDataPreprocessor` 已正确注册（`@MODELS.register_module()`）
-- [ ] 配置文件中 `data_preprocessor_` 已正确设置
-- [ ] `model` 字典中 `data_preprocessor=data_preprocessor_` 已启用
-- [ ] `ThreadPoolExecutor` 已初始化（`max_workers=2`）
-- [ ] `BaseDataPreprocessor` 已在 NPU 上创建（`.npu()`）
-- [ ] `torch.npu.Stream()` 已创建
-- [ ] `async_prefetch` 函数已实现（包含 `cast_metadata`）
-- [ ] `npu_run_epoch` 主循环已正确交替执行
-- [ ] `forward_train` 已适配 NPU 元数据处理
-- [ ] 功能验证通过（loss 一致）
-- [ ] 性能验证通过（step 时间下降）
-- [ ] 压力测试通过（长时间训练稳定）
+- [ ] 步骤 0 诊断完成：元数据容器键/字段键/消费位置均有实测依据
+- [ ] `PassthroughDataPreprocessor` 注册（仅 NPU 条件块）+ import 齐全 + py_compile
+- [ ] val/test 透传副作用已确认（验证窗口或独立预处理路径）
+- [ ] 配置 `data_preprocessor` 且 GPU 分支保持默认
+- [ ] 三组件初始化：ThreadPoolExecutor / BaseDataPreprocessor.npu() / Stream
+- [ ] 拷贝全程 host 阻塞，零流序原语
+- [ ] 预构建容器 plain dict 落地
+- [ ] 训练入口消费分支 + 原同步路径 fallback 保留
+- [ ] 功能验证（无 seed 口径：量级/趋势 + 无崩溃 + 显存阈值）
+- [ ] 性能验证（均值/P95/data_time 对比可隐藏耗时承诺）
+- [ ] 长跑/多 epoch 稳定性；终止后进程卫生
 
 ---
 
 ## 六、参考资源
 
 - **代码模板**：`templates/` 目录
-  - `none_data_preprocessor.py` — NoneDataPreprocessor 类
-  - `async_prefetch_loop.py` — 异步预取训练循环
+  - `passthrough_data_preprocessor.py` — PassthroughDataPreprocessor 类
+  - `async_prefetch_loop.py` — 异步预取训练循环（含键名配置占位与定位方法）
   - `config_data_preprocessor.py` — 配置文件模板
-
-- **Skill 文档**：`SKILL.md`
-
+- **平台铁律与环境护栏**：`SKILL.md` §11.4 / §11.5
+- **通用实施框架（诊断工具/决策树）**：`reference/GENERIC_IMPLEMENTATION_FRAMEWORK.md`
 - **总控 Skill**：`00-training-perf-orchestration/SKILL.md`

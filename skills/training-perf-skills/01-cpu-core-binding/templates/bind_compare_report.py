@@ -119,7 +119,7 @@ BIND_COMPARE_REPORT_TEMPLATE = """
 
 ---
 
-> **报告生成工具**: CPU绑核 Skill v1.0
+> **报告生成工具**: CPU绑核 Skill
 > **数据来源**: Skill 07「step数据对比工具」Excel 汇总统计 Sheet
 """
 
@@ -193,7 +193,7 @@ BIND_SCHEME_COMPARE_TEMPLATE = """
 
 ---
 
-> **报告生成工具**: CPU绑核 Skill v1.0
+> **报告生成工具**: CPU绑核 Skill
 > **数据来源**: Skill 07「step数据对比工具」Excel 汇总统计 Sheet
 """
 

@@ -17,8 +17,8 @@ Remote Train - SSH 远程训练执行 + 监控 + 终止 + 日志提取
     --ssh-port 30693 \\
     --ssh-user train-user \\
     --ssh-key /path/to/pem \\
-    --train-cmd "bash tools/dist_train.sh configs/... 8" \\
-    --work-dir /home/train-user/model_factory/ \\
+    --train-cmd "bash tools/train.sh configs/... 8" \\
+    --work-dir /home/train-user/your_project/ \\
     --log-dir /home/train-user/logs/ \\
     --target-steps 200 \\
     --local-log-dir ./logs/ \\
@@ -159,7 +159,7 @@ def get_step_time(ssh_info, log_file, step):
 def kill_training(ssh_info, work_dir):
     """终止远程训练进程"""
     # 查找训练相关进程
-    cmd = f"ps aux | grep -E 'dist_train|train.py' | grep -v grep | grep '{work_dir}' | awk '{{print $2}}'"
+    cmd = f"ps aux | grep -E 'train|train.py' | grep -v grep | grep '{work_dir}' | awk '{{print $2}}'"
     output, rc = ssh_exec(ssh_info, cmd)
     if rc == 0 and output:
         pids = output.strip().split('\n')
@@ -299,7 +299,7 @@ def run_training(args):
 
     # Step 3: 检查是否有正在运行的训练
     print("[INFO] 检查是否有正在运行的训练...")
-    cmd = f"ps aux | grep -E 'dist_train|train.py' | grep -v grep | wc -l"
+    cmd = f"ps aux | grep -E 'train|train.py' | grep -v grep | wc -l"
     output, rc = ssh_exec(ssh_info, cmd)
     if rc == 0 and output and int(output) > 0:
         print(f"[WARN] 发现 {output} 个训练进程正在运行")

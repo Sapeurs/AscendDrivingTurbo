@@ -1,490 +1,209 @@
-# 数据预处理异步化 — 正确实施指南
+# 数据预处理异步化 — 正确实施指南（通用版）
 
-> **来源**: 基于已验证有效的参考 patch `0001-add-opt-npu-multi-node-code.patch`  
-> **版本**: v1.0 (2026-09-20)  
-> **状态**: ✅ 已在生产环境验证通过
-
----
-
-## ⚠️ 重要提示
-
-本指南提供的是**经过验证的正确实现**，而非理论方案。所有代码均来自已成功运行的参考 patch。
-
-**核心原则**：
-1. ✅ 使用 `data_["img"]` 获取 device，**不是** `data_["img_feat"]`
-2. ✅ 必须使用 `BaseDataPreprocessor.npu()` 进行 H2D
-3. ✅ 必须在异步线程中调用 `cast_metadata`
-4. ✅ 使用 `MapItem` 保存预处理结果
+> 本文档与 SKILL.md §11.4 七条铁律配套；所有代码示例中的键名均为**占位符**，
+> 必须按"步骤 0 诊断"在目标仓库中实地确认，禁止照抄任何仓库（包括本文档示例）的键名。
 
 ---
 
-## 📋 修改清单（5 个关键文件）
+## ⚠️ 核心原则
 
-| # | 文件 | 修改内容 | 关键要点 |
-|---|------|---------|---------|
-| 1 | `npu_plugin/utils.py` | 添加 MapItem 数据类 | 用于保存预处理结果 |
-| 2 | `qcraft/models/one_model_perception/one_model.py` | 注册 NoneDataPreprocessor + forward_train NPU 路径 | 跳过默认同步 H2D |
-| 3 | `configs_v2/perception_onemodel/perception_onemodel.py` | 配置 data_preprocessor | NPU 使用 NoneDataPreprocessor |
-| 4 | `qcraft/engine/loops/fvp/fvp_loop.py` | 实现异步预取双缓冲流水线 | 核心优化逻辑 |
-| 5 | `npu_plugin/utils.py` | MapItem 数据类定义 | 已在步骤 1 中完成 |
+1. ✅ **平台设计唯一正确姿势**：真实 `BaseDataPreprocessor` 实例 + 预取线程内
+   host 阻塞拷贝 + 零流序原语（见 SKILL.md §11.4，逐条对照）
+2. ✅ **必须使用 `BaseDataPreprocessor.npu()` 进行 H2D**（真实实例，禁止手写复刻 cast_data）
+3. ✅ **必须在异步线程中搬运嵌套元数据**（cast_metadata）
+4. ✅ **device 获取不依赖业务键名**，按优先级：
+   - 首选：真实预处理器实例自带 `self.data_preprocessor.device`
+   - 次选：`next(model.parameters()).device`
+   - 末选：嗅探数据批中的张量键（`.device`）——键名因业务而异，必须由诊断确定
+5. ✅ **进入模型 kwargs 的容器只允许 plain dict/list**——PassthroughDataPreprocessor 移除了
+   默认 cast_data 的"Mapping→plain dict 隐性消毒"，dict 子类（defaultdict 等）会撞
+   DDP `_to_kwargs` 的 `type(obj)(pairs)` 重构（torch_npu 栈实测 TypeError）；
+   预构建容器存回 data_batch 前必须 `dict(...)` 落地
+6. ✅ **生产级 patch 往往是"循环层 + 环境层 + 模型层"三件套**（§11.5），
+   单移植循环层时不得把全部收益归因预处理代码
+7. ✅ **业务键名/类名/文件路径一律不写死**——本指南只规定"角色"，
+   具体落点由目标仓库诊断决定
 
 ---
 
-## 🔧 详细实施步骤
+## 📋 修改清单（按"文件角色"，不绑定路径）
 
-### 步骤 1: 添加 MapItem 数据类
+| # | 文件角色 | 修改内容 | 如何定位该文件 |
+|---|---------|---------|--------------|
+| 1 | 模型主文件（BaseModel 派生类所在） | 注册 `PassthroughDataPreprocessor` | `grep -rn "@MODELS.register_module" <code_path> --include="*.py"` 找模型注册处 |
+| 2 | 训练配置文件（model dict 定义处） | 配置 `data_preprocessor` | `grep -rn "model\\s*=\\s*dict\\|data_preprocessor" <config_dir>` |
+| 3 | 训练循环文件（TrainLoop 派生类所在） | 实现异步预取双缓冲 | `grep -rn "class.*TrainLoop\\|def.*run_epoch" <code_path>` |
+| 4 | 模型主文件的训练入口（mmengine 约定为 forward_train，或重写的 forward/loss） | 消费预取元数据（保留原同步路径 fallback） | `grep -rn "def forward_train\|def loss\|def forward" <code_path>` |
 
-**文件**: `npu_plugin/utils.py`
+> 若目标仓库存在与"逐条把嵌套元数据搬上卡"等价的代码段（常见于模型训练入口），
+> 它就是你 cast_metadata 要**前移**的内容——读什么键、搬什么字段、产出什么结构，
+> 全部以该段代码为准。
+
+---
+
+## 🔧 实施步骤
+
+### 步骤 0: 数据流诊断（必做，先于一切修改）
+
+在训练循环的 `run_iter` 首次调用处注入一次性诊断，输出：
 
 ```python
-from dataclasses import dataclass
+def _meta_fields(elem):
+    """统一取元数据字段载体：BaseDataElement.metainfo 或裸 dict（老式形态）"""
+    f = getattr(elem, "metainfo", None)
+    return f if isinstance(f, dict) else (elem if isinstance(elem, dict) else None)
 
-@dataclass
-class MapItem:
-    """自定义数据批次类，用于保存预处理后的 metadata"""
-    name: str
-    value: list
+def debug_data_flow(self, data_batch):
+    print(f"顶层键: {list(data_batch.keys())}")
+    print(f"张量键: {[k for k, v in data_batch.items() if isinstance(v, torch.Tensor)]}")
+    for k, v in data_batch.items():
+        if isinstance(v, (list, tuple)) and len(v) > 0:
+            fields = _meta_fields(v[0])
+            if fields is not None:
+                print(f"元数据容器键: {k}; 字段键: {list(fields.keys())}")
+                print(f"  list 型字段: {[mk for mk, mv in fields.items() if isinstance(mv, list)]}")
 ```
 
-**作用**: 在异步线程中预处理 metadata 后，使用 MapItem 保存结果，避免在模型 forward 中重复处理。
+诊断结论要回答三个问题：
+1. **元数据容器键**是什么（逐样本元数据所在的顶层键，载体为 metainfo
+   （BaseDataElement）或裸 dict；键名随仓库而异——老式 mmdet 常用 `img_metas`，
+   新式命名各不同，一律以实测为准，不得假设）；
+2. **需前移的字段**是容器中哪些 default_collate 处理不了的嵌套 list
+   （常见如标注目标、标定矩阵等，字段名因业务而异）；
+3. **模型训练入口在哪里消费这些字段**（决定第 4 处修改的落点与产出键名）。
 
----
+### 步骤 1: 注册 PassthroughDataPreprocessor
 
-### 步骤 2: 注册 NoneDataPreprocessor
-
-**文件**: `qcraft/models/one_model_perception/one_model.py`
-
-**位置**: 文件顶部，在类定义之前
+**文件角色**: 模型主文件（类定义之前的模块级）
 
 ```python
-# 添加导入
-from typing import Union
-from collections import defaultdict
-import numpy as np
 import torch
 from mmengine.registry import MODELS
 from torch import nn
+from typing import Union
 
-# 定义 IS_NPU_AVAILABLE
-IS_NPU_AVAILABLE = hasattr(torch, 'npu') and torch.npu.is_available()
+NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
 
-# 注册 NoneDataPreprocessor（在 NPU 环境下）
-if IS_NPU_AVAILABLE:
+if NPU_AVAILABLE:
     @MODELS.register_module()
-    class NoneDataPreprocessor(nn.Module):
-        """
-        空操作数据预处理器 for NPU。
-        作用是跳过 mmengine 默认的主线程同步 H2D，
-        允许在训练循环中自定义异步 H2D。
-        """
+    class PassthroughDataPreprocessor(nn.Module):
+        """空操作数据预处理器 for NPU：跳过默认的主线程同步 H2D，
+        由训练循环中的预取路径完成 H2D。"""
         def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
             return data  # type: ignore
 ```
 
-**关键点**:
-- ✅ 必须添加 `from typing import Union`
-- ✅ 返回类型注解 `Union[dict, list]`
-- ✅ 添加 `# type: ignore` 注释
-- ✅ 使用 `@MODELS.register_module()` 注册
+**检查点**: `Union` 等类型注解的 import 齐全；注册发生在 NPU 条件块内（GPU 行为不受影响）。
 
----
+**副作用检查（启用前必做）**: PassthroughDataPreprocessor 对 train/val/test **一律**恒等透传。
+若验证窗口内会跑 val/test 而 val 路径没有自己的预处理，数据会停留 CPU → 报错。
+确认 val_interval/val_begin 不命中，或仅训练循环消费预取数据。
 
-### 步骤 3: 配置 data_preprocessor
+### 步骤 2: 配置 data_preprocessor
 
-**文件**: `configs_v2/perception_onemodel/perception_onemodel.py`
-
-**位置**: model dict 定义之前
+**文件角色**: 训练配置文件，model dict 定义之前
 
 ```python
-# 添加导入和检查
-import torch
-IS_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
-
-# 配置 data_preprocessor
-# 注释说明：
-# If data_preprocessor is None, mmengine will call default data preprocessor in gpu.
-# For npu, we change it to hookNone, mmengine will call custom class 'NoneDataPreprocessor' in npu.
-# We will change it to prefetch which can speedup h2d action.
-if IS_NPU_AVAILABLE:
-    data_preprocessor_ = dict(type='NoneDataPreprocessor')
+if NPU_AVAILABLE:
+    data_preprocessor_ = dict(type="PassthroughDataPreprocessor")
 else:
-    data_preprocessor_ = None
+    data_preprocessor_ = None   # GPU 保持 mmengine 默认
 
-# 添加到 model dict
 model = dict(
-    type="PerceptionOneModelV2",
-    data_preprocessor=data_preprocessor_,  # ← 新增这一行
-    # ... 其他配置保持不变
+    type="<按目标仓库原值保留>",
+    data_preprocessor=data_preprocessor_,   # ← 新增
+    ...
 )
 ```
 
-**关键点**:
-- ✅ 必须在配置文件中定义 `IS_NPU_AVAILABLE`
-- ✅ 使用 `dict(type='NoneDataPreprocessor')` 而不是直接实例化
-- ✅ 必须添加到 `model` dict 中
+### 步骤 3: 训练循环实现异步预取（核心）
 
----
-
-### 步骤 4: 修改 forward_train 方法
-
-**文件**: `qcraft/models/one_model_perception/one_model.py`
-
-**位置**: `forward_train` 方法中，处理 `map_list_info` 的部分
+以 `templates/async_prefetch_loop.py` 为骨架，三要素：
 
 ```python
-def forward_train(self, data: dict, **kwargs):
-    # ... 前面的代码 ...
-    
-    def to_device(v, device):
-        if isinstance(v, np.ndarray):
-            return torch.from_numpy(v).to(device)
-        elif isinstance(v, torch.Tensor):
-            return v.to(device)
-        return v
-    
-    # NPU 路径：使用异步预处理的 metadata
-    if IS_NPU_AVAILABLE:
-        # map_list_info_npu_extra_obj's values are preprocessed in fvp_loop.npu_run_epoch function.
-        data['map_list_info'] = {item.name: item.value for item in data['map_list_info_npu_extra_obj']}
-    else:
-        # GPU 路径：传统处理方式
-        device = data["img_feat"].device
-        targets_list = defaultdict(list)
-        for meta in data["data_metas"]:
-            map_targets = meta.metainfo["map_targets"]
-            for key, value in map_targets.items():
-                if isinstance(value, list):
-                    for v in value:
-                        targets_list[key].append(to_device(v, device))
-        data['map_list_info'] = targets_list
-    
-    data['map_targets']['bevrg_label_is_valid'] = data['map_infos']['bevrg_label_is_valid']
-    
-    loss = dict()  # ← 关键：初始化 loss 字典
-    
-    data["mapformer_loss_rescale_weight"] = self.rescale_one_head_loss(
-        data["map_infos"]["bevrg_label_is_valid"]
-    )
-    
-    # ... 后面的代码 ...
-```
+# __init__ 末尾（NPU 条件块内）
+self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+self.data_preprocessor = MODELS.build(dict(type="BaseDataPreprocessor")).npu()
+self.stream = torch.npu.Stream()      # 仅作分配/执行上下文，非流序异步
 
-**关键点**:
-- ✅ NPU 路径使用 `map_list_info_npu_extra_obj`（在异步线程中预处理）
-- ✅ GPU 路径使用 `img_feat`（在 forward 中实时处理）
-- ✅ 必须添加 `loss = dict()` 初始化
-
----
-
-### 步骤 5: 实现异步预取（核心）
-
-**文件**: `qcraft/engine/loops/fvp/fvp_loop.py`
-
-#### 5.1 添加导入
-
-```python
-# 在文件顶部添加
-import numpy as np
-from mmengine.registry import LOOPS, MODELS
-from collections import defaultdict
-
-IS_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
-if IS_NPU_AVAILABLE:
-    from npu_plugin.utils import MapItem
-```
-
-#### 5.2 在 __init__ 中初始化异步组件
-
-```python
-class FvpTrainLoop(BaseLoop):
-    def __init__(self, runner, dataloader, max_epochs, ...):
-        # ... 原有代码 ...
-        
-        # 在 __init__ 末尾添加异步组件初始化
-        if IS_NPU_AVAILABLE:
-            # 创建线程池（2 个 worker）
-            import concurrent.futures
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-            
-            # 创建 NPU 数据预处理器
-            self.data_preprocessor = MODELS.build(dict(type='BaseDataPreprocessor')).npu()
-            
-            # 创建 NPU 事件流（用于非阻塞 H2D）
-            self.stream = torch.npu.Stream()
-```
-
-#### 5.3 重命名 run_epoch 为 npu_run_epoch
-
-```python
-# 将原来的 run_epoch 重命名为 npu_run_epoch
-def npu_run_epoch(self) -> None:
-    """Iterate one epoch."""
-    self.runner.call_hook('before_train_epoch')
-    self.runner.model.train()
-    
-    # ════════════════════════════════════════════════════════════
-    # 异步预取函数（核心优化逻辑）
-    # ════════════════════════════════════════════════════════════
-    def async_prefetch(dataloader_iter):
-        """异步预取下一批数据并进行预处理"""
-        
-        def cast_metadata(data_):
-            """
-            在异步线程中处理 metadata，将 map_targets 移动到 NPU
-            
-            ⚠️ 关键：使用 data_["img"] 获取 device，不是 data_["img_feat"]！
-            原因：在数据预处理阶段，数据键是 "img"（原始输入），
-                 "img_feat" 是在模型 forward 中才生成的中间特征。
-            """
-            def to_device(v, device):
-                if isinstance(v, np.ndarray):
-                    return torch.from_numpy(v).to(device, non_blocking=True)
-                elif isinstance(v, torch.Tensor):
-                    return v.to(device, non_blocking=True)
-                return v
-            
-            # ⚠️ 关键：使用 "img" 而不是 "img_feat"
-            device = data_["img"].device
-            if device == 'cuda':
-                device = 'npu'
-            
-            targets_list = defaultdict(list)
-            for meta in data_['data_metas']:
-                map_targets = meta.metainfo['map_targets']
-                for key, value in map_targets.items():
-                    if isinstance(value, list):
-                        for v in value:
-                            targets_list[key].append(to_device(v, device))
-            
-            # 保存预处理结果到特殊键，供 forward_train 使用
-            data_['map_list_info_npu_extra_obj'] = [MapItem(k, v) for k, v in targets_list.items()]
-
-        def _prefetch():
-            """实际的预取逻辑"""
-            try:
-                with torch.npu.stream(self.stream):
-                    # 从 dataloader 获取下一批数据
-                    idx, data_batch = next(dataloader_iter)
-                    
-                    # 调用 data_preprocessor 进行 H2D（在独立 Stream 中）
-                    data_batch = self.data_preprocessor(data_batch, True)
-                    
-                    # 在异步线程中处理 metadata
-                    cast_metadata(data_batch)
-                    
-                    return idx, data_batch
-            except StopIteration:
-                return None, None
-
-        # 提交异步任务到线程池
-        return self.executor.submit(_prefetch)
-    
-    # ════════════════════════════════════════════════════════════
-    # 双缓冲流水线执行
-    # ════════════════════════════════════════════════════════════
-    dataloader = enumerate(self.dataloader)
-    epoch_length = len(self.dataloader)
-    
-    # 提交第一个异步任务
-    future = async_prefetch(dataloader)
-    
-    while True:
-        # 等待当前批次完成（包括 H2D 和 metadata 处理）
-        cur_idx, cur_data_batch = future.result()
-        
-        # 检查是否结束
-        if cur_data_batch is None or cur_idx >= epoch_length:
-            break
-        
-        # 提交下一个异步任务（与当前计算重叠）
-        future = async_prefetch(dataloader)
-        
-        # 执行当前迭代的训练
-        self.run_iter(cur_idx, cur_data_batch)
-    
-    self.runner.call_hook('after_train_epoch')
-    self._epoch += 1
-```
-
-#### 5.4 添加 dispatch run_epoch
-
-```python
-def run_epoch(self) -> None:
-    """Iterate one epoch."""
-    # NPU 环境使用异步预取版本
-    if IS_NPU_AVAILABLE:
-        self.npu_run_epoch()
-    else:
-        # GPU 环境使用原有逻辑
-        self.runner.call_hook('before_train_epoch')
-        self.runner.model.train()
-        epoch_length = len(self.dataloader)
-        for idx, data_batch in enumerate(self.dataloader):
-            if idx >= epoch_length:
-                break
-            self.run_iter(idx, data_batch)
-        self.runner.call_hook('after_train_epoch')
-        self._epoch += 1
-```
-
----
-
-## 🎯 关键要点总结
-
-### 1. device 获取的正确方式
-
-```python
-# ❌ 错误：使用 img_feat（不存在）
-device = data_['img_feat'].device  # KeyError!
-
-# ✅ 正确：使用 img（原始输入）
-device = data_["img"].device
-```
-
-**原因**: 
-- `"img"` 是 DataLoader 输出的原始输入键
-- `"img_feat"` 是在模型 forward 过程中生成的中间特征
-- 在数据预处理阶段（cast_metadata），只能访问原始输入 `"img"`
-
-### 2. 完整的异步流程
-
-```python
-# ✅ 正确的异步流程
+# 预取线程函数（步骤 0 的键在这里以配置注入）
 def _prefetch():
     with torch.npu.stream(self.stream):
         idx, data_batch = next(dataloader_iter)
-        
-        # 1. 调用 data_preprocessor 进行 H2D
-        data_batch = self.data_preprocessor(data_batch, True)
-        
-        # 2. 调用 cast_metadata 处理元数据
-        cast_metadata(data_batch)
-        
+        data_batch = self.data_preprocessor(data_batch, True)  # host 阻塞 H2D
+        cast_metadata(data_batch)                              # 同样阻塞
         return idx, data_batch
+
+# 双缓冲主循环
+future = submit_prefetch()
+while True:
+    idx, batch = future.result()          # 返回即"已驻卡"
+    if batch is None: break
+    future = submit_prefetch()            # 与当前步计算重叠
+    self.run_iter(idx, batch)
 ```
 
-**关键点**:
-- ✅ 必须使用 `BaseDataPreprocessor.npu()` 进行 H2D
-- ✅ 必须在异步线程中调用 `cast_metadata`
-- ✅ 必须在独立 Stream 中执行
+cast_metadata 内部要点：
+- `to_device` 默认阻塞（铁律 4）；
+- device 取 `self.data_preprocessor.device`（原则 4）；
+- 元数据容器与字段名用**配置常量**，值来自步骤 0，不硬编码业务键名；
+- 产出**plain dict**（原则 5/铁律 7）。
 
-### 3. 双缓冲流水线
+### 步骤 4: 模型训练入口消费预取元数据
 
 ```python
-# 提交第一个任务
-future = async_prefetch(dataloader)
-
-while True:
-    # 等待当前批次
-    cur_idx, cur_data_batch = future.result()
-    if cur_data_batch is None:
-        break
-    
-    # 提交下一个任务（与当前计算重叠）
-    future = async_prefetch(dataloader)
-    
-    # 训练当前批次
-    self.run_iter(cur_idx, cur_data_batch)
+# 训练入口（如 forward_train）中,原"逐条搬元数据上卡"代码段处:
+if NPU_AVAILABLE and "<PREPRO_META_KEY>" in data:
+    # 预取线程已完成搬运,直接消费(键名与产出结构按步骤 0 诊断对齐)
+    data["<原消费键>"] = data["<PREPRO_META_KEY>"]
+else:
+    # 保留原同步路径(fallback,含 GPU)
+    ...
 ```
 
-**效果**: 训练 batch_i 时，batch_i+1 的 H2D 和 metadata 处理已经在进行
+**必须保留 fallback**：预取未启用（如单测、非 NPU 环境）时原逻辑可独立工作。
 
 ---
 
 ## 🐛 常见错误及避免方法
 
-### 错误 1: KeyError - 使用错误的键名
+### 错误 1: KeyError——照抄了别的仓库的键名
+**避免**: 一切键名出自步骤 0 诊断；示例中的名字都是占位符。
 
-```python
-# ❌ 错误
-device = data_['img_feat'].device  # KeyError: 'img_feat'
+### 错误 2: 手写复刻 cast_data 做 H2D
+真实 cast_data 只搬 Tensor/BaseDataElement，`np.ndarray` 留在 CPU；复刻时把
+ndarray 也搬上卡会改变下游布尔索引语义 → 随机 step 崩溃。
+**避免**: 永远调用真实 `BaseDataPreprocessor` 实例。
 
-# ✅ 正确
-device = data_["img"].device
-```
+### 错误 3: 加 Event/record_stream/跨流异步"优化"H2D
+torch_npu 栈上该模式实测不可靠（流同步失败竞态）。
+**避免**: host 阻塞拷贝 + 零流序原语；并行度全部来自线程层。
 
-**避免方法**: 理解数据流，`"img"` 是输入，`"img_feat"` 是中间特征
+### 错误 4: dict 子类进模型 kwargs
+defaultdict 等原样进入 DDP `_to_kwargs` 的 `type(obj)(pairs)` 重构 → TypeError。
+**避免**: 预构建容器 `dict(...)` 落地。
 
-### 错误 2: OOM - 没有使用 BaseDataPreprocessor
+### 错误 5: 类型注解缺 import（Union 等）
+**避免**: 注册类后立刻 py_compile 检查。
 
-```python
-# ❌ 错误：简单的 move_to_npu
-def move_to_npu(data):
-    if isinstance(data, torch.Tensor):
-        return data.to('npu', non_blocking=True)
-    # ... 递归处理
-
-# ✅ 正确：使用 BaseDataPreprocessor.npu()
-self.data_preprocessor = MODELS.build(dict(type='BaseDataPreprocessor')).npu()
-data_batch = self.data_preprocessor(data_batch, True)
-```
-
-**避免方法**: BaseDataPreprocessor 经过优化，能正确管理 NPU 内存
-
-### 错误 3: 死锁 - 异步实现不完整
-
-```python
-# ❌ 错误：只做了 H2D，没有处理 metadata
-def _prefetch():
-    data_batch = move_to_npu(data_batch)
-    return data_batch  # 没有调用 cast_metadata
-
-# ✅ 正确：完整的异步流程
-def _prefetch():
-    data_batch = self.data_preprocessor(data_batch, True)
-    cast_metadata(data_batch)  # 必须调用
-    return data_batch
-```
-
-**避免方法**: 确保异步线程完成所有预处理工作
-
-### 错误 4: 类型错误 - 缺少 Union 导入
-
-```python
-# ❌ 错误
-class NoneDataPreprocessor(nn.Module):
-    def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
-        # NameError: name 'Union' is not defined
-
-# ✅ 正确
-from typing import Union  # 必须导入
-
-class NoneDataPreprocessor(nn.Module):
-    def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
-        return data  # type: ignore
-```
-
-**避免方法**: 确保所有类型注解都有对应的导入
+### 错误 6: val/test 路径被 PassthroughDataPreprocessor 透传
+**避免**: 步骤 1 的副作用检查。
 
 ---
 
-## 📊 预期性能收益
+## 📊 预期收益（量化口径，非承诺数字）
 
-基于实际测试数据：
+收益 = **主线程可隐藏预处理耗时占单步时间比例 × ~0.8**。实施前用一次性计时
+（DEBUG 日志记录 load/h2d/meta 段耗时）量化可隐藏比例，再写入方案承诺。
 
-| 指标 | 基线 | 优化后 | 改善 |
-|------|------|--------|------|
-| data_time | 0.0942s | 0.0426s | **↓ 54.8%** |
-| step_time | 2.31s | 2.18s | **↓ 5.7%** |
+可观测信号（相对本仓库基线，非绝对值）：
+- `data_time` 显著下降（预处理搬离主线程的直接计量）；
+- step 均值下降幅度与可隐藏比例同量级；
+- P95 改善通常大于均值改善（同步 H2D 尖峰被结构性消解）；
+- 显存峰值 +1 驻留 batch 量级（双缓冲代价，需对照显存阈值）。
 
-*注：data_time 的显著降低证明异步化有效，step_time 的改善符合预期。
-
-**核心收益**:
-- ✅ data_time 降低 54.8%
-- ✅ H2D 与计算重叠
-- ✅ metadata 在异步线程处理
-- ✅ 无 OOM 或死锁问题
+**警示**: 禁止引用任何"其他项目的百分比"做本仓库承诺。
 
 ---
 
-## 🔗 参考资源
-
-- **参考 Patch**: `D:\users\xuhui\03 工作\线性比\10 patch\0001-add-opt-npu-multi-node-code.patch`
-- **验证报告**: `workdir/02 数据预处理验证/reports/PERFORMANCE_VALIDATION_REPORT.md`
-- **差异分析**: `workdir/02 数据预处理验证/reports/DIFF_ANALYSIS AND CORRECT IMPLEMENTATION.md`
-
----
-
-**文档版本**: v1.0  
-**最后更新**: 2026-09-20  
-**验证状态**: ✅ 已在生产环境验证通过
+**配套**: SKILL.md §11.4 七条铁律 / §11.5 环境护栏与进程卫生 / templates/

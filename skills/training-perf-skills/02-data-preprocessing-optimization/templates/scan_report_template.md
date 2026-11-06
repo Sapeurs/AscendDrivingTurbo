@@ -24,10 +24,10 @@
 |--------|------|------|
 | 训练框架 | {{framework_status}} | {{framework_detail}} |
 | data_preprocessor 配置 | {{dp_config_status}} | {{dp_config_detail}} |
-| NoneDataPreprocessor | {{none_dp_status}} | {{none_dp_detail}} |
+| PassthroughDataPreprocessor | {{none_dp_status}} | {{none_dp_detail}} |
 | async_prefetch | {{async_status}} | {{async_detail}} |
 | cast_metadata | {{cast_status}} | {{cast_detail}} |
-| MapItem 依赖 | {{mapitem_status}} | {{mapitem_detail}} |
+| 元数据容器/字段可诊断性 | {{meta_diagnosability_status}} | {{meta_diagnosability_detail}} |
 
 ---
 
@@ -115,7 +115,6 @@ def _prefetch():
 2. {{recommendation_2}}
 3. {{recommendation_3}}
 
-> **参考**: OneModel 感知模型实测数据 — 完整异步化改造后：
-> - 1 机 step 耗时: 6.92s → 5.21s（↓22.7%）
-> - 8 机 step 耗时: 8.69s → 6.53s（↓24.8%）
-> - NPU 利用率: <20% → >90%
+> **收益预估口径**（SKILL.md §11.4 铁律 6）：step 耗时下降 ≈ 主线程可隐藏
+> 预处理耗时占比 ×0.8；历史实测带宽 4%~25%（轻量模型 <5%，重负载多传感器可达 20%+）。
+> 本仓库数值必须来自实施前的量化测量，禁止引用其他项目数字。

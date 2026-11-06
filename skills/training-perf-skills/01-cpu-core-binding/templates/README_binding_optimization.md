@@ -67,10 +67,10 @@ bash run_binding_optimization.sh
 CODE_PATH="${CODE_PATH:-/path/to/your/project}"
 
 # 训练启动命令（不含 nohup）
-TRAIN_CMD="${TRAIN_CMD:-bash ./tools/dist_train.sh ./configs/model.py 8}"
+TRAIN_CMD="${TRAIN_CMD:-bash ./tools/train.sh ./configs/model.py 8}"
 
 # 绑核文件目录
-BIND_CORE_DIR="${BIND_CORE_DIR:-$CODE_PATH/npu_plugin/bind_core_opt}"
+BIND_CORE_DIR="${BIND_CORE_DIR:-$CODE_PATH/npu_plugin/core_binding}"
 
 # 报告输出目录
 REPORT_DIR="${REPORT_DIR:-$CODE_PATH/binding_optimization_report}"
@@ -83,7 +83,7 @@ REPORT_DIR="${REPORT_DIR:-$CODE_PATH/binding_optimization_report}"
 ```bash
 export CODE_PATH=/path/to/project
 export TRAIN_CMD="bash tools/train.sh"
-export BIND_CORE_DIR=/path/to/bind_core_opt
+export BIND_CORE_DIR=/path/to/core_binding
 export DIE_CPU_COUNT=20
 export DIE_COUNT=16
 export TRAIN_STEPS=100

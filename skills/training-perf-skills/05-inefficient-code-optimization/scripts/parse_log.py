@@ -25,7 +25,7 @@ def find_skill03_script(skill03_dir):
     """查找 Skill 03 的 parse_training_log.py 脚本"""
     candidates = [
         os.path.join(skill03_dir, "scripts", "parse_training_log.py"),
-        os.path.join(skill03_dir, "log_analysis_skill", "scripts", "parse_training_log.py"),
+        os.path.join(skill03_dir, "scripts", "parse_training_log.py"),  # 兼容旧布局
     ]
     for c in candidates:
         if os.path.isfile(c):

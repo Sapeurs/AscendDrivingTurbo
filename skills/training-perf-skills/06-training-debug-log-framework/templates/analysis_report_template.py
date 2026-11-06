@@ -217,7 +217,7 @@ REPORT_TEMPLATE = """
 
 ---
 
-> **报告生成工具**: 训练DEBUG日志框架 v1.0
+> **报告生成工具**: 训练DEBUG日志框架
 > **分析基于**: {log_tags_used}
 """
 
