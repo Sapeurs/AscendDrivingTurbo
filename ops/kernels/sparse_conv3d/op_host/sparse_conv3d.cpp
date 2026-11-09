@@ -168,6 +168,7 @@ public:
         this->AICore().SetTiling(optiling::TilingForSparseConv3d);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+        this->AICore().AddConfig("ascend950");
     }
 };
  

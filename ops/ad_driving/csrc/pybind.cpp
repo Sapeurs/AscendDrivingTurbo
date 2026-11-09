@@ -41,6 +41,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_sparse_max
     m.def("npu_sparse_max", &npu_sparse_max);
     m.def("unique_voxel", &unique_voxel);
+    m.def("point_to_voxel", [](const at::Tensor &coords, py::list, py::list, const std::string &order) {
+        return point_to_voxel(coords, order);
+    });
+    m.def("voxel_to_point", [](const at::Tensor &voxels, py::list, py::list, const std::string &order) {
+        return voxel_to_point(voxels, order);
+    });
     // npu_sparse_conv3d
     m.def("npu_sparse_conv3d", &npu_sparse_conv3d);
     m.def("npu_bev_pool_v3", &npu_bev_pool_v3, "npu_bev_pool_v3 NPU version");
@@ -74,7 +80,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_pad_replicate_backward", &npu_pad_replicate_backward);
     // npu_in_group_inds
     m.def("npu_in_group_inds", &npu_in_group_inds, "in_group_inds NPU version");
-    // npu_interpolation: D1 ÖÒÊµÐÎÌ¬¡ª¡ªkernel Îª´¿ gather/scatter ÔØÌå, È¨ÖØÈý²½ÔÚ torch ²à£¨TL-1£©
+    // npu_interpolation: D1 ï¿½ï¿½Êµï¿½ï¿½Ì¬ï¿½ï¿½ï¿½ï¿½kernel Îªï¿½ï¿½ gather/scatter ï¿½ï¿½ï¿½ï¿½, È¨ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ torch ï¿½à£¨TL-1ï¿½ï¿½
     m.def("npu_interpolation_forward", &npu_interpolation_forward, "npu_interpolation_forward NPU version",
         py::arg("feat"), py::arg("idx"), py::arg("weight"));
     m.def("npu_interpolation_backward", &npu_interpolation_backward, "npu_interpolation_backward NPU version",
