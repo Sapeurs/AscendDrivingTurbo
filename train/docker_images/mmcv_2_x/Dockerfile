@@ -10,9 +10,6 @@ COPY ./driver/ /usr/local/Ascend/driver/
 
 # 初始化
 USER root
-# 配置 PIP 源
-RUN echo "export PIP_INDEX_URL=xxx" >> ~/.bashrc && \
-    echo "export PIP_TRUSTED_HOST=xxx" >> ~/.bashrc
 
 RUN echo "export TMOUT=0" >> ~/.bashrc && \
     echo "export HISTSIZE=100000" >> ~/.bashrc && \
