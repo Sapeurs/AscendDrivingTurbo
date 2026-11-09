@@ -83,6 +83,6 @@ cp cpu_pinning/local_elastic_agent.py /home/ma-user/anaconda3/envs/npu_train_can
 cp cpu_pinning/worker.py /home/ma-user/anaconda3/envs/npu_train_cann_83/lib/python3.11/site-packages/torchdata/stateful_dataloader/
 
 #适配cann8.3
-pip install torch_geometric==2.7.0 -i https://gaia.changan.com.cn/mirrors/pypi/simple --trusted-host=gaia.changan.com.cn
+pip install torch_geometric==2.7.0
 pip install torch-scatter --no-build-isolation --no-cache-dir
-pip install torchmetrics==1.8.2 -i https://gaia.changan.com.cn/mirrors/pypi/simple --trusted-host=gaia.changan.com.cn
+pip install torchmetrics==1.8.2
