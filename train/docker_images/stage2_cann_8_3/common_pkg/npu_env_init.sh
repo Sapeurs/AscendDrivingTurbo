@@ -38,6 +38,6 @@ pip install ai_infra_tools==0.2.0
 pip install torchdata torch-geometric torch_scatter torchmetrics
 
 pip install av==17.0.1
-pip install numcodecs -i https://gaia.changan.com.cn/mirrors/pypi/simple --trusted-host=gaia.changan.com.cn
-pip install zarr -i https://gaia.changan.com.cn/mirrors/pypi/simple --trusted-host=gaia.changan.com.cn
+pip install numcodecs
+pip install zarr
 pip install numpy==1.26.3
