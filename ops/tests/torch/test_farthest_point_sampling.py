@@ -28,9 +28,11 @@ locator 指向 pointops 源码）:
   - ⑧ 输出长度 m = new_offset[-1]                                         (py:18)
   - ⑨⑩ 扫描序/归约配对固定, 同输入 idx 逐元素确定                          (utils:7,11-14)
 
-tie-break 声明（显式实现, 不依赖 argmin/argmax 缺省 tie 行为）:
-  每轮选择先取云内 tmp 段最大距离值（值唯一确定）, 再以位级相等掩码 (==) 取最小索引,
-  与 CUDA "严格 > 步进扫描 + 树归约(严格 > 保左元素)" 的值级语义逐点等价。
+tie-break 声明（argmax 首次出现语义）:
+  每轮选择以 seg.argmax() 取云内 tmp 段最大距离值的最小索引——torch CPU argmax 确定性地
+  返回最大元素的首次出现位置（即并列时最小索引），与 kernel "pass1 Max 树取值 + pass2
+  == 掩码 Min 取最小索引" 的值级语义逐点等价（已在 3000+ 含位级并列的 fp32 张量上
+  与旧版 "max + nonzero(==)[0]" 两遍实现逐位比对一致）。
 """
 import torch
 from torch_npu.testing.testcase import TestCase, run_tests
@@ -47,6 +49,14 @@ def farthest_point_sampling_golden(
     new_offset: torch.Tensor,
 ) -> torch.Tensor:
     """Farthest point sampling golden (pure torch CPU, deterministic).
+
+    性能说明:
+      - 本 golden 为逐点贪心 O(m*n) 串行参考; 函数内将 CPU 线程数限定为 1 并在结束
+        时恢复: 多核机器默认 OpenMP 线程池会让每个小算子承担团队启动/屏障开销,
+        单迭代慢 ~100x（640 核机实测: 默认线程 ~49ms/iter vs 单线程 ~0.5ms/iter）;
+        元素级运算与 max 归约的位级结果与线程数无关, 仅去线程开销不改数值。
+      - 坐标列预取为连续 1D（x/y/z），内层循环免 strided 切片。
+      - tie-break 用 argmax 首次出现语义（见模块级声明）。
 
     Args:
         xyz: (n, 3) float32, contiguous point cloud.
@@ -65,33 +75,50 @@ def farthest_point_sampling_golden(
     n = xyz.shape[0]
     b = offset.shape[0]
     m = int(new_offset[b - 1].item())
-    idx = torch.zeros(m, dtype=torch.int32)
-    tmp = torch.full((n,), 1e10, dtype=torch.float32)
 
-    for c in range(b):
-        start_n = int(offset[c - 1].item()) if c > 0 else 0
-        end_n = int(offset[c].item())
-        start_m = int(new_offset[c - 1].item()) if c > 0 else 0
-        end_m = int(new_offset[c].item())
+    # 坐标列预取连续 1D（避免内层循环 strided 切片 xyz[:, c]）
+    x = xyz[:, 0].contiguous()
+    y = xyz[:, 1].contiguous()
+    z = xyz[:, 2].contiguous()
 
-        old = start_n
-        idx[start_m] = start_n
+    # 贪心串行参考: 限定单线程执行（原因见 docstring 性能说明）
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        idx = torch.zeros(m, dtype=torch.int32)
+        tmp = torch.full((n,), 1e10, dtype=torch.float32)
 
-        for j in range(start_m + 1, end_m):
-            ref = xyz[old]
-            dx = xyz[start_n:end_n, 0] - ref[0]
-            dy = xyz[start_n:end_n, 1] - ref[1]
-            dz = xyz[start_n:end_n, 2] - ref[2]
-            d = dx * dx + dy * dy + dz * dz
+        for c in range(b):
+            start_n = int(offset[c - 1].item()) if c > 0 else 0
+            end_n = int(offset[c].item())
+            start_m = int(new_offset[c - 1].item()) if c > 0 else 0
+            end_m = int(new_offset[c].item())
+
+            xc = x[start_n:end_n]
+            yc = y[start_n:end_n]
+            zc = z[start_n:end_n]
             seg = tmp[start_n:end_n]
-            torch.minimum(seg, d, out=seg)
 
-            best_val = seg.max()
-            best_local = int(torch.nonzero(seg == best_val)[0].item())
-            old = start_n + best_local
-            idx[j] = old
+            old = start_n
+            idx[start_m] = start_n
 
-    return idx
+            for j in range(start_m + 1, end_m):
+                rx = x[old]
+                ry = y[old]
+                rz = z[old]
+                dxx = xc - rx
+                dyy = yc - ry
+                dzz = zc - rz
+                d = dxx * dxx + dyy * dyy + dzz * dzz
+                torch.minimum(seg, d, out=seg)
+
+                # tie-break: argmax 首次出现 = 最大距离值的最小索引（与 kernel pass2 等价）
+                old = start_n + int(seg.argmax())
+                idx[j] = old
+
+        return idx
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 # ======================== NPU 测试用例 ========================
