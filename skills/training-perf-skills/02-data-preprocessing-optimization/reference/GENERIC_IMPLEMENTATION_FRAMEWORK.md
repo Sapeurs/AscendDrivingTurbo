@@ -1,8 +1,6 @@
 # 数据预处理异步化 — 通用实施框架
 
-> **版本**: v2.0 (2026-09-21)  
-> **改进**: 从业务特定实现升级为通用框架  
-> **目标**: 适配任意 mmengine 训练代码
+> **目标**: 适配任意 mmengine 训练代码；文档中出现的具体键名一律为诊断输出**示例**，非配置模板
 
 ---
 
@@ -13,6 +11,13 @@
 2. ✅ 提供决策树，选择正确的实现
 3. ✅ 提供模板代码，快速适配
 4. ✅ 提供验证方法，确保正确性
+
+**但先服从平台铁律（SKILL.md §11.4，七条）**——本框架所有"通用化/配置化"只作用于
+键名与字段，不作用于以下三点，任何业务下不得变通：
+- 主数据搬运 = 调用真实 `BaseDataPreprocessor` 实例，**禁止手写复刻 cast_data**；
+- 拷贝 host 阻塞 + 分配/写入同 stream 上下文，**禁止 Event/record_stream/跨流异步**；
+- 进入模型 kwargs 的容器一律 plain dict/list（dict 子类会撞 DDP 参数重构）；
+- 收益按"可隐藏耗时 ×0.8"量化承诺，崩溃先查模型侧 `.cpu()/.cuda()`/`torch.where` 脆弱算子。
 
 ---
 
@@ -44,19 +49,32 @@ def debug_data_flow(self, data_batch):
         elif isinstance(value, list):
             print(f"  - {key}: List of length {len(value)}")
     
-    # 3. 检查 data_metas 结构
-    if 'data_metas' in data_batch:
-        print(f"\n[2] data_metas 长度: {len(data_batch['data_metas'])}")
-        if len(data_batch['data_metas']) > 0:
-            first_meta = data_batch['data_metas'][0]
-            print(f"  类型: {type(first_meta)}")
-            if hasattr(first_meta, 'metainfo'):
-                print(f"  metainfo 键: {list(first_meta.metainfo.keys())}")
-                
-                # 找出列表类型的字段（需要异步处理）
-                for key, value in first_meta.metainfo.items():
-                    if isinstance(value, list):
-                        print(f"    - {key}: List (需要异步处理)")
+    # 3. 嗅探元数据容器（不预设键名；字段载体两种形态：mmengine BaseDataElement
+    #    的 metainfo 属性 / 裸 dict 元素（老式 img_metas 风格））
+    def _meta_fields(elem):
+        f = getattr(elem, 'metainfo', None)
+        return f if isinstance(f, dict) else (elem if isinstance(elem, dict) else None)
+
+    meta_keys = [k for k, v in data_batch.items()
+                 if isinstance(v, (list, tuple)) and len(v) > 0
+                 and _meta_fields(v[0]) is not None]
+    for mk in meta_keys:
+        container = data_batch[mk]
+        print(f"\n[2] 元数据容器键: {mk}, 长度: {len(container)}")
+        first_meta = container[0]
+        print(f"  类型: {type(first_meta)}")
+        fields = _meta_fields(first_meta)
+        shape = ('metainfo(BaseDataElement)'
+                 if isinstance(getattr(first_meta, 'metainfo', None), dict) else '裸dict')
+        print(f"  载体形态: {shape}")
+        print(f"  字段键: {list(fields.keys())}")
+
+        # 找出列表类型的字段（需要异步处理）
+        for key, value in fields.items():
+            if isinstance(value, list):
+                print(f"    - {key}: List (需要异步处理)")
+        if shape == '裸dict':
+            print("  ⚠️ 裸 dict 形态可能误匹配非元数据的 dict 列表，以消费位置实际读法为准")
     
     # 4. 确定 device 获取方式
     print(f"\n[3] 建议的 device 获取方式:")
@@ -79,34 +97,46 @@ def run_iter(self, idx, data_batch):
 DATA FLOW DIAGNOSTICS
 ================================================================================
 
-[1] 顶层键: ['inputs', 'data_metas', 'mode']
+[1] 顶层键: ['inputs', 'img_metas', 'mode']
   - inputs: Tensor, shape=torch.Size([1, 6, 3, 928, 1600]), device=cpu
-  - data_metas: List of length 1
+  - img_metas: List of length 1
 
-[2] data_metas 长度: 1
+[2] 元数据容器键: img_metas, 长度: 1
   类型: <class 'mmengine.structures.data_sample.DataSample'>
-  metainfo 键: ['img_path', 'ori_shape', 'map_targets', 'lidar2img']
-    - map_targets: List (需要异步处理)
+  载体形态: metainfo(BaseDataElement)
+  字段键: ['img_path', 'ori_shape', 'lidar2img', 'timestamp']
     - lidar2img: List (需要异步处理)
+    - timestamp: List (需要异步处理)
 
 [3] 建议的 device 获取方式:
   device = data_batch['inputs'].device
 ```
 
 **关键信息**：
-- ✅ 输入张量键是 `"inputs"`（不是 `"img"`）
-- ✅ 需要异步处理的字段是 `"map_targets"` 和 `"lidar2img"`
+- ✅ 输入张量键与元数据容器键 = 诊断实际打印值（上方仅为示例输出，换仓库可能全不同）
+- ✅ 需异步处理的字段 = 容器中**消费位置实际读取**的 list 型字段；载体可为 metainfo 或裸 dict
 
 ---
 
-### 步骤 1: 确定设备键名
+### 步骤 1: 确定设备获取方式
 
-**决策树**：
+**优先级**（不依赖任何业务键名的方案排在前面）：
+
+```
+方案 A(首选): 真实预处理器实例自带 device
+   device = self.data_preprocessor.device     # MODELS.build(BaseDataPreprocessor).npu() 之后
+方案 B(次选): 模型参数所在 device
+   device = next(model.parameters()).device
+方案 C(末选): 嗅探数据批中的张量键 —— 键名必须来自步骤 0 诊断
+   device_key = find_device_key(data_batch); device = data_batch[device_key].device
+```
+
+**方案 C 的键名决策树**：
 
 ```
 问 1: 数据中有哪些张量键？
 ├─ 使用诊断代码找出所有张量键
-└─ 选择第一个（通常是输入图像）
+└─ 取主输入张量（通常最大的那个）
 
 问 2: 这个键在 data_preprocessor 后还在吗？
 ├─ 是 → 使用这个键获取 device
@@ -134,7 +164,7 @@ print(f"DEBUG: tensor keys = {[k for k, v in data_.items() if isinstance(v, torc
 **决策树**：
 
 ```
-问 1: metainfo 中有哪些列表类型的字段？
+问 1: 元数据容器中有哪些列表类型的字段？（载体为 metainfo 属性或裸 dict）
 ├─ 使用诊断代码找出所有列表字段
 └─ 这些字段通常需要异步处理（因为 default_collate 无法处理）
 
@@ -146,10 +176,10 @@ print(f"DEBUG: tensor keys = {[k for k, v in data_.items() if isinstance(v, torc
 **常见需要处理的字段**：
 | 字段类型 | 示例 | 处理方式 |
 |---------|------|---------|
-| map_targets | 地图标注 | 移动到 NPU |
-| lidar2img | 雷达-图像外参 | 移动到 NPU |
-| gt_bboxes_3d | 3D 标注框 | 移动到 NPU |
-| img_path | 图像路径 | 保持 CPU（字符串） |
+| 传感器标定 | lidar2img 等矩阵 | 搬运到 NPU |
+| 标注派生 | anno_* 系列嵌套 list | 按模型侧实际读取搬运 |
+| 数值序列 | timestamp 等 | 搬运到 NPU |
+| 字符串标识 | img_path | 保持 CPU（字符串） |
 
 ---
 
@@ -158,49 +188,60 @@ print(f"DEBUG: tensor keys = {[k for k, v in data_.items() if isinstance(v, torc
 **模板代码**：
 
 ```python
-def cast_metadata(data_, target_keys):
+def cast_metadata(data_, target_keys, meta_list_key, prepro_key, device):
     """
-    通用的 metadata 异步处理函数
-    
+    通用的 metadata 搬运函数（在预取线程中调用）
+
     Args:
         data_: 数据批次
-        target_keys: 需要异步处理的键名列表（从诊断步骤获得）
+        target_keys: 需要搬运的嵌套元数据字段名列表（metainfo 字段或裸 dict 键；
+                     从步骤 0 诊断获得；None=自动取 list 字段）
+        meta_list_key: 顶层元数据容器键（从步骤 0 诊断获得；老式 mmdet 约定如 img_metas
+                       仅为示例，各仓库命名不同，不得假设）
+        prepro_key: 预取产物存放键（模型训练入口按此键消费）
+        device: 目标 device（首选真实预处理器实例的 .device，见步骤 1 方案 A）
     """
     def to_device(v, device):
+        # host 阻塞(铁律):在预取线程内完成,不占主线程;改 non_blocking 需先加
+        # SKILL.md §11.5 环境护栏。
         if isinstance(v, np.ndarray):
-            return torch.from_numpy(v).to(device, non_blocking=True)
+            return torch.from_numpy(v).to(device)
         elif isinstance(v, torch.Tensor):
-            return v.to(device, non_blocking=True)
+            return v.to(device)
         return v
-    
-    # ⚠️ 关键：使用诊断得到的键名
-    device_key = find_device_key(data_)  # 从步骤 1 得到
-    device = data_[device_key].device
-    if device.type == 'cuda':
-        device = 'npu'
-    
-    # 处理目标字段
-    for meta in data_.get('data_metas', []):
-        if not hasattr(meta, 'metainfo'):
+
+    from collections import defaultdict
+    targets = defaultdict(list)
+    for meta in data_.get(meta_list_key, []):        # 键名来自诊断,不硬编码
+        # 字段载体：mmengine BaseDataElement.metainfo 或裸 dict 本身（老式形态）
+        fields = getattr(meta, 'metainfo', None)
+        if not isinstance(fields, dict):
+            fields = meta if isinstance(meta, dict) else None
+        if fields is None:
             continue
-        
-        for key in target_keys:  # 从步骤 2 得到
-            if key not in meta.metainfo:
-                continue
-            
-            value = meta.metainfo[key]
+        keys = target_keys or [
+            k for k, v in fields.items() if isinstance(v, list)
+        ]
+        for key in keys:
+            value = fields.get(key)
             if isinstance(value, list):
-                # 移动到 NPU
-                meta.metainfo[key] = [to_device(v, device) for v in value]
+                for v in value:
+                    targets[key].append(to_device(v, device))
+
+    # 铁律 7:plain dict 落地(勿把 defaultdict 直接放进 data_batch)
+    data_[prepro_key] = {k: v for k, v in targets.items()}
 ```
 
 **使用示例**：
 ```python
-# 根据诊断结果配置
-TARGET_KEYS = ['map_targets', 'lidar2img']  # 从诊断得到
-
-def cast_metadata(data_):
-    cast_metadata_generic(data_, TARGET_KEYS)
+# 全部参数来自步骤 0 诊断结果(下列键名仅为示例,不可照抄)
+cast_metadata(
+    data_batch,
+    target_keys=['<字段1>', '<字段2>'],   # 诊断出的嵌套 list 字段
+    meta_list_key='<元数据容器键>',        # 诊断出的顶层容器键
+    prepro_key='<预取产物键>',             # 与模型训练入口消费处约定一致
+    device=self.data_preprocessor.device,
+)
 ```
 
 ---
@@ -234,32 +275,35 @@ def find_device_key(data_batch):
 
 ---
 
-### 步骤 5: 适配 forward_train
+### 步骤 5: 适配训练入口（消费预取元数据）
 
-**模板代码**：
+训练入口方法名最常见的是 mmengine 分发约定 `forward_train`（train_step → loss →
+forward(mode='train') → forward_train）；仓库直接重写 `forward`/`loss` 或非
+mmengine 框架时，以该仓库实际消费元数据的方法为锚，替换下方示例方法名即可。
+
+**模板代码**（示例以 forward_train 约定名为锚）：
 
 ```python
 def forward_train(self, data, **kwargs):
     # ... 前面的代码 ...
-    
-    if IS_NPU_AVAILABLE:
-        # NPU 路径：使用异步预处理的数据
-        # ⚠️ 关键：使用诊断得到的键名
-        if 'map_list_info_npu_extra_obj' in data:
-            data['map_list_info'] = {
-                item.name: item.value 
-                for item in data['map_list_info_npu_extra_obj']
-            }
+
+    if NPU_AVAILABLE and '<预取产物键>' in data:
+        # NPU 路径：消费预取线程已搬上卡并落地为 plain dict 的元数据
+        # （键名与产出结构 = 步骤 0 诊断 + 循环侧 cast_metadata 的配置）
+        data['<原消费键>'] = data['<预取产物键>']
     else:
-        # GPU 路径：传统处理
+        # GPU 路径 / 预取未启用：保留原有同步处理逻辑作为 fallback
         device_key = find_device_key(data)
         if device_key:
             device = data[device_key].device
             # ... 原有的 metadata 处理逻辑 ...
-    
+
     loss = dict()
     # ... 后面的代码 ...
 ```
+
+**注意**：进入模型 kwargs 的容器一律 plain dict/list（SKILL.md §11.4 铁律 7）——
+PassthroughDataPreprocessor 透传后 defaultdict 等 dict 子类会原样到达 DDP 参数重构路径。
 
 ---
 
@@ -295,13 +339,13 @@ def forward_train(self, data, **kwargs):
 **诊断结果**：
 ```
 输入键: "img"
-需要处理的字段: ["gt_bboxes", "gt_labels"]
+需要处理的字段: ["anno_boxes", "anno_labels"]
 ```
 
 **配置**：
 ```python
-DEVICE_KEY = "img"
-TARGET_KEYS = ["gt_bboxes", "gt_labels"]
+DEVICE_KEY = "inputs"
+TARGET_KEYS = ["anno_boxes", "anno_labels"]
 ```
 
 ### 场景 2: 多模态融合模型
@@ -309,13 +353,13 @@ TARGET_KEYS = ["gt_bboxes", "gt_labels"]
 **诊断结果**：
 ```
 输入键: "inputs" (图像), "points" (点云)
-需要处理的字段: ["lidar2img", "map_targets"]
+需要处理的字段: ["lidar2img", "timestamp"]
 ```
 
 **配置**：
 ```python
 DEVICE_KEY = "inputs"  # 或 "points"
-TARGET_KEYS = ["lidar2img", "map_targets"]
+TARGET_KEYS = ["lidar2img", "timestamp"]
 ```
 
 ### 场景 3: 纯点云模型
@@ -323,13 +367,13 @@ TARGET_KEYS = ["lidar2img", "map_targets"]
 **诊断结果**：
 ```
 输入键: "points"
-需要处理的字段: ["gt_bboxes_3d"]
+需要处理的字段: ["anno_boxes_3d"]
 ```
 
 **配置**：
 ```python
 DEVICE_KEY = "points"
-TARGET_KEYS = ["gt_bboxes_3d"]
+TARGET_KEYS = ["anno_boxes_3d"]
 ```
 
 ---
@@ -350,12 +394,15 @@ device = data_[device_key].device
 ### 2. 不要硬编码字段
 
 ```python
-# ❌ 错误：硬编码
-map_targets = meta.metainfo['map_targets']
+# ❌ 错误：硬编码字段名 + 假定载体必为 metainfo
+value = meta.metainfo['<从别的仓库照抄的字段名>']
 
-# ✅ 正确：配置化
+# ✅ 正确：配置化 + 两种载体形态统一取字段
+fields = getattr(meta, 'metainfo', None)      # mmengine BaseDataElement
+if not isinstance(fields, dict):
+    fields = meta if isinstance(meta, dict) else None   # 老式裸 dict
 for key in TARGET_KEYS:
-    if key in meta.metainfo:
+    if fields is not None and key in fields:
         # 处理该字段
 ```
 
@@ -374,7 +421,7 @@ def debug_data_flow(data_batch):
 # ✅ 必须：允许用户配置
 CONFIG = {
     'device_key': 'inputs',  # 用户根据诊断结果配置
-    'target_keys': ['map_targets', 'lidar2img'],
+    'target_keys': ['lidar2img', 'timestamp'],  # 以诊断结果为准，此处仅为形态示例
 }
 ```
 
@@ -407,9 +454,3 @@ CONFIG = {
 - ✅ 只需要配置键名和字段
 - ✅ 快速实施，减少错误
 
----
-
-**文档版本**: v2.0  
-**最后更新**: 2026-09-21  
-**改进**: 从业务特定升级为通用框架  
-**状态**: ✅ 已验证可适配多种业务场景

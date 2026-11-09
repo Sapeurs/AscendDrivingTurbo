@@ -7,13 +7,13 @@ description: |
   面向 CV 大模型训练（mmengine/MMDetection3D 体系，昇腾 NPU / NVIDIA GPU 环境）的性能诊断 Skill。
   独立的基础 Skill，可在任何训练工程中注入 DEBUG 日志并分析性能瓶颈，无需依赖其他 Skill。
 
-  **核心理念 — 三层日志体系（v3.0 全面 hook/monkey-patch，零侵入）**:
+  **核心理念 — 三层日志体系（全面 hook/monkey-patch，零侵入）**:
     - L1 框架层：monkey-patch PyTorch/mmengine 框架代码，零业务侵入
     - L2 业务层：monkey-patch Dataset/Compose，追踪 pipeline 耗时
     - L3 Head 层：register_forward_hook，定位各 head 训练耗时
     - 三层独立可控，通过 DEBUG_LOG_LEVEL 配置选择 L1/L2/L3
 
-  **v3.0 关键改进**:
+  **核心特性**:
     - 零侵入: 原代码 0 修改，仅需 import inject_debug_hooks.py
     - 注入优先级: register_forward_hook > monkey-patch > 侵入式修改
     - 统一入口: inject_debug_hooks.py 按级别自动注入
@@ -97,9 +97,6 @@ triggers:
   - performance debugging
   - three-layer logging
   - head timing
-version: "3.0.0"
-author: "Performance Engineering Team"
-last_updated: "2026-09-21"
 compatibility:
   frameworks:
     - mmengine >= 0.7.0
@@ -119,8 +116,7 @@ supported_agents:
 
 # 训练性能定界定位日志框架 — 操作手册
 
-> **Skill 版本**: 3.0.0
-> **适用场景**: CV 大模型（BEV 感知、3D 目标检测、车道线检测等多任务训练）
+> **适用场景**: CV 大模型（BEV、3D 目标检测、车道线检测等多任务训练）
 > **核心能力**: 三层日志注入 → 远程训练执行 → 性能瓶颈分析 → 代码优化迭代
 
 > **定位**: **独立的基础 Skill**。可在任何 mmengine/PyTorch 训练工程中直接注入 DEBUG 日志、
@@ -131,7 +127,7 @@ supported_agents:
 > - **L2 业务层**: monkey-patch Dataset/Compose，追踪 pipeline 各 transform 耗时
 > - **L3 Head 层**: register_forward_hook，定位各 head 训练耗时
 >
-> **v3.0 核心改进 — 全面 hook/monkey-patch 注入**:
+> **核心设计 — 全面 hook/monkey-patch 注入**:
 > - **零侵入**: 原代码 **0 修改**，仅需在入口 import `inject_debug_hooks.py`
 > - **注入优先级**: `register_forward_hook > monkey-patch > 侵入式修改`
 > - **统一入口**: `inject_debug_hooks.py` 按 DEBUG_LOG_LEVEL 分级注入
@@ -145,7 +141,6 @@ supported_agents:
 > 将汇总为端到端的「训练调优」Skill，一键完成日志注入 → 绑核优化 → 效果对比全流程。
 
 ---
-
 
 ## 多 Agent 兼容
 
@@ -300,7 +295,7 @@ supported_agents:
 ### 1.2 日志分级体系（L1 框架层 / L2 业务层 / L3 Head 层）
 
 > **默认级别**: L2（全覆盖）。用户可在部署时选择 L1、L2 或 L3。
-> **v3.0 改进**: 所有层级均通过 hook 或 monkey-patch 注入，零代码侵入。
+> **注入方式**: 所有层级均通过 hook 或 monkey-patch 注入，零代码侵入。
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -326,8 +321,8 @@ supported_agents:
 │  L3 Head 层日志（模型 head 计时，register_forward_hook，完全非侵入）      │
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
 │  │ ⑨ Head计时      [HEAD TIMING] [HEAD HOOK]                        │   │
-│  │   - 各 head forward 耗时 (perception_head, pnp_model, ...)         │   │
-│  │   - 各 head 子模块耗时 (mapformer, centerline_topo, ...)           │   │
+│  │   - 各 head forward 耗时 (det_head, plan_model, ...)         │   │
+│  │   - 各 head 子模块耗时 (map, lane_topo, ...)           │   │
 │  └─────────────────────────────────────────────────────────────────────┘   │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -370,7 +365,7 @@ inject_debug_hooks.inject_all(level="L2")
 | Worker | `_worker_loop` | `[WORKER DIAG]` `[WORKER SUMMARY]` | monkey-patch `_worker_loop` 函数 | `templates/fetch_worker_debug.py` | 低（⚠️ NPU 需检测覆盖） |
 | Fetcher | `_MapDatasetFetcher.fetch` | `[FETCH BATCH]` `[FETCH SAMPLE SLOW]` | monkey-patch `fetch` 方法 | 同上 | 低（⚠️ NPU 需检测覆盖） |
 
-> **覆盖风险说明（v3.0 改进）**: v3.0 通过 monkey-patch 方式注入，大部分不再受 cp 覆盖影响。
+> **覆盖风险说明**: 通过 monkey-patch 方式注入，大部分不再受 cp 覆盖影响。
 > ⚠️ Worker/Fetcher 的 monkey-patch 需要确保在 cp 覆盖之后、DataLoader 创建之前执行。
 > 调用 `fetch_worker_debug.check_npu_override()` 检测覆盖关系。
 
@@ -399,29 +394,29 @@ inject_debug_hooks.inject_all(level="L2")
   ├─ data_preprocessor
   ├─ self(**data)  ← forward
   │  ├─ backbone (shared)
-  │  ├─ perception_head
-  │  │  ├─ mapformer_head
-  │  │  ├─ centerline_topo_head
-  │  │  ├─ ego_trajectory_head
-  │  │  └─ drive_boundary_head
-  │  └─ pnp_model
-  │     ├─ pnp_pre_selector_head
-  │     ├─ pnp_ego_trajectory_head
-  │     └─ pnp_ego_trajectory_rl_head
+  │  ├─ det_head
+  │  │  ├─ map_head
+  │  │  ├─ lane_head
+  │  │  ├─ traj_head
+  │  │  └─ boundary_head
+  │  └─ plan_model
+  │     ├─ plan_pre_selector_head
+  │     ├─ plan_traj_head
+  │     └─ plan_traj_rl_head
   ├─ parse_losses
   └─ update_params (backward)
 
 L3 能定界:
-  ✅ 各 head forward 耗时 → [HEAD HOOK] perception_head=1.2s pnp_model=0.5s
-  ✅ 各 head 子模块耗时 → [HEAD HOOK] mapformer=0.4s centerline=0.3s ...
+  ✅ 各 head forward 耗时 → [HEAD HOOK] det_head=1.2s plan_model=0.5s
+  ✅ 各 head 子模块耗时 → [HEAD HOOK] map=0.4s lane=0.3s ...
   ✅ 定位训练计算慢 → 哪个 head 最慢
 ```
 
-**Head 计时方案（v3.0: 统一使用 register_forward_hook）**:
+**Head 计时方案（统一使用 register_forward_hook）**:
 
 | 方案 | 侵入性 | 粒度 | 适用场景 | 复杂度 |
 |------|--------|------|----------|--------|
-| **register_forward_hook**（v3.0 唯一方案） | 最低（完全非侵入） | Module 级 | forward 耗时（不含 loss） | 低 |
+| **register_forward_hook**（唯一方案） | 最低（完全非侵入） | Module 级 | forward 耗时（不含 loss） | 低 |
 
 **使用方式**:
 ```python
@@ -436,8 +431,8 @@ timings, hooks = inject_head_hooks(model)
 # 方式 3: 指定 head 配置
 from head_timing_debug import patch_head_timing
 head_configs = {
-    'perception_head': 'perception_head',
-    'pnp_model': 'pnp_model',
+    'det_head': 'det_head',
+    'plan_model': 'plan_model',
 }
 timings, hooks = patch_head_timing(model, head_configs)
 ```
@@ -483,8 +478,8 @@ L2 在 L1 基础上额外定界（业务代码层）:
   ✅ 数据复杂度 → [WORKER DATA INFO] 样本特征描述
 
 L3 在 L1+L2 基础上额外定界（Head 计时层）:
-  ✅ 各 head forward 耗时 → [HEAD TIMING] perception_head=1.2s pnp_model=0.5s
-  ✅ 各 head 子模块耗时 → [HEAD HOOK] mapformer=0.4s centerline=0.3s ...
+  ✅ 各 head forward 耗时 → [HEAD TIMING] det_head=1.2s plan_model=0.5s
+  ✅ 各 head 子模块耗时 → [HEAD HOOK] map=0.4s lane=0.3s ...
   ✅ 定位训练计算慢 → 哪个 head 最慢
 ```
 
@@ -551,12 +546,12 @@ if _rank == 0 and _do_log:
 | 训练框架 | ✅ | mmengine / 自定义 / 其他 |
 | 训练机型 | ✅ | 560T / 752T / 910B / A100 / H100 |
 | 代码仓库路径 | ✅ | 远程服务器上的代码根目录 |
-| 启动脚本路径 | ✅ | 如 `tools/dist_train.sh` |
+| 启动脚本路径 | ✅ | 如 `tools/train.sh` |
 | 配置文件路径 | ✅ | 如 `configs/xxx.py` |
-| 框架文件覆盖目录 | ⚠️ | 如 `npu_plugin/bind_core_opt/`（NPU 环境常覆盖 worker.py/fetch.py/syncbatchnorm.py 等） |
+| 框架文件覆盖目录 | ⚠️ | 如 `npu_plugin/core_binding/`（NPU 环境常覆盖 worker.py/fetch.py/syncbatchnorm.py 等） |
 | 自定义训练循环文件 | ⚠️ | 如 `train_loop.py`（自定义 Loop 时需指定，标准 mmengine 可自动定位） |
 | 核心训练循环文件 | ⚠️ | 如 `train_loop.py`，框架为 mmengine 时可自动定位 |
-| 核心模型定义文件 | ⚠️ | 如 `perception_onemodel.py` |
+| 核心模型定义文件 | ⚠️ | 如 `multitask_model.py` |
 | Dataset 类定义文件 | ⚠️ | 如 `main_dataset.py` |
 | Worker 修改文件 | ⚠️ | 如 NPU 环境下的 `worker.py` `fetch.py`（需确认是否在覆盖目录中） |
 | 日志输出路径 | ✅ | 训练日志输出的目录 |
@@ -609,20 +604,20 @@ if _rank == 0 and _do_log:
 
     ② 搜索工程中的框架覆盖目录:
        find . -name "worker.py" -path "*/bind_core*" -o -name "fetch.py" -path "*/npu_plugin*"
-       常见目录: npu_plugin/bind_core_opt/, custom_npu_plugin/
+       常见目录: npu_plugin/core_binding/, custom_npu_plugin/
 
     ③ 记录覆盖映射关系:
        框架文件                          ← 业务覆盖文件
-       torch/utils/data/_utils/worker.py ← npu_plugin/bind_core_opt/worker.py
-       torch/utils/data/_utils/fetch.py  ← npu_plugin/bind_core_opt/fetch.py
-       torch/utils/data/_utils/pin_memory.py ← npu_plugin/bind_core_opt/pin_memory.py
-       torch/nn/modules/batchnorm.py     ← npu_plugin/bind_core_opt/batchnorm.py
-       torch_npu/utils/syncbatchnorm.py  ← npu_plugin/bind_core_opt/syncbatchnorm.py
+       torch/utils/data/_utils/worker.py ← npu_plugin/core_binding/worker.py
+       torch/utils/data/_utils/fetch.py  ← npu_plugin/core_binding/fetch.py
+       torch/utils/data/_utils/pin_memory.py ← npu_plugin/core_binding/pin_memory.py
+       torch/nn/modules/batchnorm.py     ← npu_plugin/core_binding/batchnorm.py
+       torch_npu/utils/syncbatchnorm.py  ← npu_plugin/core_binding/syncbatchnorm.py
        torch/distributed/elastic/agent/server/local_elastic_agent.py
-                                         ← npu_plugin/bind_core_opt/local_elastic_agent.py
+                                         ← npu_plugin/core_binding/local_elastic_agent.py
 
   覆盖检测结果用途:
-    → v3.0: 通过 monkey-patch 方式注入，不再受 cp 覆盖影响
+    → 通过 monkey-patch 方式注入，不再受 cp 覆盖影响
     → 但仍需确保 inject_all() 在 cp 覆盖之后执行
     → 调用 fetch_worker_debug.check_npu_override() 检测覆盖关系
     → 例: Worker/Fetcher 日志 → monkey-patch 在 cp 之后自动生效
@@ -651,7 +646,7 @@ if _rank == 0 and _do_log:
        - 找到 epoch 循环内部 → 插入 [PREFETCH HEALTH]、[QUEUE_DEPTH]
        - 找到 SyncBatchNorm 使用 → 插入 _register_sbn_hooks()
 
-  自定义 Loop 日志注入方式（v3.0 — monkey-patch，零侵入）:
+  自定义 Loop 日志注入方式（monkey-patch，零侵入）:
     → monkey-patch 自定义 Loop 类的 run_epoch/run_iter 方法
     → 通过 _detect_loop_class() 自动探测自定义 Loop
     → 也可手动指定: patch_train_loop(CustomTrainLoop)
@@ -674,12 +669,12 @@ if _rank == 0 and _do_log:
 
 ### 2.3 注入执行流程
 
-> **v3.0 核心改进**: 所有日志注入通过 `inject_debug_hooks.py` 统一入口完成，
+> **核心设计**: 所有日志注入通过 `inject_debug_hooks.py` 统一入口完成，
 > **无需修改任何用户代码**。仅需在训练启动时 import 注入脚本。
 
 ```
 ═══════════════════════════════════════════════════════════
- v3.0 统一注入流程（零侵入）
+统一注入流程（零侵入）
 ═══════════════════════════════════════════════════════════
 
 1. 将模板文件复制到工程目录（或添加到 Python path）
@@ -814,7 +809,7 @@ source activate xxx  # 或 conda activate xxx
 cd /path/to/project
 
 # 步骤 4: 启动训练（后台运行，日志输出到指定路径）
-nohup bash tools/dist_train.sh configs/xxx.py 8 \
+nohup bash tools/train.sh configs/xxx.py 8 \
     --work-dir /path/to/workdir > /path/to/workdir/train.log 2>&1 &
 
 # 步骤 5: 监控训练进度
@@ -841,22 +836,22 @@ scp -r user@host:/path/to/workdir/logs/ ./local_path/logs/
 
 ### 3.4 健壮进程清理流程（⚠️ 强制执行）
 
-> **背景**: 分布式训练 `dist_train.sh 8` 会启动 1 个父 shell + 8 个 Python worker + 可能的 HCCL 通信进程。
-> 简单的 `kill $(pgrep -f dist_train)` 只杀父进程，worker 变成孤儿进程继续持有端口，
+> **背景**: 分布式训练 `train.sh 8` 会启动 1 个父 shell + 8 个 Python worker + 可能的 HCCL 通信进程。
+> 简单的 `kill $(pgrep -f train)` 只杀父进程，worker 变成孤儿进程继续持有端口，
 > 导致下一次训练启动时报 `port 29501 already in use`。
 
 #### 3.4.1 为什么简单 kill 会失败
 
 ```
-dist_train.sh 8
-  ├─ bash dist_train.sh (父进程, PID 12345)
+train.sh 8
+  ├─ bash train.sh (父进程, PID 12345)
   ├─ python train.py --rank 0 (worker 0, PID 12346) ← 持有 GPU 0 + 端口
   ├─ python train.py --rank 1 (worker 1, PID 12347) ← 持有 GPU 1 + 端口
   ├─ ...
   └─ python train.py --rank 7 (worker 7, PID 12353) ← 持有 GPU 7 + 端口
 
 ❌ kill 12345 → 父进程死亡，worker 0-7 变成孤儿进程，端口仍被占用
-❌ kill $(pgrep -f dist_train) → 可能只匹配父进程，worker 未清理
+❌ kill $(pgrep -f train) → 可能只匹配父进程，worker 未清理
 ❌ kill -SIGINT 12345 → PyTorch 捕获信号执行 graceful shutdown（10-30s），期间端口仍占用
 ```
 
@@ -869,7 +864,7 @@ dist_train.sh 8
 
 # 步骤 1: 杀死所有相关进程（SIGKILL，立即杀死，不给 graceful shutdown 机会）
 # 使用 -9 (SIGKILL) 而非默认 -15 (SIGTERM)，因为 PyTorch 会捕获 SIGTERM 做清理
-pkill -9 -f "dist_train" 2>/dev/null
+pkill -9 -f "train" 2>/dev/null
 pkill -9 -f "torchrun" 2>/dev/null
 pkill -9 -f "python.*train" 2>/dev/null
 
@@ -877,10 +872,10 @@ pkill -9 -f "python.*train" 2>/dev/null
 sleep 5
 
 # 步骤 3: 验证进程已死亡，如有残留再次强杀
-REMAINING=$(pgrep -f "dist_train|torchrun|python.*train" 2>/dev/null | wc -l)
+REMAINING=$(pgrep -f "train|torchrun|python.*train" 2>/dev/null | wc -l)
 if [ "$REMAINING" -gt 0 ]; then
     echo "⚠️ 警告: 仍有 $REMAINING 个进程存活，强制杀死..."
-    pgrep -f "dist_train|torchrun|python.*train" | xargs kill -9 2>/dev/null
+    pgrep -f "train|torchrun|python.*train" | xargs kill -9 2>/dev/null
     sleep 3
 fi
 
@@ -928,16 +923,16 @@ echo "✅ 进程清理完成，可以启动下一次训练"
 # ═══════════════════════════════════════════════════════════
 
 # 步骤 1: 远程杀死所有相关进程
-ssh {user}@{host} 'pkill -9 -f "dist_train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
+ssh {user}@{host} 'pkill -9 -f "train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
 
 # 步骤 2: 等待
 sleep 5
 
 # 步骤 3: 远程验证进程已死亡
-REMAINING=$(ssh {user}@{host} 'pgrep -f "dist_train|torchrun|python.*train" 2>/dev/null | wc -l')
+REMAINING=$(ssh {user}@{host} 'pgrep -f "train|torchrun|python.*train" 2>/dev/null | wc -l')
 if [ "$REMAINING" -gt 0 ]; then
     echo "⚠️ 警告: 远程仍有 $REMAINING 个进程存活"
-    ssh {user}@{host} 'pgrep -f "dist_train|torchrun|python.*train" | xargs kill -9 2>/dev/null'
+    ssh {user}@{host} 'pgrep -f "train|torchrun|python.*train" | xargs kill -9 2>/dev/null'
     sleep 3
 fi
 
@@ -976,11 +971,11 @@ while true; do
     if [ "$STEPS" -ge "$TARGET_STEPS" ]; then
         echo "=== 达到目标步数，执行健壮清理 ==="
         # 调用健壮清理流程（见 §3.4.3）
-        ssh {user}@{host} 'pkill -9 -f "dist_train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
+        ssh {user}@{host} 'pkill -9 -f "train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
         sleep 5
         # 验证
-        REMAINING=$(ssh {user}@{host} 'pgrep -f "dist_train|torchrun" 2>/dev/null | wc -l')
-        [ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "dist_train|torchrun" | xargs kill -9 2>/dev/null'
+        REMAINING=$(ssh {user}@{host} 'pgrep -f "train|torchrun" 2>/dev/null | wc -l')
+        [ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "train|torchrun" | xargs kill -9 2>/dev/null'
         # 等待端口释放
         for i in $(seq 1 10); do
             PORT_STATUS=$(ssh {user}@{host} "ss -tlnp 2>/dev/null | grep ':29501 ' || echo 'FREE'")
@@ -991,7 +986,7 @@ while true; do
     fi
 
     # 检查进程是否还活着
-    PROC=$(ssh {user}@{host} 'pgrep -f "dist_train" 2>/dev/null | head -1')
+    PROC=$(ssh {user}@{host} 'pgrep -f "train" 2>/dev/null | head -1')
     [ -z "$PROC" ] && echo "=== 训练进程已退出 ===" && break
 
     sleep 30
@@ -1003,7 +998,7 @@ done
 | 要点 | 错误做法 | 正确做法 |
 |------|---------|---------|
 | 信号类型 | `kill` (SIGTERM) → PyTorch 捕获做 graceful shutdown | `kill -9` (SIGKILL) → 立即杀死 |
-| 进程范围 | `kill $(pgrep -f dist_train)` → 只杀父进程 | `pkill -9 -f "dist_train\|torchrun\|python.*train"` → 杀全部 |
+| 进程范围 | `kill $(pgrep -f train)` → 只杀父进程 | `pkill -9 -f "train\|torchrun\|python.*train"` → 杀全部 |
 | 验证死亡 | `sleep 3` 后直接退出 | 检查 `pgrep` 返回值，残留则再次强杀 |
 | 端口释放 | 不检查，直接启动下一次 | `ss -tlnp \| grep :29501` 检查端口，等待释放 |
 | 超时保护 | 无 | 最多等待 30 秒，超时则强制清理占用端口的进程 |
@@ -1019,7 +1014,7 @@ done
 
 可选:
   - configs/xxx.py               # 配置文件（用于后续分析）
-  - tools/dist_train.sh          # 启动脚本（用于复现）
+  - tools/train.sh          # 启动脚本（用于复现）
   - 前 5 步的完整日志              # 用于验证 [MOD_DIAG] 输出
 ```
 
@@ -1068,7 +1063,7 @@ done
            \[EPOCH QUEUE SUMMARY\]|\[MOD_DIAG\]|\
            \[FORWARD_TASK\]|\[FORWARD_CROSS_ATTN\]|\[FORWARD_HOOK\]|\
            \[BACKWARD_SPLIT\]|\[BACKWARD_BARRIER\]|\[GRAD_NORM\]|\
-           \[SOAP_PROFILE\]|\[MARKING_LOSS_TIMER\]|\
+           \[SOAP_PROFILE\]|\
            \[CENTERLINE_PROF\]|\[FIX_INTERSECTION_PROF\]" \
            train.log > debug_logs_extracted.txt
 
@@ -1114,7 +1109,7 @@ done
     - 仍调用 Skill 07（传入同一文件 2 次）生成单日志明细 Excel
     - 或仅输出 §4.2.2/§4.2.3 的统计结果
 
-  Skill 07 路径: ${SKILL_DIR}/../07-step-data-comparison-tool/log_analysis_skill/
+  Skill 07 路径: ${SKILL_DIR}/../07-step-data-comparison-tool/
 ```
 
 ### 4.2 性能定界决策树
@@ -1439,14 +1434,14 @@ done
 **症状**:
 - `[TRAIN_STEP_PROFILE]` forward 偏高
 - `[FORWARD_HOOK]` 某子模块耗时显著（如 backbone / neck / 某 head）
-- L3: `[HEAD TIMING]` 某 head 耗时显著（如 perception_head=2.5s）
+- L3: `[HEAD TIMING]` 某 head 耗时显著（如 det_head=2.5s）
 
 **根因**: 特定子模块计算量大（如 backbone 特征提取、某 head 密集预测）
 
 **定位路径**:
 - L1: `[FORWARD_HOOK]` → 各子模块 forward 耗时 top-5 → 定位最慢模块
 - L3: `[HEAD TIMING]` → 各 head forward 耗时 → 定位最慢 head
-- L3: `[HEAD HOOK]` → 各 head 子模块耗时（如 mapformer=0.4s centerline=0.3s）
+- L3: `[HEAD HOOK]` → 各 head 子模块耗时（如 map=0.4s lane=0.3s）
 
 **优化方向**:
 - 减少输入数据复杂度（如 max_dn_gt cap）
@@ -1458,12 +1453,12 @@ done
 
 **症状**:
 - `[TRAIN_STEP_PROFILE]` forward 偏高
-- `[HEAD TIMING]` 某 head 耗时显著高于其他 head（如 perception_head=2.5s vs pnp_model=0.3s）
-- `[HEAD HOOK]` head 内部某子模块耗时突出（如 mapformer=1.8s vs centerline=0.3s）
+- `[HEAD TIMING]` 某 head 耗时显著高于其他 head（如 det_head=2.5s vs plan_model=0.3s）
+- `[HEAD HOOK]` head 内部某子模块耗时突出（如 map=1.8s vs lane=0.3s）
 
 **根因**:
-- 特定 head 计算量大（如 perception_head 包含多个子 head）
-- head 内部某子模块算法复杂（如 mapformer 的 cross-attention）
+- 特定 head 计算量大（如 det_head 包含多个子 head）
+- head 内部某子模块算法复杂（如 map 的 cross-attention）
 - head 输入数据复杂度高（如大量 bbox/lane 标注）
 
 **定位路径**:
@@ -1542,7 +1537,7 @@ done
 - 每 N 步出现一次慢步
 - `[SOAP_PROFILE]` is_precond=YES 与慢步对齐
 
-**根因**: SOAP preconditioner QR 分解（每 precondition_frequency 步触发）
+**根因**: SOAP preconditioner 分解（每 precondition_frequency 步触发）
 
 **优化方向**:
 - 增大 precondition_frequency
@@ -1625,7 +1620,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 ## 基本信息
 - 训练框架: mmengine
 - 训练机型: 560T (昇腾 NPU)
-- 代码路径: /home/user/model_factory/
+- 代码路径: /home/user/your_project/
 
 ## SSH 连接信息
 - 地址: user@10.x.x.x
@@ -1633,19 +1628,19 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 - 认证: 密码 xxxxxx
 
 ## 启动信息
-- 启动脚本: tools/dist_train.sh
+- 启动脚本: tools/train.sh
 - 配置文件: configs/task/model/model.py
-- 启动命令: bash tools/dist_train.sh configs/task/model/model.py 8
-- 日志输出路径: /home/user/model_factory/workdir/output/
+- 启动命令: bash tools/train.sh configs/task/model/model.py 8
+- 日志输出路径: /home/user/your_project/workdir/output/
 - 训练步数: 200
 
 ## 关键代码路径（如已知）
 - 训练循环: engine/loops/train_loop.py
-- 模型定义: project/models/detectors/perception_onemodel/perception_onemodel.py
+- 模型定义: <your_project>/models/detectors/multitask/multitask.py
 - Dataset: datasets/main_dataset/dataset.py
 - Model Wrapper: models/wrapper/distributed.py
-- Worker: npu_plugin/bind_core_opt/worker.py
-- Fetcher: npu_plugin/bind_core_opt/fetch.py
+- Worker: npu_plugin/core_binding/worker.py
+- Fetcher: npu_plugin/core_binding/fetch.py
 
 ## 特殊要求
 - [如有]: 重点关注 ld_data_pipeline 的性能
@@ -1675,7 +1670,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 - 输出标准分析报告（关键结论 + 分析过程 + 优化建议）
 ```
 
-### 模板 C：仅注入日志（Phase 1-2，v3.0 零侵入方式）
+### 模板 C：仅注入日志（Phase 1-2，零侵入方式）
 
 ```
 请帮我在新的训练工程中注入 DEBUG 日志：
@@ -1692,7 +1687,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 - 覆盖训练循环、DataLoader、Worker、Pipeline 四个层级
 - 使用零侵入方式（hook/monkey-patch），不修改任何原代码
 
-## 注入方式（v3.0）
+## 注入方式
 1. 将 templates/ 下的 6 个文件复制到工程目录
 2. 在训练启动脚本中添加:
    import inject_debug_hooks
@@ -1747,7 +1742,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 | 分析报告模板 | `templates/analysis_report_template.py` | ✅ 已有 | Phase 4 生成分析报告时 |
 | DEBUG 日志解析脚本 | `scripts/parse_debug_log.py` | ✅ 已有 | Phase 4 解析 DEBUG 标签时 |
 | 案例集索引 | `reference/case_studies_index.md` | ✅ 已有 | Phase 4 匹配历史案例时 |
-| **Skill 07** | `skill/07-step-data-comparison-tool/log_analysis_skill/` | ✅ 已有 | Phase 4 生成 Step 对比 Excel 时 |
+| **Skill 07** | `skill/07-step-data-comparison-tool/` | ✅ 已有 | Phase 4 生成 Step 对比 Excel 时 |
 | **Skill 01** | `skill/01-cpu-core-binding/` | ✅ 已有 | 绑核优化场景 |
 
 ### 历史文档参考

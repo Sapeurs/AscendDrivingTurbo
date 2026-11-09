@@ -26,11 +26,11 @@
 CODE_PATH="${CODE_PATH:-/path/to/your/project}"
 
 # 训练启动命令（不含 nohup）
-# 示例: bash ./tools/dist_train.sh ./configs/model.py ../work_dirs/ --omn_load_cfg
-TRAIN_CMD="${TRAIN_CMD:-bash ./tools/dist_train.sh ./configs/model.py 8}"
+# 示例: bash ./tools/train.sh ./configs/model.py ../work_dirs/ --omn_load_cfg
+TRAIN_CMD="${TRAIN_CMD:-bash ./tools/train.sh ./configs/model.py 8}"
 
 # 绑核文件目录（业务代码中存放 worker.py 和 local_elastic_agent.py 的目录）
-BIND_CORE_DIR="${BIND_CORE_DIR:-$CODE_PATH/npu_plugin/bind_core_opt}"
+BIND_CORE_DIR="${BIND_CORE_DIR:-$CODE_PATH/npu_plugin/core_binding}"
 
 # 报告输出目录
 REPORT_DIR="${REPORT_DIR:-$CODE_PATH/binding_optimization_report}"

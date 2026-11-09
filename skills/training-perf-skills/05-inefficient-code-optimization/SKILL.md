@@ -13,7 +13,6 @@ description: >
 
   当用户提出"低效代码排查"、"代码优化"、"性能反模式"、"NPU 代码适配"、
   "inefficient-code-optimize"时，使用当前 skill。
-version: 2.1.0
 keywords:
   - 低效代码
   - 代码优化
@@ -41,7 +40,6 @@ triggers:
   - NPU code adaptation
   - code-level optimization
 metadata:
-  author: user
   category: optimization
   depends_on:
     - skill-07  # step 数据对比
@@ -172,7 +170,7 @@ supported_agents:
 
 | 能力 | 说明 |
 |------|------|
-| ✅ 代码扫描 | 基于 44 个案例的排查清单，扫描代码中的性能反模式 |
+| ✅ 代码扫描 | 基于 62 个案例的排查清单，扫描代码中的性能反模式 |
 | ✅ 排查报告 | 生成 Top 低效代码列表、优化方案、优先级排序 |
 | ✅ 代码修改 | 按优化方案修改源代码 |
 | ✅ 远程训练 | 通过 SSH 在 NPU 环境执行训练，支持中途终止 |
@@ -242,13 +240,13 @@ Skill 03「显存优化」和 Skill 04「通信优化」(独立)
 ├─────────────────────────────────────────────────────────┤
 │ L3 资源层 (Resource Layer)                              │
 │ ────────────────────────────                            │
-│ reference/npu-inefficient-code-cases.md  ← 44 个案例的详细文档    │
-│ scripts/remote_train.py       ← SSH 远程训练脚本 [TODO] │
-│ scripts/parse_log.py          ← 日志解析脚本   [TODO]   │
-│ scripts/generate_report.py    ← 报告生成脚本   [TODO]   │
-│ templates/scan_report_template.md      ← 排查报告模板 [TODO] │
-│ templates/verification_report_template.md ← 验证报告模板 [TODO] │
-│ verification_plan.md          ← 验证方案文档   [TODO]   │
+│ reference/npu-inefficient-code-cases.md  ← 62 个案例的详细文档    │
+│ scripts/remote_train.py       ← SSH 远程训练脚本        │
+│ scripts/parse_log.py          ← 日志解析脚本            │
+│ scripts/generate_report.py    ← 报告生成脚本            │
+│ templates/scan_report_template.md      ← 排查报告模板   │
+│ templates/verification_report_template.md ← 验证报告模板 │
+│ verification_plan.md（Phase 3 生成产物） ← 验证方案文档  │
 │ 用途: 执行具体任务时按需加载                             │
 │ 加载时机: 仅在需要时加载，避免占用上下文窗口             │
 └─────────────────────────────────────────────────────────┘
@@ -262,7 +260,7 @@ Skill 03「显存优化」和 Skill 04「通信优化」(独立)
 
 | 参数 | 说明 | 示例 |
 |------|------|------|
-| `code_path` | 待排查的源代码目录（本地或远程） | `/home/user/model_factory/` |
+| `code_path` | 待排查的源代码目录（本地或远程） | `/home/user/your_project/` |
 | `ssh_info` | SSH 连接信息（远程训练时必须） | `train-user@10.0.0.100:30693` + pem 文件 |
 
 ### 3.2 可选参数
@@ -335,7 +333,7 @@ ssh ... "python -c 'import torch_npu; print(torch_npu.__version__)'"
 
 按案例集的 7 大类 + P0/P1/P2 优先级逐条扫描。
 
-> **实战参考**：OneModel 感知模型在昇腾 910B 上的优化案例证明，以下三类问题
+> **实战参考**：某多任务模型在昇腾 910B 上的优化案例证明，以下三类问题
 > 是最常见的代码级性能瓶颈，合计将单机 step 从 4.89s 降至 4.49s（↓8.1%）。
 > 扫描时应优先关注这三类。
 
@@ -397,7 +395,7 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 
 #### 2.2 实战高频三案例速查
 
-以下是经过 OneModel 感知模型实际验证的三大高频案例，扫描命中时应优先排查：
+以下是经过某多任务模型实际验证的三大高频案例，扫描命中时应优先排查：
 
 | # | 反模式 | 特征代码 | 根因 | 修复方案 | 实测收益 |
 |---|--------|---------|------|---------|---------|
@@ -432,7 +430,7 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 - **问题**: [问题描述]
 - **根因分析**: [NPU 上的具体瓶颈机制]
 - **修复方案**: [具体代码修改]
-- **预估收益**: X%（参考实测：OneModel 同类问题修复后 ↓8.1%）
+- **预估收益**: X%（参考实测：某多任务模型同类问题修复后 ↓8.1%）
 - **修复成本**: 低/中/高
 
 ### Top 2: ...
@@ -466,9 +464,9 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 
 📍 环境信息
   SSH:     train-user@10.0.0.100:30693
-  代码:    /home/train-user/model_factory/
+  代码:    /home/train-user/your_project/
   NPU:     910B × 8
-  训练命令: bash tools/dist_train.sh ...
+  训练命令: bash tools/train.sh ...
 
 📊 排查结果概要
   P0 案例: 5 个（预估总收益 20-30%）
@@ -548,8 +546,8 @@ python ${SKILL_DIR}/scripts/remote_train.py \
   --ssh-port 30693 \
   --ssh-user train-user \
   --ssh-key /path/to/pem \
-  --train-cmd "bash tools/dist_train.sh configs/... 8" \
-  --work-dir /home/train-user/model_factory/ \
+  --train-cmd "bash tools/train.sh configs/... 8" \
+  --work-dir /home/train-user/your_project/ \
   --log-dir /home/train-user/logs/ \
   --target-steps 200 \
   --local-log-dir ./logs/ \
@@ -563,7 +561,7 @@ python ${SKILL_DIR}/scripts/remote_train.py \
 4. SCP 取回日志到本地
 5. 超时保护（默认 2 小时）
 
-**监控输出**（以 OneModel 实战基线 4.89s 为例）：
+**监控输出**（以某多任务模型实战基线 4.89s 为例）：
 ```
 [INFO] 启动训练... PID=12345
 [INFO] Step 1/200, time=8.52s (预热中)
@@ -615,7 +613,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py \
 | 2. 组合修复 | 同时修复 Top 3~5 案例 | 验证叠加收益 |
 | 3. 最优确认 | 回退收益低的修复，保留收益高的 | 确定最终方案 |
 
-> **实战参考**：OneModel 的验证过程展示了典型方案对比模式：
+> **实战参考**：某多任务模型的验证过程展示了典型方案对比模式：
 > - 方案 R1（去设备往返）：`rots.matmul(torch.inverse(intrins.cpu()).cuda())` → `rots.matmul(torch.inverse(intrins))`
 >   - 实测收益：1 机 4.89s → 4.49s（↓8.1%），8 机 5.81s → 5.32s（↓8.4%）
 > - 方案 R2（批量 to_device）：三重循环逐个搬运 → 合并为批量操作
@@ -644,7 +642,7 @@ python ${SKILL_DIR}/scripts/generate_report.py \
   --output ./reports/低效代码优化汇总报告.md
 ```
 
-**汇总报告内容**（以 OneModel 实战数据为例）：
+**汇总报告内容**（以某多任务模型实战数据为例）：
 
 ```markdown
 # 低效代码优化 — 汇总报告
@@ -665,7 +663,7 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 | R3 | defaultdict 替代 np.where | 4.40s | ↓0.5% | — | ✅ 保留 |
 | 组合 | R1+R2+R3 | 4.49s | ↓8.1% | — | ★ 最优 |
 
-> 注：以上为 OneModel 实战数据示例，8 机场景：5.81s → 5.32s（↓8.4%）
+> 注：以上为某多任务模型实战数据示例，8 机场景：5.81s → 5.32s（↓8.4%）
 
 ## 单机 vs 多机对比
 
@@ -688,7 +686,7 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 - 建议: ✅ 强烈建议实施（收益 > 5%）
 
 ## 是否有必要修改？
-- 收益 > 5%: ✅ 建议修改（OneModel 实测 8.1%，远超阈值）
+- 收益 > 5%: ✅ 建议修改（某多任务模型实测 8.1%，远超阈值）
 - 收益 2-5%: ⚠️ 根据项目时间安排决定
 - 收益 < 2%: ❌ 暂不建议修改
 
@@ -731,14 +729,14 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 
 ```bash
 # ❌ 错误做法：只杀父进程，worker 未清理
-ssh ... "kill \$(ps aux | grep 'dist_train' | grep -v grep | awk '{print \$2}')"
+ssh ... "kill \$(ps aux | grep 'train' | grep -v grep | awk '{print \$2}')"
 
 # ✅ 正确做法：健壮清理流程（杀全部 + 验证 + 等待端口释放）
-ssh {user}@{host} 'pkill -9 -f "dist_train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
+ssh {user}@{host} 'pkill -9 -f "train" 2>/dev/null; pkill -9 -f "torchrun" 2>/dev/null; pkill -9 -f "python.*train" 2>/dev/null'
 sleep 5
 # 验证进程已死亡
-REMAINING=$(ssh {user}@{host} 'pgrep -f "dist_train|torchrun" 2>/dev/null | wc -l')
-[ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "dist_train|torchrun" | xargs kill -9 2>/dev/null'
+REMAINING=$(ssh {user}@{host} 'pgrep -f "train|torchrun" 2>/dev/null | wc -l')
+[ "$REMAINING" -gt 0 ] && ssh {user}@{host} 'pgrep -f "train|torchrun" | xargs kill -9 2>/dev/null'
 # 等待端口释放
 for i in $(seq 1 10); do
     PORT_STATUS=$(ssh {user}@{host} "ss -tlnp 2>/dev/null | grep ':29501 ' || echo 'FREE'")
@@ -807,7 +805,7 @@ Agent 立即执行远程 kill 命令。
 | 报告生成脚本 | `scripts/generate_report.py` | ✅ 已有 | Phase 5 生成报告时 |
 | 排查报告模板 | `templates/scan_report_template.md` | ✅ 已有 | Phase 2 生成报告时 |
 | 验证报告模板 | `templates/verification_report_template.md` | ✅ 已有 | Phase 5 生成报告时 |
-| 验证方案文档 | `verification_plan.md` | ✅ 已有 | Phase 3 用户确认时 |
+| 验证方案文档 | `workdir/reports/verification_plan.md` | Phase 3 生成产物 | Phase 3 用户确认时 |
 | 实战案例参考 | 本文件「附录 A」 | ✅ 已有 | Phase 2 扫描 + Phase 4 验证时，作为实测收益参照 |
 
 ---
@@ -826,10 +824,10 @@ Agent 立即执行远程 kill 命令。
 
 ## 十、示例交互
 
-### 示例 1：完整流程（OneModel 实战）
+### 示例 1：完整流程（某多任务模型实战）
 
 ```
-用户: 帮我排查一下 OneModel 感知模型的代码优化空间
+用户: 帮我排查一下某多任务模型的代码优化空间
 
 Agent:
 1. [Phase 1] 收集信息... SSH 连接... NPU 910B × 8 检测 OK
@@ -885,16 +883,16 @@ Agent:
 
 ---
 
-## 附录 A：实战案例参考 — OneModel 感知大模型 NPU 代码适配优化
+## 附录 A：实战案例参考 — 某多任务大模型 NPU 代码适配优化
 
-> 本附录记录 OneModel 感知大模型在昇腾 910B 平台上的完整代码优化过程，
+> 本附录记录某多任务大模型在昇腾 910B 平台上的完整代码优化过程，
 > 作为本 Skill 工作流的实战参照。所有数据均为实测值。
 
 ### A.1 背景
 
 | 项目 | 说明 |
 |------|------|
-| 模型 | OneModel 感知大模型（BEV 3D 检测 + Map） |
+| 模型 | 某多任务大模型（BEV 3D 检测 + Map） |
 | 平台 | 昇腾 910B × 8（单机）/ × 64（8 机） |
 | 框架 | mmengine + mmdeploy |
 | 基线耗时 | 1 机 4.89s/step，8 机 5.81s/step |
@@ -929,7 +927,7 @@ combine = rots.matmul(torch.inverse(intrins))
 |------|------|------|
 | case1（原始） | `rots.matmul(torch.inverse(intrins.cpu()).cuda())` | CPU 计算 + 两次设备往返，效率最低 |
 | **case2（采用）** | `rots.matmul(torch.inverse(intrins))` | 去掉设备往返，直接在 NPU 执行 ✅ |
-| case3 | `rots.matmul(mx_driving.npu_inverse_matrix(intrins))` | NPU 专用算子，精度 OK 但 shape 不兼容 |
+| case3 | `rots.matmul(custom_ops.npu_inverse_matrix(intrins))` | NPU 专用算子，精度 OK 但 shape 不兼容 |
 
 #### 问题 2：碎片化 H2D 拷贝导致 PCIe 拥堵（嵌套循环 to_device）
 

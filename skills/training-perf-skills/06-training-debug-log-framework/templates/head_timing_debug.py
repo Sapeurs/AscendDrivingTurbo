@@ -20,8 +20,8 @@
 
   4. 指定 head 配置:
      head_configs = {
-         'perception_head': 'perception_head',
-         'pnp_model': 'pnp_model',
+         'det_head': 'det_head',
+         'plan_model': 'plan_model',
      }
      timings, hooks = patch_head_timing(model, head_configs)
 
@@ -52,8 +52,8 @@ def patch_head_timing(model, head_configs=None):
         model: nn.Module, 训练模型
         head_configs: dict, {head_name: module_attr_path}
             例如: {
-                'perception_head': 'perception_head',
-                'pnp_model': 'pnp_model',
+                'det_head': 'det_head',
+                'plan_model': 'plan_model',
             }
             如果为 None，则自动探测模型中的 head 模块。
 
@@ -61,10 +61,10 @@ def patch_head_timing(model, head_configs=None):
         (timings, hooks):
             timings: dict, 存储各 head 耗时
                 {
-                    'perception_head_start': 1695000000.123,
-                    'perception_head': 1.234,
-                    'pnp_model_start': ...,
-                    'pnp_model': 0.567,
+                    'det_head_start': 1695000000.123,
+                    'det_head': 1.234,
+                    'plan_model_start': ...,
+                    'plan_model': 0.567,
                 }
             hooks: list, hook handles（用于后续移除）
 
@@ -132,8 +132,8 @@ def _auto_detect_heads(model):
     """自动探测模型中的 head 模块。
 
     探测规则:
-    1. 属性名包含 'head'（如 perception_head, det_head）
-    2. 属性名包含 'model' 且是子模型（如 pnp_model）
+    1. 属性名包含 'head'（如 det_head, map_head）
+    2. 属性名包含 'model' 且是子模型（如 plan_model）
     3. 常见的 backbone/neck 模块
 
     Returns:
@@ -160,8 +160,8 @@ def _auto_detect_heads(model):
     if not head_configs:
         common_attrs = [
             'backbone', 'neck', 'head', 'roi_head', 'bbox_head',
-            'mask_head', 'semantic_head', 'perception_head',
-            'pnp_model', 'task_head',
+            'mask_head', 'semantic_head', 'det_head',
+            'plan_model', 'task_head',
         ]
         for attr in common_attrs:
             if hasattr(model, attr):
@@ -173,7 +173,7 @@ def _auto_detect_heads(model):
 def _resolve_attr(model, attr_path):
     """解析属性路径，获取模块。
 
-    支持点分隔路径，如 'perception_head.mapformer_head'
+    支持点分隔路径，如 'det_head.map_head'
 
     Args:
         model: nn.Module
@@ -247,19 +247,19 @@ def patch_sub_head_timing(model, parent_head_name, sub_head_configs=None):
 
     Args:
         model: nn.Module, 训练模型
-        parent_head_name: str, 父 head 名称（如 'perception_head'）
+        parent_head_name: str, 父 head 名称（如 'det_head'）
         sub_head_configs: dict, {sub_name: attr_path} 或 None（自动探测）
 
     Returns:
         (timings, hooks)
 
     使用示例:
-        # 为 perception_head 内部的子模块计时
+        # 为 det_head 内部的子模块计时
         sub_configs = {
-            'mapformer_head': 'perception_head.mapformer_head',
-            'centerline_topo_head': 'perception_head.centerline_topo_head',
+            'map_head': 'det_head.map_head',
+            'lane_head': 'det_head.lane_head',
         }
-        timings, hooks = patch_sub_head_timing(model, 'perception_head', sub_configs)
+        timings, hooks = patch_sub_head_timing(model, 'det_head', sub_configs)
     """
     parent_module = _resolve_attr(model, parent_head_name)
     if parent_module is None:
@@ -310,23 +310,23 @@ def patch_sub_head_timing(model, parent_head_name, sub_head_configs=None):
 # Head 配置示例
 # ============================================================================
 
-# PNP 模型示例配置
+# 规划类模型示例配置
 HEAD_CONFIGS = {
-    'perception_head': 'perception_head',
-    'pnp_model': 'pnp_model',
+    'det_head': 'det_head',
+    'plan_model': 'plan_model',
 }
 
 SUB_HEAD_CONFIGS = {
-    'perception_head': {
-        'mapformer_head': 'perception_head.mapformer_head',
-        'centerline_topo_head': 'perception_head.centerline_topo_head',
-        'ego_trajectory_head': 'perception_head.ego_trajectory_head',
-        'drive_boundary_head': 'perception_head.drive_boundary_head',
+    'det_head': {
+        'map_head': 'det_head.map_head',
+        'lane_head': 'det_head.lane_head',
+        'traj_head': 'det_head.traj_head',
+        'boundary_head': 'det_head.boundary_head',
     },
-    'pnp_model': {
-        'pnp_pre_selector_head': 'pnp_model.pnp_pre_selector_head',
-        'pnp_ego_trajectory_head': 'pnp_model.pnp_ego_trajectory_head',
-        'pnp_ego_trajectory_rl_head': 'pnp_model.pnp_ego_trajectory_rl_head',
+    'plan_model': {
+        'plan_pre_selector_head': 'plan_model.plan_pre_selector_head',
+        'plan_traj_head': 'plan_model.plan_traj_head',
+        'plan_traj_rl_head': 'plan_model.plan_traj_rl_head',
     },
 }
 
@@ -336,14 +336,14 @@ SUB_HEAD_CONFIGS = {
 # ============================================================================
 """
 # 主 head 级别 (每 10 步或慢步)
-[HEAD HOOK] rank=0 step=100 perception_head=1.234s pnp_model=0.567s total=1.801s
+[HEAD HOOK] rank=0 step=100 det_head=1.234s plan_model=0.567s total=1.801s
 
 # 子模块级别（如启用）
-[HEAD HOOK] rank=0 step=100 perception_head.mapformer_head=0.456s perception_head.centerline_topo_head=0.234s ...
+[HEAD HOOK] rank=0 step=100 det_head.map_head=0.456s det_head.lane_head=0.234s ...
 
 # 组合输出
-[HEAD HOOK] rank=0 step=100 perception_head=1.234s pnp_model=0.567s total=1.801s
-[HEAD HOOK] rank=0 step=100 perception.mapformer=0.456s perception.centerline=0.234s ...
+[HEAD HOOK] rank=0 step=100 det_head=1.234s plan_model=0.567s total=1.801s
+[HEAD HOOK] rank=0 step=100 det.map=0.456s det.lane=0.234s ...
 """
 
 

@@ -18,6 +18,7 @@
   - [7.7-7.16 Shapely 几何操作反模式](#案例-77strtree-构建了但未使用--逐点逐多边形线性扫描)
   - [7.17-7.25 DataLoader 源码级反模式（网络调研补充）](#案例-717__getitem__-返回-pil-图像--python-对象--跨进程序列化开销)
   - [7.26-7.33 训练管线代码反模式（含预处理批量化）](#案例-726torchwhere--索引赋值-替换为-masked_fill_)
+  - [7.34 锁页内存与持久化 worker 配置方法](#案例-734如何配置代码启用锁页内存pin_memory与持久化-workerpersistent_workers)
 - [附录：代码级排查清单](#附录代码级排查清单)
 - [附录：影响评估总表](#附录影响评估总表)
 
@@ -110,7 +111,7 @@ combine = rots.matmul(torch.inverse(intrins.cpu()).cuda())
 combine = rots.matmul(torch.inverse(intrins))
 
 # 方案2：使用 NPU 专用算子（如果可用）
-combine = rots.matmul(mx_driving.npu_inverse_matrix(intrins))
+combine = rots.matmul(custom_ops.npu_inverse_matrix(intrins))
 ```
 
 ---
@@ -240,7 +241,7 @@ mask = x.masked_fill(~condition, y)
 
 ### 案例 1.8：推理/生成循环内每层每步 D2H 取值再搬回（同步屏障叠加）
 
-> **严重度：🔴 P0 关键** | **预估收益：20-25%**（Helios 推理实测：同步 5238 → 738 次，150.1s → 7.8s）
+> **严重度：🔴 P0 关键** | **预估收益：20-25%**（某多视角视频生成模型 推理实测：同步 5238 → 738 次，150.1s → 7.8s）
 
 **问题代码**：
 ```python
@@ -259,7 +260,7 @@ for step in range(50):
 - 一旦 `.cpu()` 读数据，框架必须 `aclrtSynchronizeStream` 等待流中所有排队命令完成（流水线排空），并刷新算子级并行调度缓冲
 - 层数 × 去噪步数基数大（如 30 层 × 50 步），每层每步同步 = 数千次同步叠加，相当于每次同步都让 NPU 的"思考深度"归零
 
-**性能影响**（Helios 多视角视频推理实测）：5238 次同步 = 150.1s 纯同步开销；优化后 738 次、7.8s
+**性能影响**（某多视角视频生成模型推理实测）：5238 次同步 = 150.1s 纯同步开销；优化后 738 次、7.8s
 
 **修复方案**：
 ```python
@@ -362,7 +363,7 @@ result = torch.inverse(matrix)  # NPU 上走通用 LU 分解
 - AI Core 利用率极低且断续
 
 **修复方案**：
-- 优先使用 NPU 专用算子（如 `mx_driving.npu_inverse_matrix`）
+- 优先使用 NPU 专用算子（如 `custom_ops.npu_inverse_matrix`）
 - 避免 `.cpu().cuda()` 往返
 - 对于特定场景，考虑自定义算子
 
@@ -434,7 +435,7 @@ for idx, flag_val in enumerate(self.flag):
 
 ### 案例 3.4：多维高级索引/散射 → 1D index_select / index_copy_（AI_CPU 回退）
 
-> **严重度：🔴 P0 关键** | **预估收益：35-40%**（Helios 推理实测：单点 81ms → 0.17ms，累计 244s → 1.5s）
+> **严重度：🔴 P0 关键** | **预估收益：35-40%**（某多视角视频生成模型 推理实测：单点 81ms → 0.17ms，累计 244s → 1.5s）
 
 **问题代码**：
 ```python
@@ -451,7 +452,7 @@ out[rows_b, slots_v] = values
 - 多维高级索引的访问地址任意随机，无法在硬件层预计算 → torch_npu 回退 AI_CPU 执行（数据 NPU↔CPU 搬移 + CPU 通用指令）
 - 回退不仅单次耗时，还持续占用 NPU↔CPU 总线带宽
 
-**性能影响**（Helios 多视角视频推理实测，张量 [45, 2, 512, 3072]）：
+**性能影响**（某多视角视频生成模型推理实测，张量 [45, 2, 512, 3072]）：
 - 多维高级索引：~81ms/call → 0.17ms/call，累计 244s → 1.5s
 - 多维散射：19.7s → 4.9s
 - 该项占整条推理管道耗时的 41.3%，是最大单项瓶颈
@@ -507,7 +508,7 @@ out.copy_(out_flat.reshape(out.shape))
 
 ### 案例 3.6：推理阶段 LoRA 分支未融合（每步冗余算子链）
 
-> **严重度：🟡 P1 重要** | **预估收益：5-8%**（Helios 推理实测：Computing 时间减少 42.1s）
+> **严重度：🟡 P1 重要** | **预估收益：5-8%**（某多视角视频生成模型 推理实测：Computing 时间减少 42.1s）
 
 **问题代码**：
 ```python
@@ -602,13 +603,13 @@ def forward(self, inputs):
 - in_channels 不是 16 的整数倍时收益显著
 - 当 in_channels 已经是 16 的倍数时，padded_in_channels == in_channels，不引入额外开销
 
-### 案例 3.8：bevpoolV3算子替换优化bevpoolV2
-> **严重度：🟡 P1 重要** | **预估收益：60倍**（实测单层 Linear 耗时从 12ms 降至 0.2ms）
+### 案例 3.8：用 bev_pool_v3 替换 bev_pool_v2（BEV 池化算子升级）
+> **严重度：🟡 P1 重要** | **预估收益：随特征数（n_ranks）规模增长；输出空间过大（B*D*H*W*C 约 1e8 量级）时提升不明显**
 
 **问题代码**：
 ```python
 import torch, torch_npu
-from mx_driving import bev_pool_v2
+from custom_ops import bev_pool_v2
 depth = torch.rand(2, 1, 8, 256, 256).npu()
 feat = torch.rand(2, 1, 256, 256, 64).npu()
 feat.requires_grad_()
@@ -629,7 +630,7 @@ bev_pooled_feat.backward(torch.ones_like(bev_pooled_feat))
 **修复方案：**
 ```python
 import torch, torch_npu
-from mx_driving import bev_pool_v3
+from custom_ops import bev_pool_v3
 depth = torch.rand(2, 1, 8, 256, 256).npu()
 feat = torch.rand(2, 1, 256, 256, 64).npu()
 feat.requires_grad_()
@@ -849,7 +850,7 @@ if not x.is_contiguous():
 
 ### 案例 5.3：推理循环内的冗余计算（循环不变量未外提）
 
-> **严重度：🟢 P2 一般** | **预估收益：< 1%**（Helios 推理实测：零风险边际优化，叠加可观）
+> **严重度：🟢 P2 一般** | **预估收益：< 1%**（某多视角视频生成模型 推理实测：零风险边际优化，叠加可观）
 
 **问题代码**：
 ```python
@@ -1223,7 +1224,7 @@ simplify_poly_distance = [
 **根因**：
 - 每个 `Point(point)` 分配 Python 对象 + Shapely C API 调用
 - `poly.project()` 每次独立 FFI 调用
-- 该模式在 `map_loading.py` 中出现 **3 次**（lane/centerline/mapformer_lane 各一次）
+- 该模式在 `map_loading.py` 中出现 **3 次**（三种车道类要素各一次）
 
 **修复方案**：
 ```python
@@ -2100,7 +2101,7 @@ emb = torch.index_select(W, 0, ids)      # -> [N, D]
 
 ### 案例 7.30：循环内冗余 `reshape` — 同一步重复调用、循环外可完成、与 permute 相互抵消
 
-> **严重度：🟡 P1 重要** | **预估收益：1-3%**（减少每步多余的拷⻉与 kernel 发射，大张量场景更明显）
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（减少每步多余的拷贝与 kernel 发射，大张量场景更明显）
 
 **问题代码**：
 ```python
@@ -2126,8 +2127,8 @@ q = q.reshape(B, H, S, D).transpose(1, 2)         # 又 reshape 回 [B, H, S, D]
 ```
 
 **根因**：
-- `reshape` 在输入非连续时退化为一次完整拷⻉，`permute(...).reshape(...)` 尤其容易触发，拷⻉量与张量大小成正比。
-- 除拷⻉外，每次调用还有独立的 kernel 发射与 stride 计算开销；在循环里按 "层数 × 步数" 放大。
+- `reshape` 在输入非连续时退化为一次完整拷贝，`permute(...).reshape(...)` 尤其容易触发，拷贝量与张量大小成正比。
+- 除拷贝外，每次调用还有独立的 kernel 发射与 stride 计算开销；在循环里按 "层数 × 步数" 放大。
 
 **修复方案**：
 
@@ -2240,15 +2241,15 @@ row_idx = flat_slot.view(E * C, 1).expand(E * C, D)
 col_idx = torch.arange(D).view(1, D).expand(E * C, D)
 hidden.index_put_((row_idx, col_idx), out)
 
-# 反模式 C：把多维索引 flatten 成一维后逐元素拷⻉
+# 反模式 C：把多维索引 flatten 成一维后逐元素拷贝
 flat_idx = (flat_slot.view(E * C, 1) * D + torch.arange(D).view(1, D)).reshape(-1)
 hidden.view(-1).index_copy_(0, flat_idx, out.reshape(-1))
 ```
 
 **根因**：
 - 索引被 expand 到 `E*C × D`，**元素量放大 `D` 倍**（D=4096 时即数千倍），构造索引的开销远超写入本身。
-- 逐元素散射每个位置只写 1 个元素，写回地址离散，无法利用 `D` 维的连续行拷⻉。
-- 反模式 C 的 `hidden.view(-1)` 在 `hidden` 非连续时退化为一次全尺寸拷⻉。
+- 逐元素散射每个位置只写 1 个元素，写回地址离散，无法利用 `D` 维的连续行拷贝。
+- 反模式 C 的 `hidden.view(-1)` 在 `hidden` 非连续时退化为一次全尺寸拷贝。
 
 **修复方案**：
 ```python
@@ -2265,7 +2266,7 @@ hidden.index_copy_(0, flat_slot, out)
 ```
 
 **注意**：
-1. 索引只到"行"的粒度，`D` 维的连续性交给拷⻉算子自己利用，不要展开。
+1. 索引只到"行"的粒度，`D` 维的连续性交给拷贝算子自己利用，不要展开。
 2. `flat_slot` 需为 int64 且与 `hidden` 同设备。
 3. `index_copy_` 要求 `source` 与 `self` 在**非 index 维度上形状一致**，改完确认 `out` 形状未变。
 
@@ -2327,6 +2328,105 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 - `cast_data` 前置分离：新增 `cast_batch_data()` 在 `collate_data` 前完成数据搬运与 `pad_shape` 预计算，`collate_data_patch` 不再重复调用 `cast_data`
 - 避免重复 collate：`simple_process_patch` 通过 `_already_collated` 标志跳过冗余 collate，直接复用预计算的 `batch_pad_shape`
 - 安全补丁机制：`is_same_functions` 校验原始函数一致性后再替换，防止源码变更导致静默失败
+
+---
+
+### 案例 7.34：如何配置代码启用锁页内存（pin_memory）与持久化 worker（persistent_workers）
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%（pin_memory）+ 1-2%（persistent_workers，epoch 多、worker 启动贵时收益更明显）**
+
+**问题代码**：
+```python
+# 反模式 1：PyTorch 原生 DataLoader —— 两个开关都未开（默认 False）
+loader = DataLoader(
+    dataset,
+    batch_size=8,
+    num_workers=8,
+    # pin_memory 默认 False：batch 留在可分页内存 → H2D 阻塞拷贝
+    # persistent_workers 默认 False：每个 epoch 重新 fork/销毁全部 worker
+    shuffle=True,
+)
+
+# 反模式 2：mmengine 配置同样未设置（train_dataloader 会原样透传给 torch DataLoader）
+train_dataloader = dict(
+    batch_size=6,
+    num_workers=6,
+    dataset=train_dataset,
+    shuffle=True,
+)
+```
+
+**根因**：
+- **锁页内存**：普通（可分页）CPU 内存无法直接 DMA——驱动先把数据拷进一块临时
+  pinned 缓冲，再 DMA 上卡，即"两次拷贝 + 同步阻塞"；`pin_memory=True` 让
+  DataLoader 的 pin 线程直接把 collate 结果放入锁页内存，设备拷贝变为一次 DMA，
+  配合 `non_blocking=True` 可与计算 overlap
+- **持久化 worker**：默认每个 epoch 结束销毁全部 worker、下个 epoch 重新 fork——
+  dataset 重 fork（COW 内存重分配）、文件句柄/page cache/进程内缓存全部冷启动；
+  `persistent_workers=True` 让 worker 跨 epoch 常驻，只重建取数索引
+
+**性能影响**：
+- 未开 pin_memory：batch 越大、H2D 越频繁，双拷贝开销越显著（百 MB 级多传感器
+  batch 单次可多花 5-15ms，且同步等待打断流水线）
+- 未开 persistent_workers：每 epoch 损失 ≈ worker 启动时间 × num_workers（fork 大
+  内存进程时可达秒级）+ 首若干 step 的缓存冷启动冲高
+
+**修复方案（配置方法）**：
+```python
+# ① PyTorch 原生 DataLoader
+loader = DataLoader(
+    dataset,
+    batch_size=8,
+    num_workers=8,              # 两个开关共同的生效前提：必须 > 0
+    pin_memory=True,            # 启用锁页内存
+    persistent_workers=True,    # worker 跨 epoch 常驻
+    prefetch_factor=2,          # 每 worker 预取 batch 数
+)
+
+# 训练侧配合非阻塞拷贝，锁页才发挥全部价值
+for batch in loader:
+    batch = batch.to('npu:0', non_blocking=True)   # pinned 源 → 真异步 DMA
+```
+
+```python
+# ② mmengine Runner 配置（configs 中的 train_dataloader / val_dataloader / test_dataloader）
+train_dataloader = dict(
+    batch_size=6,
+    num_workers=6,
+    pin_memory=True,
+    persistent_workers=True,
+    prefetch_factor=2,
+    dataset=train_dataset,
+    shuffle=True,
+)
+# mmengine 的 build_dataloader 将未知键原样透传给 torch.utils.data.DataLoader，
+# 无需改动任何框架代码
+```
+
+```python
+# ③ 生效验证
+#   锁页：CPU 侧观察 pinned 内存增长（VmPin / Ascend 侧 host pinned 池），
+#         或在 batch 上检查 tensor.is_pinned()
+#   持久化：epoch 边界观察 worker PID 是否不变（ps），data_time 是否在
+#           每个 epoch 首个 step 无冲高
+```
+
+**适用条件与注意事项**：
+1. `pin_memory` 仅在 `num_workers > 0` 时生效（`num_workers=0` 主进程路径不走 pin 线程）；
+2. `persistent_workers=True` 与"**epoch 之间修改 dataset / 自定义 sampler 重置**"的
+   逻辑冲突：worker 常驻后持有的是旧 dataset 状态，若在 resample hook（如每 epoch
+   调整采样比例的 Hook）中改写 dataset 属性，worker 不会感知 → 训练语义错误。
+   此类仓库要么放弃该选项，要么把"改内容"改为"换 sampler epoch 计数"（torch 的
+   persistent worker 支持 epoch-aware sampler 正常更新 shuffle 顺序）；
+3. 锁页内存**不可 swap**、真实占用物理 RAM，驻留量 ≈ batch_bytes ×（num_workers ×
+   prefetch_factor + 在途数），大 batch 多 worker 时需评估主机内存余量，避免挤压
+   page cache 反而拖慢 IO；
+4. 与 Skill 02 异步预取**正交叠加**：pin_memory 降低拷贝本身的开销，异步预取把拷贝
+   挪出主线程，两者收益不冲突、可同时启用；
+5. 调整 `num_workers`/`prefetch_factor` 后建议用 step 11~200 均值 + epoch 边界
+   data_time 分布做 A/B，而不是只看稳态均值。
+
+> 与案例 7.18（未使用 `pin_memory=True`）同源，本案例给出完整配置方法与 `persistent_workers` 注意事项。
 
 ---
 
@@ -2409,12 +2509,13 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 - [ ] `Dataset.__init__` 是否加载全量数据到内存？（应只加载索引，按需读取）
 - [ ] 是否每 epoch 重复确定性预处理？（应预计算并缓存到磁盘）
 - [ ] `__getitem__` 中是否有多次 PIL ↔ numpy ↔ tensor 转换？（应统一格式减少中间转换）
+- [ ] DataLoader 是否同时启用 `pin_memory=True` + `persistent_workers=True`？（`num_workers>0` 为前提；与 epoch 间改 dataset 的 resample hook 冲突时慎用后者，详见案例 7.34）
 
 ---
 
 ## 附录：影响评估总表
 
-### 🔴 P0 关键（必须立即修复）— 16 个案例
+### 🔴 P0 关键（必须立即修复）— 17 个案例（含 1 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 | 实测数据 |
 |------|---------|---------|---------|
@@ -2430,12 +2531,13 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 | 4.1 | `shapely` 逐点循环 vs 向量化 | 10-15% | 1.27s → 0.1-0.3s |
 | 6.1 | `nn.Sequential` 小 tensor Kernel Launch | 5-8% | Sequential 热点 1.2s |
 | 6.3 | for 循环内逐次 D2H + H2D | 5-8% | 80 次同步阻塞 |
+| 7.1 | `np.where` 全量扫描阻塞 DataLoader（同 3.3） | 5-8% | Straggler 7.3s vs 4.4s |
 | 7.5 | DataLoader worker 慢 + round-robin 阻塞 | 10-15% | 周期性 15-22s 冲高 |
 | 7.6 | `filter_process` Point 批量构造缺失 | 8-10% | 1.76s → 0.2-0.4s |
 | 7.20 | `num_workers=0` 单进程数据加载 | 10-20% | GPU 频繁等待 CPU |
 | 7.24 | 大量小文件逐文件读取 IOPS 饱和 | 5-10% | 磁盘 IOPS 瓶颈 |
 
-### 🟡 P1 重要（应尽快修复）— 31 个案例（含 2 个交叉引用）
+### 🟡 P1 重要（应尽快修复）— 40 个案例（含 2 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
@@ -2446,6 +2548,8 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 | 2.2 | DataLoader 未使用 `non_blocking=True` | 1-3% |
 | 3.5 | 多维 gather/scatter 算子映射差异（GatherV3 vs GatherElementsV2） | 视访问模式，~200x |
 | 3.6 | 推理阶段 LoRA 分支未融合（每步冗余算子链） | 5-8% |
+| 3.7 | Linear 层 `in_channels` 未 16 对齐 | 60倍（单层 12ms → 0.2ms） |
+| 3.8 | `bev_pool_v2` 可升级为 `bev_pool_v3` | 视 n_ranks 规模 |
 | 4.2 | 重复文件读取无缓存 | 3-5% |
 | 4.3 | `FileNotFoundError` 异常路径 | 1-3% |
 | 4.5 | Python `while` 循环可向量化 | 2-5% |
@@ -2469,7 +2573,14 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 | 7.22 | 每 epoch 重复确定性预处理 | 2-4% |
 | 7.23 | `__getitem__` 中 GIL 阻塞 | 2-5% |
 | 7.25 | PIL ↔ numpy ↔ tensor 多次转换 | 1-3% |
+| 7.27 | 布尔索引 `tensor[mask]` masked 求和 → D2H 同步 | 1-3% |
+| 7.28 | 变长序列未做 shape 分档 → 重编译与显存碎片 | 3-10% |
+| 7.29 | 多维高级索引 `tensor[idx_grid]` 隐式 flatten | 2-8% |
+| 7.30 | 循环内冗余 `reshape`（可与 permute 相互抵消） | 1-3% |
+| 7.31 | `torch.bincount` 的 `minlength` 未显式转 int | 1-3% |
+| 7.32 | 多维散射回写展开到元素级、写回离散 | 2-6% |
 | 7.33 | DataPreprocessor 逐图预处理循环 | 3-8% |
+| 7.34 | 未启用 pin_memory / persistent_workers（配置方法） | 1-3% + 1-2% |
 
 ### 🟢 P2 一般（有时间再修）— 5 个案例
 
@@ -2483,6 +2594,4 @@ def _batch_preprocess_imgs(self, _batch_imgs, img_dim):
 
 ---
 
-> **文档版本**：v1.4
-> **最后更新**：2026-11-05
-> **案例总数**：50 个独立案例 + 2 个交叉引用（🔴 P0: 16 个, 🟡 P1: 29 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **案例总数**：59 个独立案例 + 3 个交叉引用（🔴 P0: 16 个独立 + 1 个引用, 🟡 P1: 38 个独立 + 2 个引用, 🟢 P2: 5 个）

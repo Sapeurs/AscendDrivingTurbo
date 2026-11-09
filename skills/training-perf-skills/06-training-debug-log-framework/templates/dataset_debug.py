@@ -411,10 +411,10 @@ def _describe_data_complexity(data, max_items=5):
         if val is not None:
             parts.append(f"{key}={val}")
 
-    # 提取 gt_labels 中的 shape 信息
-    gt = data.get('gt_labels')
+    # 提取 anno_labels 中的 shape 信息
+    anno = data.get('anno_labels')
     if isinstance(gt, dict):
-        gt_parts = []
+        anno_parts = []
         for k, v in gt.items():
             try:
                 if hasattr(v, 'shape'):
@@ -431,13 +431,13 @@ def _describe_data_complexity(data, max_items=5):
                         pass
                     shape_str = ','.join(str(d) for d in v.shape)
                     nz_str = f",nz={nz}" if nz > 0 else ""
-                    gt_parts.append(f"{k}({shape_str}{nz_str})")
+                    anno_parts.append(f"{k}({shape_str}{nz_str})")
                 elif isinstance(v, (list, tuple)):
-                    gt_parts.append(f"{k}(len={len(v)})")
+                    anno_parts.append(f"{k}(len={len(v)})")
             except Exception:
-                gt_parts.append(f"{k}(?)")
-        if gt_parts:
-            parts.append(f"gt_labels=[{', '.join(gt_parts[:max_items])}]")
+                anno_parts.append(f"{k}(?)")
+        if anno_parts:
+            parts.append(f"anno_labels=[{', '.join(anno_parts[:max_items])}]")
 
     # 提取 img_inputs 形状
     img = data.get('img_inputs') or data.get('img')

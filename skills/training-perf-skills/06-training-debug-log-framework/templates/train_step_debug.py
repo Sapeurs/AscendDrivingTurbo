@@ -339,9 +339,9 @@ def _profiled_mm_ddp_train_step(self, data, optim_wrapper):
 # if _do_log and dst.is_available() and dst.is_initialized():
 #     try:
 #         _bkwd_t_tensor = torch.tensor([_bkwd_t], dtype=torch.float32,
-#                                        device='npu' if IS_NPU_AVAILABLE else 'cpu')
+#                                        device='npu' if NPU_AVAILABLE else 'cpu')
 #         _all_bkwd = [torch.zeros(1, dtype=torch.float32,
-#                                   device='npu' if IS_NPU_AVAILABLE else 'cpu')
+#                                   device='npu' if NPU_AVAILABLE else 'cpu')
 #                      for _ in range(dst.get_world_size())]
 #         dst.all_gather(_all_bkwd, _bkwd_t_tensor)
 #         _all_bkwd_vals = [t.item() for t in _all_bkwd]

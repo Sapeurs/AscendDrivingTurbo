@@ -15,7 +15,6 @@ description: >
   当用户提出"通信优化"、"HCCL 配置"、"HCCL_BUFFSIZE 调优"、"DDP 优化"、
   "bucket_cap_mb 调优"、"static_graph 配置"
   或提及"comm-optimize"时，使用当前 skill。
-version: 1.0.0
 keywords:
   - 通信优化
   - HCCL 配置
@@ -46,7 +45,6 @@ triggers:
   - static_graph 配置
   - gradient_as_bucket_view
 metadata:
-  author: user
   category: optimization
   depends_on:
     - skill-07  # step 数据对比（日志解析 + Excel 报表）
@@ -245,15 +243,15 @@ env | grep -i HCCL_ASYNC_LAUNCH
 
 ```bash
 # 检查模型是否有动态控制流
-grep -r "if.*:" configs_v2/ | grep -v "^#" | head -20
-grep -r "while.*:" configs_v2/ | grep -v "^#" | head -20
+grep -r "if.*:" configs/ | grep -v "^#" | head -20
+grep -r "while.*:" configs/ | grep -v "^#" | head -20
 
 # 检查是否有 unused parameters
-grep -r "find_unused_parameters" configs_v2/ | head -10
+grep -r "find_unused_parameters" configs/ | head -10
 
 # 检查当前 DDP 配置
-grep -r "MMDistributedDataParallel" configs_v2/ | head -10
-grep -r "bucket_cap_mb" configs_v2/ | head -10
+grep -r "MMDistributedDataParallel" configs/ | head -10
+grep -r "bucket_cap_mb" configs/ | head -10
 ```
 
 **静态图判定规则**:
@@ -531,7 +529,7 @@ export HOST_CACHE_CAPACITY=16384
 export ACLNN_PRINT_LEVEL=1
 
 # 4. 启动训练（200 步，nohup 后台运行）
-nohup bash tools/dist_train.sh {config_file} {npu_count} --work-dir {work_dir} > train.log 2>&1 &
+nohup bash tools/train.sh {config_file} {npu_count} --work-dir {work_dir} > train.log 2>&1 &
 TRAIN_PID=$!
 echo "训练已启动，PID: $TRAIN_PID"
 
@@ -544,13 +542,13 @@ while true; do
     if [ "$CURRENT_STEPS" -ge 200 ]; then
         echo "达到目标步数，执行健壮清理..."
         # 杀死所有相关进程（SIGKILL）
-        pkill -9 -f "dist_train" 2>/dev/null
+        pkill -9 -f "train" 2>/dev/null
         pkill -9 -f "torchrun" 2>/dev/null
         pkill -9 -f "python.*train" 2>/dev/null
         sleep 5
         # 验证进程已死亡
-        REMAINING=$(pgrep -f "dist_train|torchrun" 2>/dev/null | wc -l)
-        [ "$REMAINING" -gt 0 ] && pgrep -f "dist_train|torchrun" | xargs kill -9 2>/dev/null
+        REMAINING=$(pgrep -f "train|torchrun" 2>/dev/null | wc -l)
+        [ "$REMAINING" -gt 0 ] && pgrep -f "train|torchrun" | xargs kill -9 2>/dev/null
         # 等待端口释放
         for i in $(seq 1 10); do
             ss -tlnp 2>/dev/null | grep -q ':29501 ' || { echo "✅ 端口已释放"; break; }
@@ -562,7 +560,7 @@ while true; do
     # 检查异常（OOM、loss 爆炸、训练卡住）
     if grep -qi "OutOfMemory\|CUDA out of memory" train.log; then
         echo "检测到 OOM，执行健壮清理..."
-        pkill -9 -f "dist_train" 2>/dev/null
+        pkill -9 -f "train" 2>/dev/null
         pkill -9 -f "torchrun" 2>/dev/null
         break
     fi
@@ -652,10 +650,8 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log1> <log2> -o output.xlsx
 | 资源 | 路径 | 状态 | 加载时机 |
 |------|------|------|---------|
 | 通信优化汇总报告模板 | `templates/comm_report.py` | ✅ 已有 | Phase 3 生成汇总报告时 |
-| 通信配置优化全过程总结 | `reference/communication-config-optimization-summary.md` | ✅ 已有 | Phase 2 配置通信参数时 |
-| bucket_cap_mb 原理与调优 | `reference/ddp-bucket-cap-mb-config-optimization.md` | ✅ 已有 | Phase 2 实验四调整 bucket 参数时 |
-| 静态图与动态图配置 | `reference/ddp-static-vs-dynamic-graph-optimization.md` | ✅ 已有 | Phase 1.3 检测 static_graph 可行性时 |
-| **Skill 07** | `skill/07-step-data-comparison-tool/log_analysis_skill/` | ✅ 已有 | Phase 3 生成对比 Excel 时 |
+| 通信配置优化全过程总结（含 bucket_cap_mb 调优、静态图/动态图配置） | `reference/communication-config-optimization-summary.md` | ✅ 已有 | Phase 1.3 检测 static_graph 可行性、Phase 2 配置通信参数时 |
+| **Skill 07** | `skill/07-step-data-comparison-tool/` | ✅ 已有 | Phase 3 生成对比 Excel 时 |
 | **Skill 06** | `skill/06-training-debug-log-framework/` | ✅ 已有 | Phase 1 性能分析时 |
 
 ## 注意事项

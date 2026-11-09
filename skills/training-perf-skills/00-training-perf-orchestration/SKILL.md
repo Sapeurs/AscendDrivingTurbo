@@ -13,7 +13,6 @@ description: |
   
   **适用范围**: 仅针对昇腾 NPU 训练优化，不适用于 GPU 训练。
   所有性能优化 Skill 均基于 NPU 环境设计和验证。
-version: 1.0.0
 keywords:
   - 训练调优
   - 性能优化全流程
@@ -33,7 +32,6 @@ triggers:
   - 智驾大模型训练优化
   - training-perf-tuning
 metadata:
-  author: user
   category: orchestration
   atomic_skills:
     - skill-01  # CPU绑核
@@ -178,10 +176,10 @@ supported_agents:
 | #  | Skill 名称        | 目录                    | 核心能力                                                        | 功能描述                                                                                               | 适用场景                        |
 | -- | ----------------- | ----------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------- |
 | 01 | CPU绑核           | `01-cpu-core-binding/`           | 环境探测 → 绑核配置 → 训练验证 → 效果评估 → 迭代优化        | 环境基础。绑核是所有后续优化的前提，收益大，成本低（仅配置环境变量+脚本）                              | NPU 训练 CPU 资源争抢、线性度差 |
-| 02 | 数据预处理优化    | `02-data-preprocessing-optimization/`    | NoneDataPreprocessor + async_prefetch → H2D 与训练计算重叠     | 异步化改造。将数据预处理（H2D 传输）放到异步线程+独立 Stream，与训练计算重叠，消除数据搬运瓶颈         | 数据搬运瓶颈、H2D 延迟高        |
+| 02 | 数据预处理优化    | `02-data-preprocessing-optimization/`    | PassthroughDataPreprocessor + async_prefetch → H2D 与训练计算重叠     | 异步化改造。将数据预处理（H2D 传输）放到异步线程+独立 Stream，与训练计算重叠，消除数据搬运瓶颈         | 数据搬运瓶颈、H2D 延迟高        |
 | 03 | 显存优化          | `03-memory-optimization/`          | DDP bucket_cap_mb + static_graph + 显存管理参数调优 → 效果对比 | 参数调优。在绑核基础上调整 DDP bucket/显存参数，收益显著（显存碎片减少，梯度同步效率提升），无代码改动 | 显存碎片化、DDP 梯度同步效率低  |
 | 04 | 通信优化          | `04-communication-optimization/`          | HCCL 通信参数调优（HCCL_BUFFSIZE、HCCL_ALGO 等）→ 效果对比     | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 5-10pp），无代码改动              | 多机通信瓶颈、跨机延迟高        |
-| 05 | 低效代码优化      | `05-inefficient-code-optimization/`      | 44 个案例扫描 → 优化方案 → SSH 远程训练验证 → 迭代对比       | 代码扫描。先用 44 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                     | 代码级性能反模式排查与修复      |
+| 05 | 低效代码优化      | `05-inefficient-code-optimization/`      | 62 个案例扫描 → 优化方案 → SSH 远程训练验证 → 迭代对比       | 代码扫描。先用 62 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                     | 代码级性能反模式排查与修复      |
 | 06 | 训练DEBUG日志框架 | `06-training-debug-log-framework/` | 注入 DEBUG 日志 → 远程训练 → 性能瓶颈分析 → 代码优化迭代     | 精确定位。对 Stage 5 发现的热点区域注入 DEBUG 日志，获取函数级/算子级耗时数据，确认优化方向            | 需要精确定位性能瓶颈时          |
 | 07 | step数据对比工具  | `07-step-data-comparison-tool/`  | 解析训练日志 → 提取 step 级耗时 → 生成 Excel 对比报表         | 量化对比优化前后效果                                                                                   | 量化对比优化前后效果            |
 
@@ -228,7 +226,7 @@ CPU绑核  →  数据预处理  →  显存优化      →  通信优化      �
 | **Stage 2** | Skill 02-data-preprocessing-optimization   | 异步化改造。将数据预处理（H2D 传输）放到异步线程+独立 Stream，与训练计算重叠，消除数据搬运瓶颈             |
 | **Stage 3** | Skill 03-memory-optimization         | 参数调优。在绑核基础上调整 DDP bucket/显存参数，收益显著（显存碎片减少，梯度同步效率提升），无代码改动     |
 | **Stage 4** | Skill 04-communication-optimization         | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 5-10pp），无代码改动                  |
-| **Stage 5** | Skill 05 低效代码**排查** | 代码扫描。先用 44 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                         |
+| **Stage 5** | Skill 05 低效代码**排查** | 代码扫描。先用 62 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                         |
 | **Stage 6** | Skill 06 DEBUG日志        | 精确定位。对 Stage 5 发现的热点区域注入 DEBUG 日志，获取函数级/算子级耗时数据，确认优化方向                |
 | **Stage 7** | Skill 05 低效代码**优化** | 代码修复 + 训练验证。按 Stage 5 的优先级逐个修复，通过 SSH 远程训练验证收益，迭代选出最优方案              |
 
@@ -245,7 +243,7 @@ CPU绑核  →  数据预处理  →  显存优化      →  通信优化      �
 | Stage 5+7 | 低效代码         | ~8%          | ~8%         | step 再降 8%+              |
 | **合计**  | **全流程**       | **~55%**     | **~60%**    | **16.24s → ~6.5s**        |
 
-> 以上为 OneModel 感知模型在昇腾 910B 上的实测参考值，实际收益因模型而异。
+> 以上为某多任务模型在昇腾 910B 上的实测参考值，实际收益因模型而异。
 
 ---
 
@@ -285,18 +283,18 @@ CPU绑核  →  数据预处理  →  显存优化      →  通信优化      �
   },
 
   "remote": {
-    "code_path": "/home/train-user/model_factory/",
+    "code_path": "/home/train-user/your_project/",
     "log_path": "/home/train-user/logs/",
     "python_env": "PyTorch-2.7.1"
   },
 
   "training": {
-    "train_cmd": "bash tools/dist_train.sh configs/one_model.py 8",
+    "train_cmd": "bash tools/train.sh configs/your_model.py 8",
     "machine_count": 8,
     "npus_per_machine": 8,
     "target_steps": 200,
     "stat_range": "11~200",
-    "model_type": "OneModel"
+    "model_type": "your_model"
   },
 
   "stages_completed": [1, 2],
@@ -354,8 +352,8 @@ else:
 ```
 总控 → Skill 02:
   "SSH: train-user@10.0.0.100:30693 (pem: /path/to/keypair-train.pem)
-   代码路径: /home/train-user/model_factory/
-   训练命令: bash tools/dist_train.sh configs/one_model.py 8
+   代码路径: /home/train-user/your_project/
+   训练命令: bash tools/train.sh configs/your_model.py 8
    训练步数: 200
    统计区间: step 11~200
    请执行 CPU 绑核优化。"
@@ -436,7 +434,7 @@ Agent 读取代码后，自动检测以下项：
 | Config 结构   | 检查`configs/` 目录、`train_cfg` / `test_cfg`   | 配置规范         |
 | DataLoader    | 检查`DataLoader` 类型、`workers_per_gpu` 配置   | 数据加载瓶颈评估 |
 | NPU 适配      | 检查`torch_npu` / `npu.dist` / HCCL 配置        | 运行环境匹配     |
-| 分布式训练    | 检查`dist_train.sh` / `DistributedDataParallel` | 多机训练评估     |
+| 分布式训练    | 检查`train.sh` / `DistributedDataParallel` | 多机训练评估     |
 
 #### 4.2.3 框架验证结果
 
@@ -538,7 +536,7 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 **执行内容**：
 
 1. 基于 Step 0 的框架检测结果
-2. 调用 Skill 05 的 Phase 2（代码扫描）— 基于 44 个案例的排查清单扫描
+2. 调用 Skill 05 的 Phase 2（代码扫描）— 基于 62 个案例的排查清单扫描
 3. 评估各优化维度的适用性和预计收益：
 
 
@@ -582,7 +580,7 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 
 **代码修改**：
 
-- 绑核脚本（如 `tools/dist_train.sh` 中添加 `ASCEND_RT_VISIBLE_DEVICES`、`BIND_CORE_FLAG` 等）
+- 绑核脚本（如 `tools/train.sh` 中添加 `ASCEND_RT_VISIBLE_DEVICES`、`BIND_CORE_FLAG` 等）
 - DataLoader worker 亲和性配置
 
 #### 4.6.2 数据预处理优化（Skill 02）
@@ -616,8 +614,8 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 
 #### 4.6.5 低效代码修复（Skill 05）
 
-1. 注册 `NoneDataPreprocessor`（空操作预处理器）
-2. 在配置文件中启用 `data_preprocessor=dict(type="NoneDataPreprocessor")`
+1. 注册 `PassthroughDataPreprocessor`（空操作预处理器）
+2. 在配置文件中启用 `data_preprocessor=dict(type="PassthroughDataPreprocessor")`
 3. 在训练 Loop 中实现 `async_prefetch`：
    - 初始化 `ThreadPoolExecutor(max_workers=2)`
    - 创建 `BaseDataPreprocessor` 在 NPU 上
@@ -794,7 +792,7 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 | ------------------------ | --------------------------- | ------------------------------------- |
 | "帮我做 CPU 绑核"        | Skill 01                    | 独立执行绑核全流程                    |
 | "帮我做数据预处理优化"   | Skill 02                    | 排查 + 修改 + 训练验证                |
-| "帮我加异步预取"         | Skill 02                    | NoneDataPreprocessor + async_prefetch |
+| "帮我加异步预取"         | Skill 02                    | PassthroughDataPreprocessor + async_prefetch |
 | "排查数据搬运瓶颈"       | Skill 02 Phase 1-2          | 仅排查，生成分析报告                  |
 | "帮我优化显存配置"       | Skill 03                    | 独立执行显存优化                      |
 | "帮我优化通信配置"       | Skill 04                    | 独立执行通信优化                      |
@@ -845,11 +843,9 @@ training_perf_tuning_skills/
 │   ├── references/
 │   └── templates/
 └── 07-step-data-comparison-tool/
-    └── log_analysis_skill/
-        ├── SKILL.md
-        ├── README.md
-        ├── scripts/
-        └── test/
+    ├── SKILL.md
+    ├── README.md
+    └── scripts/
 ```
 
 ### 6.2 一键导入
@@ -867,10 +863,10 @@ python scripts/import_skills.py \
 
 ```bash
 # 只需要 CPU 绑核
-cp -r skill/01\ CPU绑核/ /target/skill/
+cp -r skill/01-cpu-core-binding/ /target/skill/
 
 # 只需要日志对比工具
-cp -r skill/07\ step数据对比工具/log_analysis_skill/ /anywhere/
+cp -r skill/07-step-data-comparison-tool/ /anywhere/
 ```
 
 ---
@@ -957,8 +953,8 @@ Agent:
    → 检查会话缓存... 无缓存
    → 向用户收集:
      SSH: train-user@10.0.0.100:30693 (pem: keypair-train.pem)
-     代码: /home/train-user/model_factory/
-     训练: bash tools/dist_train.sh configs/one_model.py 8
+     代码: /home/train-user/your_project/
+     训练: bash tools/train.sh configs/your_model.py 8
      机器: 8
    → 自动框架检测:
      ✅ mmengine ✅ MMDetection3D ✅ torch_npu ✅ DDP/HCCL
@@ -979,7 +975,7 @@ Agent:
    → 绑核配置: 4 段分配方案 2-4-4-10
    → 通信参数: HCCL_ALGO + bucket_cap_mb
    → 低效代码修复: R1 去设备往返、R2 批量 to_device、R3 defaultdict
-   → 数据预处理: NoneDataPreprocessor + async_prefetch
+   → 数据预处理: PassthroughDataPreprocessor + async_prefetch
    → 修改 3 个文件、5 处代码
 
 6. ⚠️ 请用户确认 → 用户: "确认修改"
@@ -1039,7 +1035,7 @@ Agent:
 Agent:
 1. [Step 0] 信息收集
    → 执行模式: B（用户协助）
-   → 用户提供代码路径: D:\projects\model_factory\
+   → 用户提供代码路径: D:\projects\your_project\
 
 2. [输出 1] 初步分析
    → 检测 CPU 拓扑（用户提供 coreinfo 输出）
@@ -1047,8 +1043,8 @@ Agent:
 
 3. [输出 2] 代码修改
    → Agent 生成 diff:
-     --- a/tools/dist_train.sh
-     +++ b/tools/dist_train.sh
+     --- a/tools/train.sh
+     +++ b/tools/train.sh
      +export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
      +export BIND_CORE_FLAG=1
    → 用户手动应用修改
@@ -1057,7 +1053,7 @@ Agent:
 
 5. Agent 提供训练命令:
    "请执行以下命令训练 200 步:
-    bash tools/dist_train.sh configs/one_model.py 8 2>&1 | tee train.log"
+    bash tools/train.sh configs/your_model.py 8 2>&1 | tee train.log"
 
 6. 用户执行训练后，将日志提供给 Agent:
    用户: "训练完了，日志在 train.log"
@@ -1075,7 +1071,7 @@ Agent:
 Agent:
 1. [Step 0] 信息收集
    → SSH: train-user@10.0.0.100:30693
-   → 代码: /home/train-user/model_factory/
+   → 代码: /home/train-user/your_project/
 
 2. [选择输出] 用户选择: 1+3+5
    → Agent: "将执行: 初步分析 → 训练验证 → 最终报告"
@@ -1105,7 +1101,7 @@ Agent:
    ┌─────────────────────────────────────────┐
    │ Session: tuning_20260909_000937         │
    │ SSH:     train-user@10.0.0.100:30693     │
-   │ Code:    /home/train-user/model_factory/    │
+   │ Code:    /home/train-user/your_project/    │
    │ Mode:    A（Agent 自主执行）              │
    │ Outputs: 1+2+3+4+5                      │
    │ Progress: 输出 1-2 已完成                │
@@ -1133,14 +1129,14 @@ Agent:
 
 Agent:
 1. [Step 0] 信息收集
-   → 代码路径: D:\projects\model_factory\
+   → 代码路径: D:\projects\your_project\
    → 框架检测: ✅ mmengine ✅ MMDetection3D
 
 2. [选择输出] 用户选择: 仅输出 2
    → Agent: "将直接修改代码，不做训练验证"
 
 3. [输出 2] 代码修改
-   → 注册 NoneDataPreprocessor
+   → 注册 PassthroughDataPreprocessor
    → 实现 async_prefetch
    → 适配 forward_train
    → 修改 3 个文件

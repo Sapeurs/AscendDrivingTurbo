@@ -115,7 +115,7 @@ COMM_OPTIMIZE_REPORT_TEMPLATE = """
 
 ---
 
-> **报告生成工具**: 通信与显存优化 Skill v1.0
+> **报告生成工具**: 通信与显存优化 Skill
 > **数据来源**: Skill 07「step数据对比工具」Excel 汇总统计 Sheet
 """
 
@@ -225,7 +225,7 @@ MEM_OPTIMIZE_REPORT_TEMPLATE = """
 
 ---
 
-> **报告生成工具**: 通信与显存优化 Skill v1.0
+> **报告生成工具**: 通信与显存优化 Skill
 > **数据来源**: Skill 07「step数据对比工具」Excel 汇总统计 Sheet
 """
 
@@ -380,7 +380,7 @@ model_wrapper_cfg = dict(
 
 ---
 
-> **报告生成工具**: 通信与显存优化 Skill v1.0
+> **报告生成工具**: 通信与显存优化 Skill
 > **数据来源**: Skill 07「step数据对比工具」Excel 汇总统计 Sheet
 """
 

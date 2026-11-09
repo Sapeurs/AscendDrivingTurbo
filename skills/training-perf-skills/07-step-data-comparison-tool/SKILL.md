@@ -9,7 +9,6 @@ description: >
   对比两个日志的指标，生成包含对比曲线和汇总统计的 Excel 报表，并自动生成 Markdown 对比报告。
   当用户提出"对比训练日志"、"step 数据对比"、"生成对比 Excel"、"线性比分析"、
   "time 对比"或提及"step-data-compare"时，使用当前 skill。
-version: 1.2.0
 keywords:
   - 训练日志对比
   - step 数据对比
@@ -38,7 +37,6 @@ triggers:
   - step-by-step comparison
   - performance comparison report
 metadata:
-  author: user
   category: tool
   depends_on:
     - skill-06  # 训练 DEBUG 日志框架（Phase 4 调用本 Skill）
@@ -81,16 +79,16 @@ supported_agents:
 
 本 Skill 可独立下载作为小工具使用，无需依赖 Skill 06 或其他组件。
 
-**下载方式**: 将整个 `log_analysis_skill/` 目录拷贝到任意位置即可。
+**下载方式**: 将整个 `07-step-data-comparison-tool/` 目录拷贝到任意位置即可。
 
 **命令行运行**:
 
 ```bash
 # Windows CMD / PowerShell
-python log_analysis_skill\scripts\parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N] [--no-md]
+python scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N] [--no-md]
 
 # Linux
-python log_analysis_skill/scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N] [--no-md]
+python scripts/parse_training_log.py <log1> <log2> -o output.xlsx [-max N] [-skip N] [-chart N] [--no-md]
 ```
 
 **依赖**: Python 3.6+，`openpyxl`（首次运行会自动安装）。
