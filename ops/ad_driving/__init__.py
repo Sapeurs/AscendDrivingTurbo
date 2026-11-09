@@ -56,12 +56,12 @@ from .ops.npu_bbox_overlaps import npu_bbox_overlaps
 from .ops.npu_rotate import npu_rotate
 from .modules.sparse_pool import SparseMaxPool3d
 from .modules.sparse_modules import SparseConvTensor, SparseModule, SparseSequential
+from .modules.sparse_conv import SparseConv3d
 from .ops.bev_pool_v3 import bev_pool_v3
 from .ops.scatter_min import scatter_min
 from .ops.gru import npu_gru_forward
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
-from .ops.farthest_point_sampling import farthest_point_sampling
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
 from .ops.knn_query import knn_query
 from .ops.grouping import grouping
@@ -74,7 +74,10 @@ from .ops.gauss_focal_loss import gauss_focal_loss
 from .ops.dot_prod_with_idx import npu_dot_prod_with_idx
 from .ops.bincount import bincount
 from .ops.fake_tensor_quant import npu_fake_tensor_quant, npu_fake_tensor_quant_inplace, npu_fake_tensor_quant_with_axis
+from .ops.farthest_point_sampling import farthest_point_sampling
+from .ops.kinectics import kinectics
 from .ops.interpolation import Interpolation, interpolation
+from ._C import unique_voxel
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

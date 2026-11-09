@@ -107,6 +107,7 @@ class NmsRotatedDist : public OpDef {
         this->AICore().SetTiling(optiling::NmsRotatedDistTilingFunc);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+        this->AICore().AddConfig("ascend950");
     }
 };
 

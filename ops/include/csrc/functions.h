@@ -178,4 +178,6 @@ std::tuple<at::Tensor, at::Tensor> npu_knn_query_and_group(const at::Tensor &fea
 std::tuple<at::Tensor, c10::optional<at::Tensor>> npu_query_and_group_forward(int64_t nsample,
     const at::Tensor &xyz, const at::Tensor &new_xyz, const at::Tensor &feat, const at::Tensor &offset,
     const at::Tensor &new_offset, bool with_xyz, bool return_idx, bool xyz_plane);
+at::Tensor point_to_voxel(const at::Tensor &coords, const std::string &order);
+at::Tensor voxel_to_point(const at::Tensor &voxels, const std::string &order);
 #endif // CSRC_FUNCTIONS_H_

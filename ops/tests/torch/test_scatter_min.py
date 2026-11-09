@@ -1,7 +1,12 @@
 import numpy as np
 import torch
 import torch_npu
-import torch_scatter
+try:
+    import torch_scatter
+    HAS_TORCH_SCATTER = True
+except ImportError:
+    HAS_TORCH_SCATTER = False
+import unittest
 from torch_npu.testing.common_utils import create_common_tensor
 from torch_npu.testing.testcase import TestCase, run_tests
 
@@ -171,4 +176,7 @@ class TestScatterMinWithArgmin(TestCase):
 
 
 if __name__ == "__main__":
+    if not HAS_TORCH_SCATTER:
+        print("SKIP: torch_scatter not installed")
+        import sys; sys.exit(0)
     run_tests()
