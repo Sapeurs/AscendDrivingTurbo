@@ -69,12 +69,6 @@ cd /home/ma-user/train_support/common_pkg/ascend_adapter_twostage
 pip install .
 echo '=============ascend_adapter_twostage installed==============='
 
-# 建软连接，如下：
-# ln -s /mnt/sfs_turbo_twostage/ /mnt/vepfs4
-# ln -s /mnt/sfs_turbo_twostage/ /mnt/vepfs
-# ln -s /mnt/sfs_turbo_twostage/ /mnt/pfs-am
-# echo '=============soft link==============='
-
 
 # 绑核
 cd /home/ma-user/train_support/common_pkg
