@@ -86,7 +86,19 @@ class TestCloudSolveInv(TestCase):
         else:
             passed = torch.allclose(actual.to(torch.float32), expected.to(torch.float32), rtol=FP32_RTOL,
                                     atol=FP32_ATOL)
-        self.assertTrue(passed, f"shape={tuple(actual.shape)}, dtype={dtype}: result mismatch.")
+        if not passed:
+            diff = (actual.to(torch.float32) - expected.to(torch.float32)).abs()
+            max_diff = diff.max().item()
+            n_exceed = (
+                (diff > (FP16_ATOL if dtype == torch.float16 else FP32_ATOL)
+                 + (FP16_RTOL if dtype == torch.float16 else FP32_RTOL) * expected.to(torch.float32).abs())
+            ).sum().item()
+            self.assertTrue(
+                passed,
+                f"shape={tuple(actual.shape)}, dtype={dtype}: result mismatch. "
+                f"max_abs_diff={max_diff:.6e}, num_exceed_tol={n_exceed}, "
+                f"nan_in_actual={bool(torch.isnan(actual).any())}, inf_in_actual={bool(torch.isinf(actual).any())}"
+            )
 
     @staticmethod
     def print_shape_result(test_name, shape, dtype, actual, expected):
