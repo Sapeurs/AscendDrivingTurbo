@@ -5,7 +5,7 @@
 # ============================================================
 name: inefficient-code-optimize
 description: >
-  昇腾 NPU 低效代码优化 Skill。基于 63 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
+  昇腾 NPU 低效代码优化 Skill。基于 68 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
   生成优化方案并按优先级排序；通过 SSH 远程训练验证每个方案的收益，迭代对比选出最优方案，
   输出量化对比报告。
   **适用范围**: 仅针对昇腾 NPU 训练优化，不适用于 GPU 训练。
@@ -170,7 +170,7 @@ supported_agents:
 
 | 能力 | 说明 |
 |------|------|
-| ✅ 代码扫描 | 基于 63 个案例的排查清单，扫描代码中的性能反模式 |
+| ✅ 代码扫描 | 基于 68 个案例的排查清单，扫描代码中的性能反模式 |
 | ✅ 排查报告 | 生成 Top 低效代码列表、优化方案、优先级排序 |
 | ✅ 代码修改 | 按优化方案修改源代码 |
 | ✅ 远程训练 | 通过 SSH 在 NPU 环境执行训练，支持中途终止 |
@@ -240,7 +240,7 @@ Skill 03「显存优化」和 Skill 04「通信优化」(独立)
 ├─────────────────────────────────────────────────────────┤
 │ L3 资源层 (Resource Layer)                              │
 │ ────────────────────────────                            │
-│ reference/npu-inefficient-code-cases.md  ← 62 个案例的详细文档    │
+│ reference/npu-inefficient-code-cases.md  ← 68 个案例的详细文档    │
 │ scripts/remote_train.py       ← SSH 远程训练脚本        │
 │ scripts/parse_log.py          ← 日志解析脚本            │
 │ scripts/generate_report.py    ← 报告生成脚本            │
@@ -329,9 +329,31 @@ ssh ... "python -c 'import torch_npu; print(torch_npu.__version__)'"
 
 ### Phase 2：代码扫描与排查报告
 
+#### 2.0 先定位耗时构成（有 profiler 时必做）
+
+盲扫代码容易在无关紧要的地方花时间。有 profiling 数据时，先按**四类耗时**拆解，再决定扫哪里：
+
+| 耗时类型 | 判断依据 | 本 Skill 是否负责 |
+|---------|---------|------------------|
+| **算子耗时** | `op_statistic.csv` 中各 OP 的 Total Time / Ratio | ✅ 第八章（算子改写与替换） |
+| **Free Time** | `kernel_details.csv` / trace 中算子间的空档 | ✅ 部分（代码层面的同步、host 侧阻塞） |
+| **数据准备耗时** | DataLoader 耗时 / 异步队列是否耗尽 | ⚠️ 转 Skill 02 |
+| **通信等待耗时** | HCCL 算子占比、AllReduce 等待 | ⚠️ 转 Skill 04 |
+
+判断顺序：
+
+1. 算子耗时占比高 → 看 `op_statistic.csv` Top 5，逐个确认 `Core Type`：
+   - 出现 `AI_CPU` → 优先查 8.4（advanced indexing）、8.7（解三角等专用算子）
+   - `AI_CORE` 但 `aic_mac_ratio` < 10% → 查 8.6（batchmatmul）、8.3（小 shape matmul）
+2. Free Time 占比高 → 查 8.2（冗余同步排空流水线）、1.x（D2H 反模式）
+3. 两类都不高 → 瓶颈在数据/通信，转对应 Skill
+
+> 建议在 Phase 1 就确认 `TASK_QUEUE_ENABLE=2` 已开启（算子下发优化，默认未开），
+> 否则同步类问题会被放大、profiler 里的 Free Time 也会失真。
+
 #### 2.1 扫描策略
 
-按案例集的 7 大类 + P0/P1/P2 优先级逐条扫描。
+按案例集的 8 大类 + P0/P1/P2 优先级逐条扫描。
 
 > **实战参考**：某多任务模型在昇腾 910B 上的优化案例证明，以下三类问题
 > 是最常见的代码级性能瓶颈，合计将单机 step 从 4.89s 降至 4.49s（↓8.1%）。
@@ -375,11 +397,30 @@ grep -rn " or \| and \|if " <code_path> --include="*.py" | grep -E "\.isnan|\.is
 # 案例 1.4：循环内 .item()
 grep -B2 "\.item()" <code_path> --include="*.py" -rn | grep -E "for |while "
 
+# ═══ 【GPU→NPU 迁移专项】第八章 7 个方法 ═══
+# 8.1 mask 预计算：每层/每 step 重建 causal 或 additive mask
+grep -rn "torch\.triu\|torch\.tril\|attn_mask\|causal_mask\|(1 - .*mask" <code_path> --include="*.py"
+grep -rn "for .*layer\|for .*block\|for .*step" <code_path> --include="*.py" -A10 | grep -E "mask.*=|triu|tril"
+# 8.2 冗余同步：循环内 .cpu()/.item()/.numpy()/冗余 .to()
+grep -rn "\.cpu()\|\.item()\|\.numpy()\|torch\.tensor(.*device" <code_path> --include="*.py"
+grep -rn "\.to(.*device)\|torch\.\(float\|half\|bfloat\)" <code_path> --include="*.py" | grep -E "for |while "
+# 8.3 torch.matmul 末维为 1
+grep -rn "torch\.matmul\|\.matmul(\|@ " <code_path> --include="*.py"
+# 8.4 advanced indexing（布尔索引后归约）
+grep -rn "\[mask\]\|\[valid\|\[.*mask.*\]" <code_path> --include="*.py"
+grep -rn "\[.*mask.*\]" <code_path> --include="*.py" | grep -E "\.sum\(|\.mean\(|\.numel\("
+# 8.5 Cast 往返
+grep -rn "\.float()\|\.bfloat16()\|\.half()\|torch\.float" <code_path> --include="*.py"
+# 8.6 batchmatmul（结合 profiler 的 aic_mac_ratio < 10% 判定）
+grep -rn "matmul\|einsum\|bmm\|@" <code_path> --include="*.py" | grep -E "None, None|:, :, None"
+# 8.7 解三角矩阵专用算子
+grep -rn "solve_triangular\|linalg\.solve\|cholesky_solve\|lu_solve" <code_path> --include="*.py"
+
 # ═══ P1：算子效率 ═══
 grep -rn "torch\.inverse\|torch\.pinverse" <code_path> --include="*.py"
 grep -rn "np\.where.*==.*for " <code_path> --include="*.py"
 
-# ═══ P1：nn.Conv2d / nn.BatchNorm2d 循环 → TransData 转换开销（案例 3.9）═══
+# ═══ P1：nn.Conv2d / nn.BatchNorm2d 循环 → TransData 转换开销（案例 3.10）═══
 # 循环内逐个调用 nn.Conv2d / nn.BatchNorm2d，每轮触发 NCHW↔5HD 格式转换
 # 修复：封装 cloud_conv2d/cloud_batch_norm 为 myconv2d/mybatchnorm，循环内保持 5HD 格式
 grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
@@ -398,15 +439,19 @@ grep -rn "def collate_fn" <code_path> --include="*.py"
 grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep "__getitem__"
 ```
 
-#### 2.2 实战高频三案例速查
+#### 2.2 高频案例速查
 
-以下是经过某多任务模型实际验证的三大高频案例，扫描命中时应优先排查：
+以下是经过实测验证的高频案例，扫描命中时应优先排查：
 
 | # | 反模式 | 特征代码 | 根因 | 修复方案 | 实测收益 |
 |---|--------|---------|------|---------|---------|
 | R1 | 设备往返 | `xxx.cpu().op().cuda()` | 两次 PCIe 往返 + NPU 小 Kernel 调度风暴 | 去掉 `.cpu().cuda()`，直接在 NPU 执行 | **↓8.1%**（4.89→4.49s 的主要贡献者） |
 | R2 | 碎片化 H2D | 嵌套循环中逐个 `to_device` | 60+ 次独立传输，事务开销 >> 数据量 | 合并为批量操作，1 次大批量连续传输 | 减少 PCIe 碎片，提升 DMA 效率 |
 | R3 | np.where 全量扫描 | `np.where(flag == idx) for idx in range(G)` | O(N×G) 复杂度，DataLoader 阻塞 | 改用 `defaultdict(list)` 一次遍历 O(N) | 消除 Straggler 效应 |
+| R4 | 布尔索引后归约 | `target[mask].float().sum()` | 随机访存落到 AI_CPU，无法向量化 | 改 `(mask.float() * target).sum()` | 同类案例 81ms→0.17ms/call |
+| R5 | 循环内重复同步 | 循环里 `.cpu()` / `.item()` / 冗余 `.to()` | 每次同步排空整条流水线 | 预计算 + 延迟同步 + 循环外一次性校验 | 同步 5238→738，150.1s→7.8s |
+| R6 | 退化矩阵乘 | 右矩阵末维为 1 的 `matmul` / `BatchMatMulV2` MAC<10% | cube 16×16×16 基本块喂不满 | `mul` + `sum(-1)` / `reducesum(-2)` | 单算子 31ms；整网单步 -500ms |
+| R7 | 专用算子缺失 | `MatrixTriangularSolve` 走 AI_CPU | 逐行依赖的回代在 CPU 上串行 | 直接替换算子团队自研算子 | 0.9→0.6ms（33%）、82→19ms（77%） |
 
 #### 2.3 案例匹配
 

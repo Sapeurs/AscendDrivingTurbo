@@ -240,6 +240,7 @@ public:
         // 支持的硬件平台
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+        this->AICore().AddConfig("ascend950");
     }
 };
 

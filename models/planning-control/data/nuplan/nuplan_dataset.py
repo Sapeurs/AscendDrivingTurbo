@@ -645,9 +645,26 @@ def prepare_nuplan_samples(db_paths, num_samples=200, per_db=5, seed=0, use_map=
     return samples
 
 
+def load_cache(cache_path):
+    """读缓存：既支持单个 .pt，也支持分片目录（<dir>/part-00.pt …）。
+
+    --shard 写出来的就是目录，早期这里直接 torch.load(path)，
+    传目录会抛 PermissionError（Windows）或 IsADirectoryError。
+    """
+    if os.path.isdir(cache_path):
+        parts = sorted(glob.glob(os.path.join(cache_path, "*.pt")))
+        if not parts:
+            raise FileNotFoundError(f"{cache_path} 下没有 part-*.pt 分片")
+        samples = []
+        for p in parts:
+            samples.extend(torch.load(p, map_location="cpu", weights_only=False))
+        return samples
+    return torch.load(cache_path, map_location="cpu", weights_only=False)
+
+
 class NuPlanDataset(Dataset):
     def __init__(self, cache_path):
-        self.samples = torch.load(cache_path, map_location="cpu", weights_only=False)
+        self.samples = load_cache(cache_path)
 
     def __len__(self):
         return len(self.samples)
@@ -732,14 +749,9 @@ def main():
     args = ap.parse_args()
 
     if args.stats:
-        if os.path.isdir(args.out):                     # 分片缓存：拼起来看
-            parts = sorted(glob.glob(os.path.join(args.out, "*.pt")))
-            samples = []
-            for p in parts:
-                samples.extend(torch.load(p, map_location="cpu", weights_only=False))
-            print(f"[stats] {args.out}：{len(parts)} 个分片")
-        else:
-            samples = torch.load(args.out, map_location="cpu", weights_only=False)
+        samples = load_cache(args.out)
+        if os.path.isdir(args.out):
+            print(f"[stats] {args.out}：{len(glob.glob(os.path.join(args.out, '*.pt')))} 个分片")
         print_stats(samples)
         return 0
 

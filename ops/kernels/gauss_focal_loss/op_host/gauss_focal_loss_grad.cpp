@@ -157,6 +157,7 @@ public:
         this->AICore().SetTiling(optiling::gauss_focal_loss_grad_tiling);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+        this->AICore().AddConfig("ascend950");
     }
 };
 OP_ADD(GaussFocalLossGrad);
