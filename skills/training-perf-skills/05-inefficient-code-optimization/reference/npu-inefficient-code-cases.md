@@ -996,6 +996,89 @@ for step in range(50):
 
 ---
 
+### 案例 5.4：去掉冗余 `clone()` — 一次完整内存拷贝 + 一个核
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（含峰值显存下降，缓解分配器碎片压力）
+
+**通俗版**：`clone()` = 一次完整内存拷贝 + 一个核。很多人为了"保险"到处加 clone，其实只有**后续要做 inplace 修改且不能影响原张量**时才需要。
+
+**案例 1：删掉"保险式"拷贝**
+```python
+# 反例
+x = x.clone()
+y = x.relu()
+
+# 正例：relu 返回新张量，不改 x，clone 纯属多余
+y = x.relu()
+```
+
+**案例 2：真需要 clone 的场景（不能删）**
+```python
+grad_sum = grad.clone()      # 后面要 inplace 累加，必须隔离
+buf.copy_(src)               # copy_ 要求存储不重叠
+```
+
+**案例 3：contiguous 也要审查**
+```python
+# 反例：transpose 后习惯性 contiguous
+x = x.transpose(1, 2).contiguous()
+
+# 正例：若下游 matmul 能直接吃 strided 布局，去掉 contiguous
+# （只在确实被算子要求连续内存时才 contiguous）
+```
+
+> 与案例 5.2「频繁冗余 contiguous()」同向：先确认下游算子是否真的要求连续内存，再决定是否调用。
+
+**根因**：
+- `clone()` = 分配新内存 + 一次全量数据拷贝 + 一次 kernel launch
+- 训练热路径中峰值显存瞬间翻倍，持续制造大块分配/释放，加剧分配器碎片（与 03 显存优化 skill 互补）
+
+**排查方法**：全局搜 `clone()` / `contiguous()` / `cpu()`，逐个问："这一步删掉，原张量是否会被意外改写"。
+
+---
+
+### 案例 5.5：减少 slice / cat — 中间张量、小核与内存不连续
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（cat 出现频次高、层数深时可达 5%）
+
+**通俗版**：`cat` 和 `slice` 本身不贵，但**频繁使用会制造一堆中间张量 + 一堆小核 + 破坏内存连续性**，导致后续算子吃不到连续内存、带宽白白浪费。
+
+**案例 1：QKV 一次大线性**
+```python
+# 反例：分开算再拼
+q = linear_q(x); k = linear_k(x); v = linear_v(x)
+qkv = torch.cat([q, k, v], dim=-1)
+
+# 正例：一次大线性 + 切分（大 GEMM 效率更高，且只需一次分配）
+qkv = linear_qkv(x)
+q, k, v = qkv.chunk(3, dim=-1)
+```
+
+**案例 2：KV Cache 预分配 buffer**
+```python
+# 反例：反复 cat 造序列
+seq = torch.cat([prefix, new_tok, suffix], dim=1)   # 每步一次全量拷贝
+
+# 正例：预分配连续 buffer，写入指定偏移
+buf[:, pos:pos + L, :] = new_tok                     # 原地写，零 cat
+```
+
+**案例 3：多分支结果合并**
+```python
+# 反例：分支里各自 cat
+res = torch.cat([a[:, :d], b[:, :d]], dim=-1)
+
+# 正例：预分配输出张量 + 切片写入
+out = torch.empty(B, 2 * d, device=x.device)
+out[:, :d] = a[:, :d]; out[:, d:] = b[:, :d]
+```
+
+**根因**：
+- `torch.cat` 每次新分配输出并把每个分片全量拷贝；`slice` 产生非连续 view，下游可能再触发隐式 contiguous 拷贝（见 5.1）
+- 多个小 GEMM/小核 launch 开销叠加；合并为一次大 GEMM 同向受益（见 6.1 矩阵拼接减少 kernel launch）
+
+---
+
 ## 六、小 Tensor + 高 Kernel Launch 开销
 
 > NPU 的 Kernel Launch 开销比 GPU 更显著，对小 tensor 的频繁操作会导致严重的性能问题。
@@ -2584,11 +2667,13 @@ train_dataloader = dict(
 - [ ] 是否有 Python `while` 循环可以用 numpy 向量化替代？
 - [ ] 是否有 `try/except FileNotFoundError` 可以用 `is_file()` 预检替代？
 
-### P2：非连续 Tensor
+### P2：非连续 Tensor 与冗余拷贝
 
 - [ ] 是否有 `permute` 后立即 `view` 触发隐式 `contiguous()`？
 - [ ] 是否有冗余的频繁 `contiguous()` 调用？
 - [ ] 循环内是否有不变条件下的 reshape / `.to()` / 常开 profiling？（应外提或条件化，见 5.3）
+- [ ] 是否有"保险式" `clone()`？（仅后续 inplace 修改且需隔离时才保留，全局搜 `clone()`/`contiguous()`/`cpu()` 逐个审查，见 5.4）
+- [ ] 热路径中是否频繁 slice 后 `torch.cat` 拼回？（应改大线性合并 / 预分配 buffer + 切片写入，见 5.5）
 
 ### P2：小 Tensor + Kernel Launch
 
@@ -2674,6 +2759,8 @@ train_dataloader = dict(
 | 4.3 | `FileNotFoundError` 异常路径 | 1-3% |
 | 4.5 | Python `while` 循环可向量化 | 2-5% |
 | 5.1 | `permute()` 后立即 `view()` 隐式拷贝 | 2-5% |
+| 5.4 | 冗余 `clone()` 保险式拷贝（含 contiguous 审查） | 1-3% |
+| 5.5 | 频繁 slice/cat 中间张量（QKV 合并 / KV Cache 预分配 / 多分支预分配写回） | 1-5% |
 | 6.2 | `forward` 中 `synchronize()` 埋点 | 3-5% |
 | 7.2 | 静态文件重复读取无缓存（同 4.2） | 3-5% |
 | 7.3 | `FileNotFoundError`（同 4.3） | 1-3% |
