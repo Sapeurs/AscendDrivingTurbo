@@ -726,6 +726,42 @@ permute 本身零拷贝（只改 stride 元数据），adapter 检测到非连�
 
 ---
 
+### 案例 3.11：`torch.inverse` 替换为 NPU 专用融合算子 `ad_driving.cloud_solve_inv`
+
+> **严重度：🔴 P0 关键** | **预估收益：5-10%**（消除 LU 分解多算子调度，单次融合 kernel 完成矩阵求逆）
+
+**问题代码**：
+```python
+# 反模式：torch.inverse 在 NPU 上走通用 LU 分解路径，拆解为多个小算子频繁 Launch
+result = torch.inverse(matrix)
+```
+
+**根因**：
+- `torch.inverse` 在 NPU 上未走专用路径，拆解为 LU 分解 + 三角求解等大量小算子，频繁 Launch
+- AI Core 利用率极低，70%+ 时间浪费在调度开销（同案例 3.1）
+
+**修复方案**：
+```python
+# 使用 NPU 专用融合算子 ad_driving.cloud_solve_inv
+# （对应 mx_driving.matrix_inverse，单次融合 kernel 完成矩阵求逆）
+import ad_driving
+
+result = ad_driving.cloud_solve_inv(matrix)
+```
+
+**算子特性**：
+- 输入 `(*, N, N)`，支持 float32/float16，输出同形状同 dtype，满足 `x @ y = I`
+- 正向：单次融合 kernel `npu_cloud_solve_inv`，消除 LU 分解的多算子调度
+- 反向：自定义梯度公式 `grad_x = -(y^T @ grad_out @ y^T)`（`y = inv(x)`），无需重新求逆
+- 相比早期 `mx_driving.npu_inverse_matrix`，修复了 shape 兼容性问题，支持任意 batch 维度
+
+**注意事项**：
+- 需安装 `ad_driving` 包（AscendDrivingTurbo 项目）并配置自定义算子路径（`ASCEND_CUSTOM_OPP_PATH`）
+- 与案例 3.1 的关系：3.1 描述了问题并建议使用专用算子，本案例提供具体算子实现
+- 与案例 1.2 的关系：若同时存在 `.cpu().cuda()` 设备往返，应先消除往返（案例 1.2），再替换为专用算子
+
+---
+
 ## 四、CPU 端低效算法
 
 > 数据加载和预处理在 CPU 端执行，其效率直接影响 DataLoader 能否及时为 NPU 供数据。
@@ -2596,7 +2632,7 @@ train_dataloader = dict(
 
 ## 附录：影响评估总表
 
-### 🔴 P0 关键（必须立即修复）— 17 个案例（含 1 个交叉引用）
+### 🔴 P0 关键（必须立即修复）— 18 个案例（含 1 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 | 实测数据 |
 |------|---------|---------|---------|
@@ -2606,6 +2642,7 @@ train_dataloader = dict(
 | 1.8 | 循环内每层每步 D2H 取值再搬回（同步屏障叠加） | 20-25% | 同步 5238 → 738 次，150.1s → 7.8s |
 | 2.1 | 嵌套循环逐个 `to_device` | 3-5% | 60+ 次 H2D/step |
 | 3.1 | `torch.inverse` LU 分解低效 | 5-10% | 70%+ 调度开销 |
+| 3.11 | `torch.inverse` 替换为 `ad_driving.cloud_solve_inv` 融合算子 | 5-10% | 消除 LU 分解多算子调度 |
 | 3.2 | `reshape`+`permute`+`flatten` 隐式拷贝 | 5-8% | reshape 热点 1.2s |
 | 3.3 | `np.where` O(N×G) 全量扫描 | 5-8% | Straggler 7.3s vs 4.4s |
 | 3.4 | 多维高级索引/散射 → AI_CPU 回退 | 35-40% | 81ms → 0.17ms/call，244s → 1.5s |
@@ -2677,4 +2714,4 @@ train_dataloader = dict(
 
 ---
 
-> **案例总数**：61 个独立案例 + 3 个交叉引用（🔴 P0: 16 个独立 + 1 个引用, 🟡 P1: 40 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **案例总数**：62 个独立案例 + 3 个交叉引用（🔴 P0: 17 个独立 + 1 个引用, 🟡 P1: 40 个独立 + 2 个引用, 🟢 P2: 5 个）
