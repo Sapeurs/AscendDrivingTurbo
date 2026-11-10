@@ -9,6 +9,8 @@
 - [一、D2H / H2D 同步反模式（最高优先级）](#一d2h--h2d-同步反模式最高优先级)
 - [二、碎片化设备间拷贝](#二碎片化设备间拷贝)
 - [三、算子在 NPU 上的效率差异](#三算子在-npu-上的效率差异)
+  - [3.1-3.8 算子效率与适配](#案例-31torchinverse-lu-分解路径低效)
+  - [3.9 nn.Conv2d/nn.BatchNorm2d 循环引起 TransData 转换消除](#案例-39nnconv2d--nnbatchnorm2d-循环引起的-transdata-转换消除)
 - [四、CPU 端低效算法](#四cpu-端低效算法)
 - [五、非连续 Tensor 与隐式数据拷贝](#五非连续-tensor-与隐式数据拷贝)
 - [六、小 Tensor + 高 Kernel Launch 开销](#六小-tensor--高-kernel-launch-开销)
@@ -644,6 +646,284 @@ bev_pooled_feat.backward(torch.ones_like(bev_pooled_feat))
 ```
 **建议：**
 替换bev_pool_v2时，应该关注bev_pool_v2调用前的计算部分，一般叫voxel_pooling_prepare_v2函数，保留ranks_feat，ranks_depth，ranks_bev计算部分，去除之后的排序，interval_lengths和interval_starts的相关计算。
+
+---
+
+### 案例 3.9：`nn.Conv2d` / `nn.BatchNorm2d` 循环引起的 TransData 转换消除
+
+> **严重度：🟡 P1 重要** | **预估收益：3-8%**（消除循环内 N×4 次 TransData，降至 0 次；最终输出 1 次 5HD→NCHW）
+
+**问题代码**：
+```python
+# 反模式：conv2d + batchnorm 循环结构，每轮都触发 NCHW↔5HD 格式转换
+# 标准 nn.Conv2d / nn.BatchNorm2d 要求 NCHW 格式输入
+# NPU 底层 Conv2d / BN 算子高效路径需要 5HD（NCHWD）格式
+# → GE 在每轮循环中自动插入 TransData: NCHW→5HD（输入）+ 5HD→NCHW（输出）
+# N 轮 conv+bn 循环 = N × 4 次 TransData（每轮 conv 输入/输出各 1 次 + bn 输入/输出各 1 次）
+
+conv_list = [nn.Conv2d(C_in, C_out, 3, padding=1).npu() for _ in range(N)]
+bn_list = [nn.BatchNorm2d(C_out).npu() for _ in range(N)]
+
+features = []
+for i in range(N):
+    out = conv_list[i](x)          # TransData: NCHW→5HD → Conv2d → TransData: 5HD→NCHW
+    out = bn_list[i](out)          # TransData: NCHW→5HD → BN → TransData: 5HD→NCHW
+    features.append(out)
+```
+
+**根因**：
+- **TransData 是 NPU 特有的格式转换算子**：标准 `nn.Conv2d` / `nn.BatchNorm2d` 的输入/输出为 NCHW（4D）格式，而 NPU 底层 Conv2d / BN 算子高效路径需要 5HD（NCHWD，5D）格式。GE 在每次算子调用时自动插入 TransData 节点做隐式格式转换
+- **循环内逐次调用放大 TransData 次数**：N 轮 conv+bn 循环产生 N×4 次 TransData
+- **TransData 本身无有效计算**：纯粹的数据搬运算子，占用 AI Core 时间但不对数据做任何数值变换
+
+**关键发现**：`turing_cloud_ops` 模块提供的 `cloud_conv2d` 和 `cloud_batch_norm` 算子**原生支持 5HD 格式输入输出**。将 `nn.Conv2d` / `nn.BatchNorm2d` 继承重写为 `myconv2d` / `mybatchnorm`，替换后在整个数据流内全部使用 5HD 格式流转，最终输出时统一转回 NCHW。TransData 从 N×4 降至 **0 次**（循环内）+ **1 次**（最终输出转换）。
+
+**修复方案**：
+
+**Step 1：继承 `nn.Conv2d` / `nn.BatchNorm2d` 封装 `myconv2d` / `mybatchnorm`**
+
+```python
+# my_ops.py
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+from torch.nn.modules.utils import _pair
+from torch.overrides import has_torch_function_variadic, handle_torch_function
+from typing import Optional, Sequence
+import turing_cloud_ops
+import torch_npu
+
+
+# ─── myconv2d：继承 nn.Conv2d，仅重写 _conv_forward ───
+
+class myconv2d(nn.Conv2d):
+    """继承 nn.Conv2d，替换 _conv_forward 为 cloud_conv2d 调用。
+    接口与 nn.Conv2d 完全兼容（__init__ 不变），支持 5HD 格式直通。"""
+
+    def _conv_forward(self, input: Tensor, weight: Tensor, bias: Optional[Tensor]):
+        if self.padding_mode != "zeros":
+            return F.conv2d(
+                F.pad(
+                    input, self._reversed_padding_repeated_twice, mode=self.padding_mode
+                ),
+                weight,
+                bias,
+                self.stride,
+                _pair(0),
+                self.dilation,
+                self.groups,
+            )
+        return turing_cloud_ops.cloud_conv2d(
+            input, weight, bias, self.stride, self.padding,
+            (self.dilation[0],), False, self.groups
+        )
+
+    def forward(self, input: Tensor) -> Tensor:
+        return self._conv_forward(input, self.weight, self.bias)
+
+
+# ─── nn_function_mybatch_norm：cloud_batch_norm 的函数式封装 ───
+
+def nn_function_mybatch_norm(
+    input: Tensor,
+    running_mean: Optional[Tensor],
+    running_var: Optional[Tensor],
+    weight: Optional[Tensor] = None,
+    bias: Optional[Tensor] = None,
+    training: bool = False,
+    momentum: float = 0.1,
+    eps: float = 1e-5,
+) -> Tensor:
+    if has_torch_function_variadic(input, running_mean, running_var, weight, bias):
+        return handle_torch_function(
+            F.batch_norm,
+            (input, running_mean, running_var, weight, bias),
+            input,
+            running_mean,
+            running_var,
+            weight=weight,
+            bias=bias,
+            training=training,
+            momentum=momentum,
+            eps=eps,
+        )
+    if training:
+        _verify_batch_size(input.size())
+    result = turing_cloud_ops.cloud_batch_norm(
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        training,
+        momentum,
+        eps
+    )
+    return result[0]
+
+
+def _verify_batch_size(size):
+    size_prods = size[0]
+    for i in range(len(size) - 2):
+        size_prods *= size[i + 1]
+    if size_prods == 1:
+        raise ValueError("Expected more than 1 value per channel when training")
+
+
+# ─── mybatchnorm：继承 nn.BatchNorm2d，仅重写 forward ───
+
+class mybatchnorm(nn.BatchNorm2d):
+    """继承 nn.BatchNorm2d，替换 forward 为 cloud_batch_norm 调用。
+    接口与 nn.BatchNorm2d 完全兼容（__init__ 不变），支持 4D/5D 输入。"""
+
+    def _check_input_dim(self, input):
+        if input.dim() != 4 and input.dim() != 5:
+            raise ValueError(f"expected 4D or 5D input (got {input.dim()}D input)")
+
+    def forward(self, input: Tensor) -> Tensor:
+        # self._check_input_dim(input)  # 放宽维度检查，允许 5HD（5D）输入
+        if self.momentum is None:
+            exponential_average_factor = 0.0
+        else:
+            exponential_average_factor = self.momentum
+
+        if self.training and self.track_running_stats:
+            if self.num_batches_tracked is not None:
+                self.num_batches_tracked.add_(1)
+            if self.momentum is None:
+                exponential_average_factor = 1.0 / float(self.num_batches_tracked)
+            else:
+                exponential_average_factor = self.momentum
+
+        if self.training:
+            bn_training = True
+        else:
+            bn_training = (self.running_mean is None) and (self.running_var is None)
+
+        return nn_function_mybatch_norm(
+            input,
+            self.running_mean if not self.training or self.track_running_stats else None,
+            self.running_var if not self.training or self.track_running_stats else None,
+            self.weight,
+            self.bias,
+            bn_training,
+            exponential_average_factor,
+            self.eps,
+        )
+```
+
+**Step 2：在 HeNet 数据流中替换，5HD 全程流转，最终输出转回 NCHW**
+
+```python
+# HeNet forward — 替换后，整个数据流内全部使用 5HD 格式流转
+
+def trans_5hd_to_nchw(input, padding_start):
+    """将 5HD 格式 tensor 转回 NCHW 格式"""
+    c = input.shape[1] * input.shape[4]
+    result = input.permute(0, 1, 4, 2, 3).contiguous().reshape(
+        input.shape[0], c, input.shape[2], input.shape[3]
+    )
+    if c > padding_start:
+        result = result[:, :padding_start, :, :]
+    result = torch_npu.npu_format_cast(result, 2)  # 2 = NCHW format
+    return result
+
+
+class HeNet(nn.Module):
+    # ... __init__ 中将 nn.Conv2d → myconv2d, nn.BatchNorm2d → mybatchnorm ...
+
+    def forward(self, x):
+        if isinstance(x, Sequence) and len(x) == 1:
+            x = x[0]
+
+        # 所有 stages 内部使用 myconv2d / mybatchnorm
+        # cloud_conv2d / cloud_batch_norm 原生支持 5HD，数据全程保持 5HD 格式
+        # 循环内 0 次 TransData
+        for idx in range(len(self.stages)):
+            x = self.stages[idx](x)
+
+        # 最终输出：5HD → NCHW（仅 1 次转换）
+        if device_type == "NPU" and x.dim() == 5:
+            x = trans_5hd_to_nchw(x, self.norm.weight.shape[0])
+
+        return x
+```
+
+**修复前后对比**：
+
+```
+修复前（nn.Conv2d + nn.BatchNorm2d 循环）:
+  NCHW → [TransData→5HD → Conv2d → TransData→NCHW] → [TransData→5HD → BN → TransData→NCHW] × N轮
+  TransData 次数 = N × 4（循环内每轮 4 次）
+
+修复后（myconv2d + mybatchnorm，5HD 全程流转）:
+  NCHW → [cloud_conv2d(5HD) → cloud_batch_norm(5HD)] × N轮 → trans_5hd_to_nchw(1次)
+  TransData 次数 = 0（循环内）+ 1（最终输出转换）
+```
+
+| 方案 | 循环内 TransData | 最终输出转换 | 总 TransData | 实现难度 |
+|------|-----------------|-------------|-------------|---------|
+| 原始（nn.Conv2d + nn.BatchNorm2d 循环） | N × 4 | 0 | N × 4 | — |
+| 修复（myconv2d + mybatchnorm，5HD 流转） | **0** | **1** | **1** | 中（继承重写 + 转换函数） |
+
+**封装设计要点**：
+
+| 设计点 | 说明 |
+|--------|------|
+| 继承而非重写 | `myconv2d(nn.Conv2d)` / `mybatchnorm(nn.BatchNorm2d)` 继承父类，`__init__` 完全不变，仅重写 `_conv_forward` / `forward` |
+| 接口兼容 | 参数、属性、`state_dict` 与 `nn.Conv2d` / `nn.BatchNorm2d` 完全一致，可直接 `load_state_dict` |
+| 5D 输入支持 | `mybatchnorm._check_input_dim` 放宽为 4D 或 5D，允许 5HD（5D）输入直通 |
+| cloud_batch_norm 返回值 | 返回 tuple，`result[0]` 为输出 tensor |
+| padding_mode 处理 | `myconv2d._conv_forward` 中 `padding_mode != "zeros"` 时回退到标准 `F.conv2d` |
+| torch_function 兼容 | `nn_function_mybatch_norm` 处理 `has_torch_function_variadic` 分发 |
+| 转换函数 | `trans_5hd_to_nchw`：permute(0,1,4,2,3) → reshape → slice(去 padding) → format_cast(NCHW) |
+
+**替换操作**：
+```bash
+# Step 1: 检查代码中循环内 Conv2d/BatchNorm 调用
+grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
+
+# Step 2: 全局替换（仅在循环结构 / HeNet 数据流中）
+# nn.Conv2d → myconv2d
+grep -rn "nn\.Conv2d" <code_path> --include="*.py"
+# nn.BatchNorm2d → mybatchnorm
+grep -rn "nn\.BatchNorm2d" <code_path> --include="*.py"
+
+# Step 3: 在最终输出处添加 5HD→NCHW 转换
+grep -rn "def forward" <code_path> --include="*.py" -A20 | grep -B5 "stages\|self\.norm"
+```
+
+**验证方法**：
+```bash
+# 检查 turing_cloud_ops 是否可用
+python -c "import turing_cloud_ops; print('cloud_conv2d:', hasattr(turing_cloud_ops, 'cloud_conv2d')); print('cloud_batch_norm:', hasattr(turing_cloud_ops, 'cloud_batch_norm'))"
+
+# 用 Profiling 确认 TransData 大幅减少
+# 修复前：N×4 个 TransData 算子节点
+# 修复后：0 个循环内 TransData，仅 1 次 trans_5hd_to_nchw
+
+# 确认权重加载兼容
+python -c "
+from my_ops import myconv2d, mybatchnorm
+import torch
+conv = myconv2d(64, 128, 3, padding=1)
+bn = mybatchnorm(128)
+print('conv.weight shape:', conv.weight.shape)  # 应与 nn.Conv2d 一致
+print('bn.weight shape:', bn.weight.shape)      # 应与 nn.BatchNorm2d 一致
+print('state_dict keys:', list(conv.state_dict().keys()))  # 应与 nn.Conv2d 一致
+"
+```
+
+**注意事项**：
+- `myconv2d` / `mybatchnorm` 继承自 `nn.Conv2d` / `nn.BatchNorm2d`，`__init__` 参数完全不变，替换时只需改类名
+- `mybatchnorm._check_input_dim` 放宽为允许 4D 和 5D 输入（注释掉或修改原 4D 限制）
+- `cloud_batch_norm` 返回 tuple，取 `result[0]` 作为输出
+- `trans_5hd_to_nchw` 的 `padding_start` 参数为实际通道数（`self.norm.weight.shape[0]`），用于去除 5HD 格式的 C 维 padding
+- `torch_npu.npu_format_cast(result, 2)` 中 `2` 表示 NCHW format
+- 权重加载：`state_dict` 的 key 与 `nn.Conv2d` / `nn.BatchNorm2d` 完全一致，可直接 `load_state_dict`
+- `turing_cloud_ops` 模块需在 NPU 环境中可用（`import turing_cloud_ops`）
+- 非循环/非 HeNet 数据流中的 `nn.Conv2d` / `nn.BatchNorm2d` 无需替换（单次调用的 TransData 开销可忽略）
 
 ---
 

@@ -5,7 +5,7 @@
 # ============================================================
 name: inefficient-code-optimize
 description: >
-  昇腾 NPU 低效代码优化 Skill。基于 44 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
+  昇腾 NPU 低效代码优化 Skill。基于 63 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
   生成优化方案并按优先级排序；通过 SSH 远程训练验证每个方案的收益，迭代对比选出最优方案，
   输出量化对比报告。
   **适用范围**: 仅针对昇腾 NPU 训练优化，不适用于 GPU 训练。
@@ -170,7 +170,7 @@ supported_agents:
 
 | 能力 | 说明 |
 |------|------|
-| ✅ 代码扫描 | 基于 62 个案例的排查清单，扫描代码中的性能反模式 |
+| ✅ 代码扫描 | 基于 63 个案例的排查清单，扫描代码中的性能反模式 |
 | ✅ 排查报告 | 生成 Top 低效代码列表、优化方案、优先级排序 |
 | ✅ 代码修改 | 按优化方案修改源代码 |
 | ✅ 远程训练 | 通过 SSH 在 NPU 环境执行训练，支持中途终止 |
@@ -378,6 +378,11 @@ grep -B2 "\.item()" <code_path> --include="*.py" -rn | grep -E "for |while "
 # ═══ P1：算子效率 ═══
 grep -rn "torch\.inverse\|torch\.pinverse" <code_path> --include="*.py"
 grep -rn "np\.where.*==.*for " <code_path> --include="*.py"
+
+# ═══ P1：nn.Conv2d / nn.BatchNorm2d 循环 → TransData 转换开销（案例 3.9）═══
+# 循环内逐个调用 nn.Conv2d / nn.BatchNorm2d，每轮触发 NCHW↔5HD 格式转换
+# 修复：封装 cloud_conv2d/cloud_batch_norm 为 myconv2d/mybatchnorm，循环内保持 5HD 格式
+grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
 
 # ═══ P1：CPU 端算法（shapely）═══
 grep -rn "Point(" <code_path> --include="*.py" | grep -v "shapely.points"
