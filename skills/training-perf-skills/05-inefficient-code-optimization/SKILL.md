@@ -420,6 +420,11 @@ grep -rn "solve_triangular\|linalg\.solve\|cholesky_solve\|lu_solve" <code_path>
 grep -rn "torch\.inverse\|torch\.pinverse" <code_path> --include="*.py"
 grep -rn "np\.where.*==.*for " <code_path> --include="*.py"
 
+# ═══ P1：nn.Conv2d / nn.BatchNorm2d 循环 → TransData 转换开销（案例 3.10）═══
+# 循环内逐个调用 nn.Conv2d / nn.BatchNorm2d，每轮触发 NCHW↔5HD 格式转换
+# 修复：封装 cloud_conv2d/cloud_batch_norm 为 myconv2d/mybatchnorm，循环内保持 5HD 格式
+grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
+
 # ═══ P1：CPU 端算法（shapely）═══
 grep -rn "Point(" <code_path> --include="*.py" | grep -v "shapely.points"
 grep -rn "\.contains(.*Point\|\.intersects\|\.distance" <code_path> --include="*.py"
