@@ -23,6 +23,10 @@ __all__ = [
     "nms_rotated_dist",
     "NmsRotatedDistModel",
     "npu_pad_replicate",
+    "npu_max_pool2d",
+    "npu_lmax",
+    "npu_lmin",
+    "npu_local_max_min",
     "in_group_inds",
     "gauss_focal_loss",
 	"npu_dot_prod_with_idx",
@@ -69,6 +73,7 @@ from .ops.collision_segment import collision_segment, collision_segment_lane, co
 from .ops.l2_distance import l2_distance
 from .ops.nms_rotated_dist import nms_rotated_dist, NmsRotatedDistModel
 from .ops.pad_replicate import pad_replicate
+from .ops.max_pool2d import npu_max_pool2d, npu_lmax, npu_lmin, npu_local_max_min
 from .ops.in_group_inds import in_group_inds
 from .ops.gauss_focal_loss import gauss_focal_loss
 from .ops.dot_prod_with_idx import npu_dot_prod_with_idx
@@ -91,8 +96,10 @@ def _set_env():
         soc_version = dsmi.chip_version_h()
         # 判断是否为A5
         if soc_version and ("95" in soc_version or soc_version == "Ascend950PR"):
-            customize = "customize_arch35"
-            opapi_name = "libcust_opapi_arch35.so"
+            # arch35 专用包缺失时回退通用 customize 包（dynamic TBE kernel 可跨架构执行）
+            if os.path.exists(os.path.join(ad_driving_root, "packages", "vendors", "customize_arch35")):
+                customize = "customize_arch35"
+                opapi_name = "libcust_opapi_arch35.so"
     except Exception:
         warnings.warn("Failed to get chip version, falling back to default logic.")
 
