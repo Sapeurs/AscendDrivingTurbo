@@ -430,6 +430,16 @@ grep -rn "np\.where.*==.*for " <code_path> --include="*.py"
 # 修复：封装 cloud_conv2d/cloud_batch_norm 为 myconv2d/mybatchnorm，循环内保持 5HD 格式
 grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
 
+# ═══ P0/P1：CPU 端算法（numpy 伪向量化 / 多键排序 / 热点 Python 循环）═══
+# 案例 4.6：np.vectorize 逐元素调用 Python 函数（伪向量化），标签图单样本可达秒级
+#   修复：预填充 ignore_label + 掩码 + Fancy Indexing 查表
+grep -rn "np\.vectorize\|np\.frompyfunc" <code_path> --include="*.py"
+# 案例 4.7：np.lexsort 多键联合排序 → 线性化为一维索引 + 单趟 argsort
+grep -rn "np\.lexsort" <code_path> --include="*.py"
+# 案例 4.8：每样本热点纯 Python for 循环（无法向量化时）→ @nb.jit(nopython=True, cache=True)
+# 重点关注 __getitem__ / 预处理函数内的 for 循环，确认循环体是否有数据依赖
+grep -rn "for .* in range" <code_path> --include="*.py" -B5 | grep -E "def __getitem__|def process_|def generate"
+
 # ═══ P1：CPU 端算法（shapely）═══
 grep -rn "Point(" <code_path> --include="*.py" | grep -v "shapely.points"
 grep -rn "\.contains(.*Point\|\.intersects\|\.distance" <code_path> --include="*.py"
