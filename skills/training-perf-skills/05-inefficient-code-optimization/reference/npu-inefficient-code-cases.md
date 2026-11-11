@@ -24,6 +24,7 @@
   - [7.34 锁页内存与持久化 worker 配置方法](#案例-734如何配置代码启用锁页内存pin_memory与持久化-workerpersistent_workers)
 - [八、GPU→NPU 迁移的算子改写与专用算子替换](#八gpu-npu-迁移的算子改写与专用算子替换)
   - 8.1-8.8 八个改写方法（mask 预计算、同步消除、matmul→mul+sum、indexing→mask、Cast、batchmatmul、解三角矩阵、SyncBatchNorm 分布式统计量）
+- [九、优化器低效配置与融合优化](#九优化器低效配置与融合优化)
 - [附录：代码级排查清单](#附录代码级排查清单)
 - [附录：影响评估总表](#附录影响评估总表)
 
@@ -1186,6 +1187,176 @@ def find_valid_runs(mask, min_len=2):
         if end - start >= min_len
     ]
 ```
+
+---
+
+### 案例 4.6：`np.vectorize` 逐元素调用 Python 函数 — 伪向量化（改 Fancy Indexing 查表）
+
+> **严重度：🔴 P0 关键** | **预估收益：视标签图尺寸（100 万元素标签图约 1-2s/样本 → ~10ms，快 100x+；理论分析值，未实测）**
+
+**问题代码**：
+```python
+#  反模式：np.vectorize 包装"逐元素查表 + 范围判断"，每个元素一次完整 Python 调用
+def remap_label(self, labels, use_map_a):
+    def _remap(elem):
+        map_arr = self.map_arr_a if use_map_a else self.map_arr_b  #  循环不变量，却每元素判断一次
+        if 0 <= elem < 256:
+            return map_arr[elem]
+        else:
+            return self.ignore_label
+
+    remap = np.vectorize(_remap)  #  这一行性能开销巨大
+    return remap(labels)
+```
+
+**根因**：
+- `np.vectorize` 名字有极强的误导性：它**不做任何向量化**，只是 for 循环的便捷封装，对输入数组的每个元素调用一次 Python 函数。NumPy 官方文档明确写明 "provided primarily for convenience, not for performance"
+- 单元素综合开销量级 ~1-2μs，H×W 的标签图 = H×W 次调用：1024×1024 ≈ 100 万元素 → **单样本 1-2s 纯 Python 级开销**，发生在 DataLoader worker 中直接拖慢供数
+
+**修复方案**：
+```python
+def remap_label(self, labels, use_map_a):
+    map_arr = self.map_arr_a if use_map_a else self.map_arr_b
+    #  准备输出数组，默认填充 ignore_label（越界位置的值由预填充承担）
+    new_labels = np.full_like(labels, self.ignore_label)
+    #  创建掩码：只处理查表有效的标签范围 [0, 256)
+    valid_mask = (labels >= 0) & (labels < 256)
+    #  Fancy Indexing 一次性查表：map_arr[labels[valid_mask]] 一趟取出所有命中值
+    if valid_mask.any():
+        new_labels[valid_mask] = map_arr[labels[valid_mask]]
+    return new_labels
+```
+
+改写三要点：
+1. **越界语义改为"预填充 + 掩码"**：`np.full_like` 先把所有位置填成 `ignore_label`，只有掩码命中的位置才查表覆盖——与原 if/else 分支完全等价，但分支从"每元素一次"变成"一次全量掩码"
+2. **查表向量化**：`map_arr[labels[valid_mask]]` 是一次 C 级 gather（Fancy Indexing），所有元素的查表在一趟内存遍历内完成
+3. **循环不变量外提**：`map_arr` 的选择从每元素一次提到函数入口一次
+
+**注意事项**：
+- `np.full_like` 继承输入 dtype；若映射值可能超出 labels 的 dtype 范围（如 uint8 标签、映射值 > 255），改用 `np.full(labels.shape, self.ignore_label, dtype=map_arr.dtype)`
+- 原 `np.vectorize` 未指定 `otypes` 时，输出 dtype 由**第一个元素**的返回类型推断（首个元素越界返回 `ignore_label`、有效则返回 `map_arr` 的 dtype，两种路径推断结果不同），存在静默截断风险；显式构造输出数组后此隐患一并消除
+- 该模式可泛化：任何 `np.vectorize` / `np.frompyfunc` 包裹的"逐元素查表 + 范围判断"，都应改写为"预填充 + 掩码 + Fancy Indexing"。GPU 训练时此类开销常被 x86 CPU 余量掩盖，NPU 集群的 ARM CPU 上是 DataLoader 阻塞的高频来源
+
+---
+
+### 案例 4.7：`np.lexsort` 三维坐标多键排序 — 合并为一维索引后单趟 `argsort`
+
+> **严重度：🟡 P1 重要** | **预估收益：排序部分约 2-3x（多趟稳定排序 → 1 趟 1D argsort），叠加消除多余拼接拷贝；单样本节省几十-上百 ms（理论分析值）**
+
+**问题代码**：
+```python
+#  反模式：多键 lexsort 联合排序 + 先拼接大数组再整行重排
+def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_label):
+    #  点云坐标 clip 进感知范围后换算为体素索引 grid_ind [N, 3]（int32，取值 [0, grid_size)）
+    points_temp = np.clip(points[:, 0:3], seg_range[0:3], seg_range[3:])
+    intervals = (seg_range[3:] - seg_range[0:3]) / grid_size
+    intervals += 1e-6  #  in case of over bounding
+    grid_ind = np.floor((points_temp - seg_range[0:3]) / intervals).astype(np.int32)
+
+    processed_label = np.ones(grid_size, dtype=np.uint8) * ignore_label
+    #  先拼接大数组，再按排序结果整行重排：拼接 + 重排各一次全量拷贝
+    label_voxel_pair = np.concatenate([grid_ind, gt_labels], axis=1)
+    #  np.lexsort 需要对三个键（X, Y, Z）逐键联合排序，计算量较大
+    label_voxel_pair = label_voxel_pair[
+        np.lexsort((grid_ind[:, 0], grid_ind[:, 1], grid_ind[:, 2])), :
+    ]
+    processed_label = nb_voxel_fill(processed_label, label_voxel_pair)
+    return grid_ind, processed_label
+```
+
+**根因**：
+- `np.lexsort((x, y, z))` 的排序语义是"z 为主键、y 次之、x 最后"，实现上需要对多个键**逐键执行稳定间接排序**（3 个键 ≈ 3 趟 argsort + 排序间的置换传递），计算量约为单键 `argsort` 的 3 倍
+- 3 个键还是 `grid_ind[:, k]` 的**列切片（跨步内存）**，每趟排序的访存都不连续，进一步拉大与连续 1D 数组排序的差距
+- 排序前先 `np.concatenate([grid_ind, gt_labels])` 把大数组拼好再整行重排：拼接一次全量拷贝 + fancy-index 重排再一次全量拷贝，而排序键其实只占其中 3 列
+
+**修复方案**：
+```python
+def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_label):
+    #  ... grid_ind 的计算保持不变 ...
+    grid_ind = np.floor((points_temp - seg_range[0:3]) / intervals).astype(np.int32)
+
+    #  --- 优化开始 ---
+
+    #  1. 初始化输出（顺带用 np.full 替代 np.ones * ignore_label：省一次全量乘法）
+    processed_label = np.full(grid_size, ignore_label, dtype=np.uint8)
+
+    #  2. 把 (z, y, x) 字典序编码为一维扁平索引：z·(X·Y) + y·X + x
+    #     与 lexsort((x, y, z)) 的"先按 z、再按 y、再按 x"排序顺序完全等价
+    flatten_inds = (
+        grid_ind[:, 2] * (grid_size[0] * grid_size[1])
+        + grid_ind[:, 1] * grid_size[0]
+        + grid_ind[:, 0]
+    )
+
+    #  3. 单趟 1D argsort 替代多键 lexsort（同体素并列顺序敏感时用 kind='stable'）
+    sort_inds = np.argsort(flatten_inds)
+
+    #  4. 分别重排两个数组，避免"先拼接大数组再整行重排"的多余拷贝
+    grid_ind_sorted = grid_ind[sort_inds]
+    gt_labels_sorted = gt_labels[sort_inds]
+
+    #  5. 仅当下游接口必须接收拼接数组时才 concatenate
+    label_voxel_pair = np.concatenate([grid_ind_sorted, gt_labels_sorted], axis=1)
+
+    #  --- 优化结束 ---
+
+    processed_label = nb_voxel_fill(processed_label, label_voxel_pair)
+    return grid_ind, processed_label
+```
+
+**等价性说明**（一维编码为何与 lexsort 排序等价）：
+- `lexsort((x, y, z))`：主键 z → 次键 y → 末键 x，即按 (z, y, x) 字典序排序
+- `flatten = z·(X·Y) + y·X + x`（X/Y/Z 为各维 grid_size）把 (z, y, x) 字典序**单调映射**成一维整数序：z 不同时乘积项主导；z 相同时由 `y·X` 项分高低；y 也相同时退化为直接比 x
+- 前提是各维索引都落在 `[0, grid_size)` 内——只有索引有界，跨维"进位"才不会破坏字典序
+
+**注意事项**：
+1. **一维编码要求索引有界**：必须保证 `0 ≤ grid_ind[:, k] < grid_size[k]`。本例 grid_ind 由 `np.clip` + `floor` 生成，天然有界；若上游不能保证，先 clip 或显式校验，否则跨维进位会导致排序顺序错误甚至索引碰撞（不同体素编码出相同 flatten 值）
+2. **int32 溢出**：flatten 相乘可能溢出 int32（总格数 X·Y·Z > 2³¹ 时，如 4096×4096×256）。大网格先把 grid_ind 转 int64 再编码
+3. **同体素多点的并列稳定性**：多个点落入同一体素时 flatten 值相同。`np.lexsort` 是稳定排序（并列保持原始顺序），而 `np.argsort` 默认 quicksort **不稳定**。若下游对同体素点的先后顺序敏感（如"后写覆盖先写"的填充语义），必须用 `np.argsort(flatten_inds, kind='stable')`（整数类型走基数排序，同样快）
+
+---
+
+### 案例 4.8：每样本热点纯 Python 循环 — `numba.jit(nopython=True)` 编译加速
+
+> **严重度：🔴 P0 关键** | **预估收益：视循环规模（10 万-100 万点/样本的逐点循环：百 ms-秒级 → 亚 ms-毫秒级，快 100-1000x；理论分析值）**
+
+**问题代码**：
+```python
+#  反模式：N 个点 = N 次解释执行，每次迭代含 numpy 标量装箱/拆箱
+def voxel_fill(processed_label, label_voxel_pair):
+    for i in range(label_voxel_pair.shape[0]):
+        x = label_voxel_pair[i, 0]
+        y = label_voxel_pair[i, 1]
+        z = label_voxel_pair[i, 2]
+        label = label_voxel_pair[i, 3]
+        processed_label[x, y, z] = label   #  多维标量赋值：拆箱 + 维度分派
+    return processed_label
+```
+
+**根因**：
+- 每次迭代都完整走一遍解释器：`label_voxel_pair[i, k]` 生成 numpy 标量对象（装箱）→ Python 字节码执行 → `processed_label[x, y, z] = label` 多维标量赋值（拆箱 + 索引分派），单迭代 ~1-2μs
+- 10 万点 = 0.1-0.2s/样本，100 万点 = 1-2s/样本；循环体存在数据依赖时无法直接 numpy 向量化，纯 Python 解释执行成为下限
+
+**修复方案**：
+```python
+import numba as nb
+
+#  nopython=True：强制编译为原生机器码，编译失败直接报错（禁止静默退回 object 模式）
+#  cache=True：编译产物落盘，DataLoader worker 重 fork 后直接加载，免去每个 worker 重复编译
+@nb.jit(nopython=True, cache=True)
+def nb_voxel_fill(processed_label, label_voxel_pair):
+    for i in range(label_voxel_pair.shape[0]):
+        x = label_voxel_pair[i, 0]
+        y = label_voxel_pair[i, 1]
+        z = label_voxel_pair[i, 2]
+        label = label_voxel_pair[i, 3]
+        processed_label[x, y, z] = label
+    return processed_label
+```
+
+**注意事项**（numba 在 DataLoader 中落地的关键点）：
+1. **`nopython=True` 必须显式写**：旧版 numba 默认在编译失败时静默退回 object 模式（比不 jit 更慢且问题被隐藏）；显式声明让失败直接报错。numba ≥ 0.59 已移除 object 回退，`@nb.njit` 为等价简写，老环境仍需注意
+2. **`cache=True` 对多进程 worker 至关重要**：JIT 编译产物默认只存在于当前进程内存，而 DataLoader 每个 worker 是独立进程——**每个 worker 首次调用都要重新编译一次**（~0.1-1s/worker），epoch 重建 worker 时再次发生。`cache=True` 把编译结果缓存到 `__pycache__`，重 fork 后直接加载；或配合 `persistent_workers=True`（案例 7.34）让 worker 常驻
 
 ---
 
@@ -3543,6 +3714,222 @@ python templates/sync_batchnorm_patch.py --self-test
 
 ---
 
+## 九、优化器低效配置与融合优化
+
+### 9.0 三个方法速查
+
+| # | 方法 | 触发信号 | 改写方向 | 改动量 |
+|---|------|---------|---------|--------|
+| 9.1 | param_group 按 lr 合并 | 构造优化器时每参数一个 dict，`len(optimizer.param_groups)` ≈ 参数总数 | 同 lr 参数并入同一 group，算子下发从 N 组降到 K 组 | 中（改 `Optimizer.__init__`） |
+| 9.2 | torch AdamW `fused=True` | 用 `torch.optim.AdamW` 且未开融合 | 配置加一行 `fused=True` | **低（一行配置）** |
+| 9.3 | `NpuFusedAdamW` + 融合梯度裁剪 | NPU 上追求优化器融合上限 | 换 `torch_npu.optim.NpuFusedAdamW` + 自定义 OptimWrapper 走 `clip_grad_norm_fused_` | 中 |
+
+---
+
+### 案例 9.1：优化器参数合并分组 — N 个单参数 param_group 使 foreach 批量失效
+
+> **严重度：🟡 P1 重要** | **预估收益：视参数数量（数百参数模型的优化器段算子下发次数从 N 组降至 K 组；理论分析值）**
+
+**问题代码**：
+```python
+# 反模式：每个参数单独一个dict
+params = [
+    {'params': [param_0], 'lr': 0.01, 'weight_decay': 0.0001},
+    {'params': [param_1], 'lr': 0.01, 'weight_decay': 0.0001},
+    {'params': [param_2], 'lr': 0.001, 'weight_decay': 0.0001},
+    {'params': [param_3], 'lr': 0.001, 'weight_decay': 0.0001},
+    # ... 共 N 个参数，每个参数一个独立的 param_group
+]
+optimizer = torch.optim.SGD(params, lr=0.01)
+```
+
+PyTorch `Optimizer.__init__` 原始实现直接把这些 dict 当作 param_groups 处理：
+
+```python
+# optimizer_ori.py: __init__ 中的原始逻辑
+param_groups = list(params)          # 直接将输入作为 param_groups
+if not isinstance(param_groups[0], dict):
+    param_groups = [{"params": param_groups}]
+for param_group in param_groups:
+    self.add_param_group(cast(dict, param_group))
+```
+
+结果：N 个参数产生 N 个 param_group，每个 group 仅含 1 个参数。
+
+**根因**：
+- 优化器的 foreach 路径（`torch._foreach_*` 批量算子）以 **param_group 为批量单位**：一轮 foreach 算子处理一个 group 内的全部参数；group 间超参数不同，无法跨 group 合并
+- N 个单参数 group → foreach 每轮只处理 1 个 tensor，批量机制完全失效，退化为 N 轮小算子链下发（AdamW 每轮约 10 个 foreach 算子，N=500 参数 → 每步约 5000 次小算子下发）
+
+**优化思路**：将具有相同学习率（lr）及其他超参数的参数合并到同一个 param_group。foreach 算子可以对一个 param_group 内的所有参数进行批量处理，合并后算子下发次数从"参数总数"降低为"不同 LR 值的数量"。
+
+**修复方案**：在 `Optimizer.__init__` 中新增 LR 分组逻辑，在参数传入 `add_param_group` 之前，先按 lr 值进行聚合：
+
+```python
+# optimizer.py: __init__ 中新增的LR分组逻辑
+
+# 学习率分组
+new_params = {
+    'other': {"params": []},   # 未显式指定 lr 的参数归入默认组
+}
+
+for param in params:
+    if 'lr' not in param.keys():
+        new_params['other']['params'].append(param['params'][0])
+        continue
+    if param['lr'] not in new_params.keys():
+        # 以首个同 lr 的 dict 为组模板（保留其全部超参数）
+        # 注意不能直接 new_params[param['lr']] = param：
+        # 下方 append 会把模板自带的参数再追加一次 → 首个参数每步被更新两次
+        group = dict(param)
+        group['params'] = []
+        new_params[param['lr']] = group
+    assert param['weight_decay'] == new_params[param['lr']]['weight_decay']
+    if 'lr_mult' in param.keys():
+        assert param['lr_mult'] == new_params[param['lr']]['lr_mult']
+    new_params[param['lr']]['params'].append(param['params'][0])
+
+params = list(new_params.values())
+```
+
+**注意事项**：
+- 合并的前提是同 lr 组内 `weight_decay`（及 `lr_mult`，若使用）完全一致——assert 直接报错拦截；静默合并不同超参数才是真正的正确性问题
+- `lr_mult` 不是 torch.optim 标准键（fairseq/mmf 约定）：模板组未携带而后续 dict 携带时，assert 取值会 KeyError，按需适配
+
+---
+
+### 案例 9.2：torch.optim.AdamW 未启用融合模式（fused=True）
+
+> **严重度：🟡 P1 重要** | **预估收益：优化器段耗时下降（一行配置、零代码改动；理论分析值）**
+
+**问题代码**（mmengine 配置）：
+```python
+# config.py — 反模式：默认逐算子链的 AdamW
+optim_wrapper = dict(
+    type='OptimWrapper',
+    optimizer=dict(
+        type='AdamW',
+        lr=1e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=1e-2,
+        # fused=True 缺失
+    ),
+    clip_grad=dict(max_norm=35, norm_type=2),
+)
+```
+
+**根因**：
+- 标准 AdamW 每参数一串 pointwise 算子：一/二阶动量更新、bias correction、weight decay、参数更新——foreach 批量下每 group 仍是约 10 个 foreach 算子下发 + 多次中间张量读写
+- `fused=True` 将整条更新链融合为单次融合 kernel 调用，算子下发次数与中间显存读写同时下降
+
+**修复方案**：
+```python
+# config.py
+optim_wrapper = dict(
+    type='OptimWrapper',
+    optimizer=dict(
+        type='AdamW',
+        lr=1e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=1e-2,
+        fused=True,  # 启用融合模式
+    ),
+    clip_grad=dict(max_norm=35, norm_type=2),
+)
+```
+
+---
+
+### 案例 9.3：`torch_npu.optim.NpuFusedAdamW` + 融合梯度裁剪
+
+> **严重度：🟡 P1 重要** | **预估收益：优化器段 + 梯度裁剪段合计耗时下降（NPU 专用融合路径，上限高于 9.2；理论分析值）**
+
+`torch_npu.optim.NpuFusedAdamW` 是 torch_npu 提供的 NPU 融合优化器（`NpuFusedOptimizerBase` 家族），
+融合程度比 torch 的 `fused=True` 更深，并提供配套的融合梯度裁剪 `clip_grad_norm_fused_()`。
+
+**Mmengine 配置文件**：
+```python
+# config.py
+optim_wrapper = dict(
+    type='OptimWrapper',
+    optimizer=dict(
+        type='NpuFusedAdamW',
+        lr=1e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=1e-2,
+    ),
+    clip_grad=dict(max_norm=35, norm_type=2),
+)
+```
+
+**在 mmengine 中注册优化器**（mmengine < 0.7.3 必须；v0.7.3 起默认支持 NPU 融合优化器，可以不用注册）：
+```python
+# 在训练代码或自定义模块中
+from torch_npu.optim import NpuFusedAdamW
+from mmengine.registry import OPTIMIZERS
+
+OPTIMIZERS.register_module(name='NpuFusedAdamW', module=NpuFusedAdamW)
+```
+
+**NpuFusedAdamW 梯度裁剪函数修改**：
+
+使用 NpuFusedAdamW 时，必须将 mmengine 默认的梯度裁剪替换为融合版本，重写 OptimWrapper 的
+`clip_grads` 方法：
+
+```python
+from mmengine.optim import OptimWrapper
+from torch_npu.optim.npu_fused_optim_base import NpuFusedOptimizerBase
+
+
+class NpuFusedOptimWrapper(OptimWrapper):
+    """使用融合梯度裁剪的 OptimWrapper，适配 NpuFusedOptimizer。"""
+
+    def clip_grads(self, params):
+        if isinstance(self.optimizer, NpuFusedOptimizerBase):
+            # 使用 NPU 融合梯度裁剪
+            return self.optimizer.clip_grad_norm_fused_(
+                max_norm=self.clip_grad_kwargs.get('max_norm', 1.0),
+                norm_type=self.clip_grad_kwargs.get('norm_type', 2),
+            )
+        else:
+            # 回退到标准梯度裁剪
+            return super().clip_grads(params)
+```
+
+注册并使用自定义 Wrapper：
+```python
+from mmengine.registry import OPTIM_WRAPPERS
+OPTIM_WRAPPERS.register_module(name='NpuFusedOptimWrapper', module=NpuFusedOptimWrapper)
+```
+
+更新后的配置文件：
+```python
+# config.py
+optim_wrapper = dict(
+    type='NpuFusedOptimWrapper',  # 使用自定义 Wrapper
+    optimizer=dict(
+        type='NpuFusedAdamW',
+        lr=1e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=1e-2,
+    ),
+    clip_grad=dict(max_norm=35, norm_type=2),
+)
+```
+
+**为什么需要修改梯度裁剪**：标准 `clip_grad_norm_()` 逐参数遍历梯度，会破坏融合张量的结构；
+`clip_grad_norm_fused_()` 直接在合并后的梯度张量上操作，才能保持性能收益。只换优化器不改裁剪，
+逐参数裁剪的开销与融合收益互相抵消。
+
+**注意事项**：
+- 融合优化器把同 group 的参数/梯度/优化器状态合并成连续大张量，分组越少融合越充分——与 9.1 的 param_group 合并正交叠加
+- `clip_grad_norm_fused_` 的 `max_norm`/`norm_type` 从 `clip_grad` 配置透传，语义与原 `clip_grad_norm_` 一致
+
+---
+
 ## 附录：代码级排查清单
 
 ### P0：D2H/H2D 同步反模式
@@ -3573,6 +3960,13 @@ python templates/sync_batchnorm_patch.py --self-test
 - [ ] profiler 中 `BatchMatMulV2` 占比是否偏高且 `aic_mac_ratio` < 10%？（改 vector mul+reducesum，见 8.6）
 - [ ] 是否有 `torch.linalg.solve_triangular` / `MatrixTriangularSolve` 落在 AI_CPU？（直接替换专用算子，见 8.7）
 
+### P1：优化器配置与融合（第九章）
+
+- [ ] 构造优化器时是否每个参数一个独立 dict？（`len(optimizer.param_groups)` ≈ 参数总数；应按 lr 合并分组，见 9.1）
+- [ ] `torch.optim.AdamW` 是否未启用 `fused=True`？（一行配置即可，见 9.2）
+- [ ] 使用 `NpuFusedAdamW` 等融合优化器时，梯度裁剪是否仍走标准 `clip_grad_norm_`？（必须改用 `clip_grad_norm_fused_`，否则收益被抵消，见 9.3）
+- [ ] 旧版 mmengine（< 0.7.3）下使用 `type='NpuFusedAdamW'` 是否缺少 `OPTIMIZERS` 注册？（v0.7.3 起内置；自定义 OptimWrapper 任何版本都需注册，见 9.3）
+
 ### P1：算子效率
 
 - [ ] 是否有 `torch.inverse` 等 NPU 上低效的算子？
@@ -3592,6 +3986,9 @@ python templates/sync_batchnorm_patch.py --self-test
 - [ ] 是否有函数内部重复 `import`？
 - [ ] 是否有 Python `while` 循环可以用 numpy 向量化替代？
 - [ ] 是否有 `try/except FileNotFoundError` 可以用 `is_file()` 预检替代？
+- [ ] 是否有 `np.vectorize` 逐元素调用 Python 函数？（应改预填充 + 掩码 + Fancy Indexing 查表，见 4.6）
+- [ ] 是否有多键 `np.lexsort` 做多维坐标排序？（应线性化为一维索引后单趟 `argsort`，见 4.7）
+- [ ] 每样本热点 for 循环（无法向量化）是否已 numba 化？（`@nb.jit(nopython=True, cache=True)`，见 4.8）
 
 ### P2：非连续 Tensor 与冗余拷贝
 
@@ -3741,9 +4138,17 @@ python templates/sync_batchnorm_patch.py --self-test
 > 落地顺序建议：8.7 / 8.6 / 8.8（算子级，收益最大、改动最小）→ 8.2 / 8.4（P0，消除回退与同步）
 > → 8.1 / 8.3 / 8.5（写法级，需整网复测确认）。
 
+### 🔵 专项：优化器配置与融合（第九章）— 3 个方法
+
+| 案例 | 方法 | 收益（口径） | 改动量 |
+|------|------|-------------|--------|
+| 9.2 | torch AdamW `fused=True` | 优化器段耗时下降（理论，未实测） | **低（一行配置）** |
+| 9.3 | NpuFusedAdamW + 融合梯度裁剪 | 优化器 + 裁剪段合计下降，NPU 融合上限更高（理论，未实测） | 中 |
+| 9.1 | param_group 按 lr 合并 | 算子下发 N 组 → K 组，随参数数量放大（理论，未实测） | 中（改 `Optimizer.__init__`） |
+
 ---
 
-> **文档版本**：v1.7
+> **文档版本**：v1.8
 > **最后更新**：2026-11-11
 > **案例总数**：69 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 45 个独立 + 2 个引用, 🟢 P2: 5 个）
 > **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（CA stage2 / MV2DFusion / Helios / Depth-Anything-3 适配），收益数字保持原文口径。
