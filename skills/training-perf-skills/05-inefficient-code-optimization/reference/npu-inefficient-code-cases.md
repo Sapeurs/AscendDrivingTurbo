@@ -349,6 +349,90 @@ data = data.to('npu:0', non_blocking=True)
 
 ---
 
+### 案例 2.3：DDP 梯度归约未启用 `gradient_as_bucket_view=True` — 归约后多余 D2D 拷贝
+
+> **严重度：🟡 P1 重要** | **预估收益：2-5%**（消除通信 buffer → 各 param.grad 的显存间拷贝；模型越大、层数越多收益越可观，大模型上可省 GB 级流量）
+
+**问题代码**：
+```python
+# 反模式：显式关闭 gradient_as_bucket_view（或老版本默认 False）
+model = DDP(model, gradient_as_bucket_view=False)
+
+# 反模式：zero_grad 用 set_to_none=True，下一轮 Reducer 重建桶，抵消 view 收益
+opt.zero_grad(set_to_none=True)
+```
+
+**根因**：
+- DDP 反向传播时，梯度先写入连续的 flat buffer（桶），桶满即异步 allreduce。归约完成后，默认模式下通信 buffer 里的结果要**逐个参数 D2D 拷贝**回各自独立的 `.grad` 显存，模型越大、层数越多，这次拷贝越可观（大模型上达 GB 级流量 + 若干小拷贝核），直接表现为反向末尾 Free Time 收窄。
+- `gradient_as_bucket_view=True` 让 `param.grad` 直接成为通信 bucket 的 view（切片），桶原地 allreduce 完成后 `.grad` 已就绪，**省掉这一次拷贝**。
+- `optimizer.zero_grad(set_to_none=True)` 会把 `.grad` 置 `None`，下一轮 Reducer 重建桶，频繁触发会抵消 view 收益。
+
+**修复方案**：
+```python
+# 修复：开启 gradient_as_bucket_view（新版 PyTorch 默认 True，确认别被显式关成 False）
+model = DDP(model, gradient_as_bucket_view=True)
+
+# 配合 set_to_none=False 保留 bucket view 不被释放
+opt.zero_grad(set_to_none=False)
+
+# 验证是否真的省了拷贝：多个 grad 的 untyped_storage 落在同一段 bucket 存储 = 命中 view
+for p in model.parameters():
+    if p.grad is not None:
+        print(p.grad.untyped_storage().data_ptr())
+        # 多个 grad 的 untyped_storage 相同 = 无独立拷贝
+
+# 梯度裁剪场景：view 上原地操作最划算，无需额外 D2D 拷贝
+torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+# 和梯度累积配合：view 模式多次 .grad 累加都在桶上原地进行
+if (step + 1) % accum == 0:
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step(); opt.zero_grad(set_to_none=False)
+else:
+    model.require_backward_grad_sync = False  # 中间步先不通信，只本地累加
+```
+
+**DDP 其他 Free Time 优化参数**：
+
+| 参数 | 作用 | 默认 | 调优建议 |
+|---|---|---|---|
+| `static_graph` | 声明反向图每步不变，省掉每步冗余检查与桶重排 | False | 结构固定时设 True |
+| `find_unused_parameters` | 每步扫描未参与反向的参数 | False | 能不设 True 就别设，开启增加 Host 开销 |
+| `broadcast_buffers` | 每次前向广播 BN running stats 等 buffer | True | 用 SyncBN 替代或确认无跨卡共享时设 False |
+| `bucket_cap_mb` | 通信桶大小（MB） | 25 | 小模型调小、大模型适度调大 |
+
+```python
+# 固定结构：开 static_graph、关 find_unused_parameters
+model = DDP(model, static_graph=True, find_unused_parameters=False)
+
+# BN buffer 同步治理：用 SyncBatchNorm 替代，关掉通用 buffer 广播
+model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+model = DDP(model, broadcast_buffers=False)
+
+# 桶大小调参：梯度总量小 -> 桶调小，重叠更充分
+model = DDP(model, bucket_cap_mb=10)
+
+# 负载不均 -> join 消除尾端空闲
+for inputs, labels in loader:
+    with model.join():
+        loss = model(inputs).loss
+        loss.backward()
+
+# 通信压缩 hook（FP16 压缩，带宽受限时）
+from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+model.register_comm_hook(state=None, hook=default_hooks.fp16_compress_hook)
+
+# 梯度累积下控制同步时机
+model.require_backward_grad_sync = (step % accum == accum - 1)
+```
+
+**注意**：
+1. `param.grad` 是桶的视图后，**跨 iter 原地写 grad 的自定义逻辑**（如自定义 grad hook、手动 `grad.data.copy_(...)`）可能踩脏 bucket，务必回归测试。
+2. view 模式下推荐 `set_to_none=False`，避免每轮重建桶抵消收益。
+3. 和手动梯度操作（`register_hook` 改 shape、分桶外的额外累加 buffer）组合时，需做精度对齐。
+
+---
+
 ## 三、算子在 NPU 上的效率差异
 
 > NPU 的算子生态不如 CUDA 成熟，某些算子在 NPU 上的实现效率远低于 GPU。
@@ -1656,6 +1740,156 @@ data_cpu = tensor.cpu()            # 1 次 D2H
 processed = batch_op(data_cpu)
 tensor[:] = processed.to('npu')    # 1 次 H2D
 ```
+
+---
+
+### 案例 6.4：合并多个 slice 取值 — 多次独立切片合成一次取值
+
+> **严重度：🟡 P1 重要** | **预估收益：1-3%**（消除多次独立索引核与临时张量分配，切片维度多、调用频繁时收益更明显）
+
+**问题代码**：
+```python
+# 反模式 A：连续切片逐个取值再求和 —— 3 次索引核 + 3 次临时张量
+a = x[:, 0, :]      # kernel 1
+b = x[:, 1, :]      # kernel 2
+c = x[:, 2, :]      # kernel 3
+y = a + b + c
+
+# 反模式 B：非连续索引逐个 slice
+y0 = x[:, 0, :]
+y2 = x[:, 2, :]
+y5 = x[:, 5, :]
+
+# 反模式 C：分别切 q 的前后段
+q0 = q[:, :h1]
+q1 = q[:, h1:]
+```
+
+**根因**：
+- `x[:, 0, :]`、`x[:, 1, :]`、`x[:, 2, :]` 每次都是独立的索引操作，各下发一个小 kernel、各分配一个临时张量。NPU 上小 kernel launch 开销显著，大量小切片叠加产生可观的 Free Time。
+- 非连续索引（如取第 0、2、5 列）逐个 slice 更浪费：每次都要计算 stride、下发索引核、分配输出。
+- 分别切前后段产生两个独立视图，多一次 split 开销。
+
+**修复方案**：
+```python
+# 修复 A：连续切片一次取完 + 一次归约
+y = x[:, :3, :].sum(dim=1)          # 一次取 + 一次归约
+
+# 修复 B：非连续索引用 index_select 一次完成
+idx = torch.tensor([0, 2, 5], device=x.device)
+y = x.index_select(1, idx)          # 一次索引核替代 3 次 slice
+
+# 修复 C：子区间用 split 复用同一张量
+q0, q1 = q.split([h1, q.size(1) - h1], dim=1)
+```
+
+**注意**：
+1. 连续切片用 `x[:, :n, :]` 一次取完，配合 `.sum()` / `.mean()` 等归约操作一步到位。
+2. 非连续索引必须用 `index_select`，`index` 需为一维 int64 张量且与 `x` 同设备。
+3. `split` 返回的视图共享原张量存储，不产生额外拷贝，但修改视图会影响原张量。
+
+---
+
+### 案例 6.5：for 循环逐层小变换未合并 — 每次迭代下发一个小算子
+
+> **严重度：🟡 P1 重要** | **预估收益：3-8%**（消除 N 次 kernel launch overhead，层数多、单层计算量小时收益更明显）
+
+**问题代码**：
+```python
+# 反模式：逐层调用子模块，每次迭代下发一个小算子
+for m in modules:
+    x = m(x)
+# N 个模块 = N 次 kernel launch，launch overhead 占比极高，NPU 吃不饱
+```
+
+**根因**：
+- 循环体每次迭代都下发一个小算子，启动开销（launch overhead）占比极高，且 NPU 吃不饱。每次 kernel launch 都有固定的 Host 侧开销（参数解析、命令下发、流同步），当单层计算量小时，launch overhead 可能超过计算本身。
+- 层数越多（如 Transformer 的几十层），累积的 launch overhead 越可观，直接表现为 Device 侧 Free Time 占比高。
+
+**修复方案**：
+```python
+# 修复 A：能合并权重的合并（如连续 Linear 合并为更大 GEMM）
+# 将多个连续的 nn.Linear(in, mid) + nn.Linear(mid, out) 合并为单个 nn.Linear(in, out)
+fused_weight = w2 @ w1   # 离线合并
+fused_bias = w2 @ b1 + b2
+y = F.linear(x, fused_weight, fused_bias)   # 一次 GEMM 替代两次
+
+# 修复 B：不能合并就用 torch.compile / 自定义融合算子
+model = torch.compile(model)   # 让编译器自动融合连续的小算子
+
+# 修复 C：实在合不掉的循环，重排成批处理 + 静态形状
+# 或直接写成融合算子（Custom Op）
+```
+
+**注意**：
+1. 合并权重仅适用于推理阶段（权重固定），训练时各层梯度独立不能合并。
+2. `torch.compile` 在动态 shape 场景下可能触发重编译，需配合 shape 分档（见案例 7.28）使用。
+3. 实在合不掉的循环（如变长 batch），考虑**重排成批处理 + 静态形状**，或直接写成融合算子。
+
+---
+
+### 案例 6.6：优化器未启用批量多张量（`foreach=True` / `fused=True`） — 逐参数下发小 kernel
+
+> **严重度：🟡 P1 重要** | **预估收益：2-5%**（将 N 次 kernel launch 压缩为常数次；模型参数张量越多收益越明显，大模型上百个 parameter group 时收益更可观）
+
+**问题代码**：
+```python
+# 反模式 A：默认 optimizer.step() 逐参数更新 —— 每个 param tensor 一组小 kernel
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+# model 有 N 个 parameter tensors → optimizer.step() 内部:
+#   for p in params:
+#       p.data -= lr * (corrected_m / (sqrt(corrected_v) + eps) + wd * p.data)
+# 每个参数涉及 4-5 个 element-wise 算子 → N × 5 次小 kernel launch
+
+# 反模式 B：显式关闭 foreach（某些老代码迁移时手动设置）
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, foreach=False)
+
+# 反模式 C：逐参数组单独创建 optimizer，无法批量
+opt1 = torch.optim.SGD(head.parameters(), lr=1e-3)
+opt2 = torch.optim.SGD(backbone.parameters(), lr=1e-4)
+# 两个 optimizer 各自 step()，foreach 无法跨 optimizer 批处理
+```
+
+**根因**：
+- 默认模式下，`optimizer.step()` 内部对每个 parameter tensor 逐个执行更新计算（如 AdamW 的一阶矩、二阶矩、偏差校正、权重衰减、参数更新共 4-5 个 element-wise 算子）。N 个参数张量 = N × 5 次小 kernel launch，每次 launch 有固定的 Host 侧开销（参数解析、命令下发、流同步）。
+- 大模型（如 Transformer）有上百个 parameter tensors（每层 weight + bias），`optimizer.step()` 的 kernel launch overhead 可达毫秒级，在 NPU 上表现为 Device 侧 Free Time。
+- 逐参数组单独创建 optimizer 时，`foreach` 无法跨 optimizer 实例批处理，收益被拆分。
+
+**修复方案**：
+```python
+# 修复 A：开启 foreach=True —— 用多张量算子（torch._foreach_*）一次处理所有参数
+# N × 5 次 kernel launch → 5 次 foreach kernel launch（与 N 无关）
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, foreach=True)
+
+# 修复 B：fused=True（GPU 上更优，将每个参数的全部更新数学融合为单个 kernel）
+# 注意：fused=True 依赖 CUDA Triton 实现，NPU 上可能不支持，需验证
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)  # GPU 推荐
+
+# 修复 C：NPU 推荐配置 —— foreach=True（基于标准 torch._foreach_* 算子，设备无关）
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, foreach=True)
+
+# 修复 D：多参数组合并为一个 optimizer，让 foreach 跨组批处理
+# 将需要不同 lr 的参数分组，但放在同一个 optimizer 实例中
+optimizer = torch.optim.AdamW([
+    {"params": backbone.parameters(), "lr": 1e-4},
+    {"params": head.parameters(),     "lr": 1e-3},
+], foreach=True)
+```
+
+**`foreach` vs `fused` 对比**：
+
+| 参数 | 机制 | kernel 数 | 设备兼容性 | 适用场景 |
+|------|------|----------|-----------|---------|
+| 默认（均不设） | 逐参数循环，每参数多次 element-wise 算子 | N × M（M≈4-5） | 全设备 | 兼容性最高，性能最差 |
+| `foreach=True` | 多张量算子（`torch._foreach_*`）跨参数批处理 | M（常数，与 N 无关） | **NPU / GPU 通用** | NPU 首选 |
+| `fused=True` | 单参数内全部数学融合为 1 个 kernel | N（每参数 1 kernel，但单 kernel 更高效） | **仅 GPU（CUDA Triton）** | GPU 极致优化 |
+
+**注意**：
+1. `foreach=True` 和 `fused=True` **不能同时生效**：同时设置时 `fused` 优先（若设备支持），不支持则回退到 `foreach`，再不支持回退到默认逐参数循环。
+2. **NPU 兼容性**：`fused=True` 依赖 CUDA Triton 生成融合 kernel，Ascend NPU 上大概率不支持（会静默回退到 foreach 或默认）。NPU 上推荐显式设置 `foreach=True`。
+3. **精度对齐**：`foreach` 和 `fused` 的数学实现与默认逐参数路径在浮点累加顺序上可能存在微小差异，分布式训练或精度敏感场景需做对齐验证。
+4. **动态图 / 自定义 optimizer**：自定义 optimizer 的 `step()` 方法不会自动受益于 `foreach` / `fused`，需手动实现多张量版本（调用 `torch._foreach_add_` 等）。
+5. **参数组合并**：多个独立 optimizer 实例无法跨实例批处理。尽量将不同学习率的参数组放入同一个 optimizer 的 `param_groups` 中，让 `foreach` 一次性覆盖所有参数。
 
 ---
 
@@ -4072,6 +4306,7 @@ optim_wrapper = dict(
 | 1.6 | `optimizer.step()` 前 `(grad==0).all()` 检查 | 1-2% |
 | 1.7 | `torch.where` 条件来自 `.item()` 的 bool | 1-2% |
 | 2.2 | DataLoader 未使用 `non_blocking=True` | 1-3% |
+| 2.3 | DDP 梯度归约未启用 `gradient_as_bucket_view=True` | 2-5% |
 | 3.5 | 多维 gather/scatter 算子映射差异（GatherV3 vs GatherElementsV2） | 视访问模式，~200x |
 | 3.6 | 推理阶段 LoRA 分支未融合（每步冗余算子链） | 5-8% |
 | 3.7 | Linear 层 `in_channels` 未 16 对齐 | 60倍（单层 12ms → 0.2ms） |
@@ -4085,6 +4320,9 @@ optim_wrapper = dict(
 | 5.4 | 冗余 `clone()` 保险式拷贝（含 contiguous 审查） | 1-3% |
 | 5.5 | 频繁 slice/cat 中间张量（QKV 合并 / KV Cache 预分配 / 多分支预分配写回） | 1-5% |
 | 6.2 | `forward` 中 `synchronize()` 埋点 | 3-5% |
+| 6.4 | 合并多个 slice 取值（多次独立切片合成一次） | 1-3% |
+| 6.5 | for 循环逐层小变换未合并 | 3-8% |
+| 6.6 | 优化器未启用 `foreach=True` / `fused=True` | 2-5% |
 | 7.2 | 静态文件重复读取无缓存（同 4.2） | 3-5% |
 | 7.3 | `FileNotFoundError`（同 4.3） | 1-3% |
 | 7.7 | STRtree 构建但未使用 | 3-5% |
@@ -4150,5 +4388,5 @@ optim_wrapper = dict(
 
 > **文档版本**：v1.8
 > **最后更新**：2026-11-11
-> **案例总数**：69 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 45 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **案例总数**：73 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 49 个独立 + 2 个引用, 🟢 P2: 5 个）
 > **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（CA stage2 / MV2DFusion / Helios / Depth-Anything-3 适配），收益数字保持原文口径。
