@@ -1,0 +1,22 @@
+# 判定卡片：SigmoidFocalLoss（检测分类损失）
+id: focal-loss-v1
+gpu_op: mmcv.ops.focal_loss.SigmoidFocalLossFunction（CUDA _ext）
+call_sites: ["from mmcv.ops.focal_loss import SigmoidFocalLossFunction", "FocalLoss(nn.Module)（mmcv 1.x）"]
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "mx_driving.sigmoid_focal_loss（通用类；Patcher 表对 mmcv SigmoidFocalLossFunction.forward/backward 有 AtomicPatch target，吸收式同改）"
+  torch_rewrite: >
+    纯 torch 一行公式可拼：FL(p) = -alpha_t*(1-p_t)^gamma * log(p_t) 逐元素（sigmoid 后），
+    数值可对齐、显存多次往返——**架构不确定时这是安全兜底**（见 pitfalls 冲突）。
+constraints: {dtype: "input float32（fp16 损失段先 cast，与原版一致）；target int64"}
+evidence: doc-only
+arch: {A2: unknown, A3: unknown, A5: true}   # 上游记载冲突，运行时以 context 文档现查为准
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/README.md 通用类 #16", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-api-README.md}
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/sigmoid_focal_loss.md", upstream: master, collected: 2026-06, local: data/snapshots/driving-sdk-context/sigmoid_focal_loss.md}
+known_pitfalls:
+  - >
+    **架构列冲突（调研期未决）**：API 总表行读作 A2/A3/A5 三列 ✓ 且 Released(A5)；02 调研 §3 记
+    『仅 950，A2/A3 ✗』；§4.5 又记『不支持 Ascend 950』——三处矛盾。判定纪律：910C(A3) 上按低置信
+    处理，**先 grep context/sigmoid_focal_loss.md 支持型号段现裁**；仍不确定走 torch_rewrite。
+  - BEVFormer A5 示例 patch_a5.py 在用（A5 路反证 950 可跑）；A3 实测记录缺位。

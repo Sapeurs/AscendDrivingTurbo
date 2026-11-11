@@ -1,0 +1,35 @@
+# 判定卡片：MultiScaleDeformableAttention（mmcv 系）
+id: msda-v1
+gpu_op: >
+  mmcv.ops.multi_scale_deform_attn.MultiScaleDeformableAttnFunction（mmcv 1.x 经 _ext 的
+  ms_deform_attn_forward/backward CUDA kernel）；及各仓自带 autograd 包装
+  （BEVFormer multi_scale_deformable_attn_function.py 的 fp16/fp32 Function）。
+call_sites:
+  - "from mmcv.ops import MultiScaleDeformableAttnFunction"
+  - "ext_loader.load_ext('_ext', ['ms_deform_attn_forward', 'ms_deform_attn_backward'])"
+  - "MultiScaleDeformableAttnFunction.apply(value, spatial_shapes, level_start_index, sampling_locations, attention_weights, im2col_step)"
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: >
+    mx_driving.multi_scale_deformable_attn(value, value_spatial_shapes, value_level_start_index,
+    sampling_locations, attention_weights) -> [bs, num_queries, num_heads*embed_dims]
+    （无 im2col_step 参数；反向库内含）
+  torch_rewrite: >
+    mmcv 自带 multi_scale_deformable_attn_pytorch（F.grid_sample 复现，无 CUDA 时回退路径）——
+    仅保功能，性能显著低于融合 kernel；原 mmcv 1.x 未编译出 _ext 时该回退分支仍可用。
+constraints:
+  dtype: "value/sampling_locations/attention_weights: float32|float16；spatial_shapes/level_start_index: int32|int64"
+  shape: "embed_dims 为 8 倍数且 ≤256；num_points*num_levels ≤64；num_heads ≤8；v26.0.0 起支持 embed_dims>64"
+evidence: released-tested   # 判据：DrivingSDK 官方 BEVFormer/UniAD 模型示例 patch 在用（08 裁：示例在用即 RT，优先于表内 Released 空列）
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/multi_scale_deformable_attn.md", upstream: "master v26.0.0线", collected: 2026-09-06, local: data/snapshots/driving-sdk-context/multi_scale_deformable_attn.md}
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFormer/bev_former_config.patch", upstream: master, collected: 2026-09-06}
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/UniAD/mmcv.patch", upstream: master, collected: 2026-09-06}
+known_pitfalls:
+  - API 表 Released 列为空（通用场景未过版本测试）；示例路径已测——非该示例配置时异常优先回验此算子。
+  - 调用点的 `torch.cuda.is_available() and value.is_cuda` 分支与 fp16 专用 Function 要连根删除，只留 mx_driving 单一路径；留着会在 fp16 下走回 CUDA wrapper 崩。
+  - 死亡 load_ext（NPU 上 import 即崩）要与替换同 patch 处理（BEVFormer：decoder/spatial_cross_attention/
+    temporal_self_attention/**encoder** 四文件——10 干跑实证卡原漏 encoder.py，其特征是"load_ext 赋值后
+    本文件 ext_module 零使用"，扫到赋值行务必 grep 使用点再定死活）。
+  - 高维 batch 的 spatial_shapes device 参数：配合 npu-const-tensor-v1 缓存化。

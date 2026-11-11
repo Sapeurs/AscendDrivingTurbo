@@ -1,0 +1,15 @@
+# 模式卡：高维广播 matmul 稳定性等价改写
+id: npu-matmul-stab-v1
+gpu_op: "torch.matmul(A, B) 于高维广播 shape（如 [B,N,C,K]×[B,N,K,1]）——NPU 算子选择不稳/精度异常"
+call_sites: ["encoder.py lidar2img × reference_points 式投影乘"]
+verdict: Patch替换/等价重写(低置信)
+replacement:
+  api_replacement: ""
+  torch_rewrite: "torch.mul(A, B.transpose(-1,-2)).sum(-1, keepdim=True).squeeze(-1)（官方 patch 同款等价式，不改语义）"
+constraints: {note: "等价性依赖末维展开式结构，改写后形状断言自查"}
+evidence: doc-only   # 04 报错表 #6，patch 证据但属经验修法非厂商测试档
+arch: {A2: true, A3: true, A5: true}
+sources: [{url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFormer/bev_former_config.patch encoder.py:122", upstream: master, collected: 2026-09-06}]
+known_pitfalls:
+  - 触发条件是 shape 而非算子缺失：functions.yaml grep matmul 永远 ✓，所以本卡走『playbook 模式』判定路径，别误判需开发（也别误判无需改动）。
+  - 报错先回退 matmul 单测该 shape（报告 ⑦ 回验动作）。

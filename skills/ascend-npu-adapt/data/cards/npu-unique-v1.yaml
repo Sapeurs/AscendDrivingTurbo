@@ -1,0 +1,18 @@
+# 判定卡片：torch.unique / unique 加速档
+id: npu-unique-v1
+gpu_op: torch.unique（aten，NPU 有原生实现但慢）；mmdet PseudoSampler 热路径
+call_sites: ["torch.unique(...)", "sample_assigner 去重逻辑"]
+verdict: 原生支持
+replacement:
+  api_replacement: >
+    默认不改（aten 有 NPU 实现）；性能场景可试 mx_driving.npu_unique[beta]
+    （A5 列空；Patcher TorchScatter/PseudoSampler『去除 unique 优化』思路参考）。
+  torch_rewrite: ""
+constraints: {note: "beta=初版未版本测试"}
+evidence: supported-unreleased
+arch: {A2: true, A3: true, A5: false}
+sources:
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: unique, collected: 2026-09-06}
+  - {local: data/snapshots/driving-sdk-api-README.md, grep: npu_unique, collected: 2026-09-06}
+known_pitfalls:
+  - 性能项：训练报 not implemented 才按 unsupported 处理（先规则 2 grep functions.yaml 复核）。

@@ -1,0 +1,17 @@
+# 模式卡：per-iter 设备常量张量 → 预建缓存
+id: npu-const-tensor-v1
+gpu_op: "forward 内 torch.tensor(..., device=x.device) / torch.zeros(..., device=...)（NPU 上频繁申请+sync）"
+call_sites: ["encoder.py spatial_shapes/level_start_index", "head.py bev_mask 式每步构建"]
+verdict: Patch替换/等价重写
+replacement:
+  api_replacement: ""
+  torch_rewrite: >
+    npu_adapt/tensors.py 提供按 (值, device) 缓存的常量张量工厂，forward 改取缓存——
+    **优先运行时缓存形态而非 __init__ 预建**（08 裁：等价形态进 npu_adapt，不升构造签名、
+    不连改 config，零 config 侵入，效果等价）。
+constraints: {}
+evidence: released-tested   # 04 报错表 #13；官方用 __init__ 预建，本 skill 采等价缓存形态
+arch: {A2: true, A3: true, A5: true}
+sources: [{url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFormer/bev_former_config.patch encoder.py/bevformer_head.py", upstream: master, collected: 2026-09-06}]
+known_pitfalls:
+  - 改动需触碰用户类构造签名才能预建时（如 head 内 bev_mask），评估侵入度后宁可列入报告 ⑦ 延后项（08 原型对 head.py:139 的处理）。

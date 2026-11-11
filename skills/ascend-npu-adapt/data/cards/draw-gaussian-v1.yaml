@@ -1,0 +1,15 @@
+# 判定卡片：draw_gaussian / heatmap 高斯绘制（CenterPoint 等 anchor-free 检测标签生成）
+id: draw-gaussian-v1
+gpu_op: mmdet3d/自实现 draw_gaussian/draw_heatmap_gaussian（CPU/numpy 或 CUDA）
+call_sites: ["gaussian_radius/gaussian_2d 工具函数（data pipeline 或 GPU 上）"]
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "mx_driving.npu_gaussian（表标『确认(替换)』target=mmdet3d draw_heatmap_gaussian 逻辑）；npu_draw_gaussian_to_heatmap[beta]"
+  torch_rewrite: "CPU pipeline 内函数不涉 NPU，不改；GPU 段高斯可 meshgrid+exp 拼"
+constraints: {note: "beta 子项未过版本测试"}
+evidence: supported-unreleased
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/driving-sdk-api-README.md, grep: npu_gaussian, collected: 2026-09-06}
+known_pitfalls:
+  - 仅当绘制发生在 NPU 张量上才需要本卡；data loader（CPU worker）内的同名函数跳过。

@@ -1,0 +1,21 @@
+# 判定卡片：旋转框 IoU/NMS（box_iou_rotated / rotated NMS）
+id: rotated-iou-v1
+gpu_op: mmcv box_iou_rotated/rotated_nms；mmdet3d diff_iou_rotated_2d；detectron2 RotatedNMS
+call_sites:
+  - "from mmcv.ops import box_iou_rotated"
+  - "nms_rotated / diff_iou_rotated_2d"
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: >
+    torch_npu 原生 npu_nms_rotated（2D 旋转 NMS）/ npu_rotated_iou；
+    DrivingSDK：box_iou_rotated[beta] / npu_rotated_iou[beta] / diff_iou_rotated_2d（已 Released ✓）。
+  torch_rewrite: "小批量可 CPU 计算再搬回 NPU（后处理路径，性能代价可接受时兜底）"
+constraints: {note: "beta 标注 = 初版未过版本测试"}
+evidence: supported-unreleased   # diff_iou_rotated_2d 子项 Released ✓，其余 beta/doc
+arch: {A2: true, A3: true, A5: false}   # npu_rotated_iou/nms_rotated_dist 表 A5 ✗
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/box_iou_rotated[beta].md|npu_rotated_iou[beta].md|diff_iou_rotated_2d.md", upstream: master, collected: 2026-09-06}
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: npu_nms_rotated, collected: 2026-09-06}
+known_pitfalls:
+  - 950（A5）不支持 npu_rotated_iou/nms_rotated_dist——旋转框模型上 950 优先原生 npu_nms_rotated 并实测。
+  - mmcv RotatedFeatureAlign 的 NPU adapter（PR #2994，mmcv 2.2.0 时段）是依赖侧第二路线。

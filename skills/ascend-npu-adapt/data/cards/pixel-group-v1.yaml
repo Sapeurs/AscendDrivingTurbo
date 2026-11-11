@@ -1,0 +1,15 @@
+# 判定卡片：pixel_group（HQQ 实例分割分组）
+id: pixel-group-v1
+gpu_op: mmdet3d/mmdet pixel_group（CUDA）
+call_sites: ["from mmdet3d.ops import pixel_group"]
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "mx_driving.pixel_group（采样类，A2/A3/A5 ✓）"
+  torch_rewrite: "无高效等价（迭代聚类语义）——不可用即需开发"
+constraints: {note: "查 context/pixel_group.md"}
+evidence: supported-unreleased
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/pixel_group.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/pixel_group.md}
+known_pitfalls:
+  - Mask2Former 官方示例路线含 pixel_group（02 §3）。

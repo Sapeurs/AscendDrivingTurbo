@@ -1,0 +1,14 @@
+# 判定卡片：CARAFE（内容感知上采样，mmcv 扩展）
+id: carafe-v1
+gpu_op: mmcv.ops.carafe（CUDA carafe.cu；carafe_forward/backward、carafe_naive）
+call_sites: ["from mmcv.ops import CARAFE, CARAFENaive, CARAFEPack"]
+verdict: 需开发
+replacement:
+  api_replacement: "无（DrivingSDK 表与 functions.yaml 均未收录——判前规则 2 grep 留证）"
+  torch_rewrite: "unfold+einsum 可表达核预测加权，但显存/速度代价大；未验证，同 scatter-points 处理：默认需开发"
+constraints: {}
+evidence: community
+arch: {A2: unknown, A3: unknown, A5: unknown}
+sources: [{ref: "04 调研 §3.2 mmcv _ext 全量算子清单含 carafe；DrivingSDK 61 表无", collected: 2026-09-06}]
+known_pitfalls:
+  - 长尾兜底示例卡：多数模型不触发；命中即 ④ 点名，不猜重写方案。

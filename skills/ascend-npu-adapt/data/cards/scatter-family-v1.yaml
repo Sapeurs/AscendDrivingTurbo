@@ -1,0 +1,18 @@
+# 判定卡片：torch_scatter 族（scatter_max/mean/add）
+id: scatter-family-v1
+gpu_op: torch_scatter（第三方 CUDA 扩展）；mmcv 内联同款
+call_sites:
+  - "from torch_scatter import scatter_max, scatter_mean, scatter_add"
+  - "Patcher skip_import('torch_scatter')（装了 mx_driving 时直接换实现）"
+verdict: 原生支持
+replacement:
+  api_replacement: "torch.Tensor.scatter_reduce_(..., reduce='max|sum')/index_add_（torch≥1.12 原生语义覆盖）；或 mx_driving.scatter_max/mean/add（通用类）"
+  torch_rewrite: "torch 原生 scatter 系即兜底；scatter_max 取 argmax 侧信息时需 index_reduce 组合"
+constraints: {note: "scatter_max 的 index 输出语义需逐调用点核对"}
+evidence: released-tested   # mx_driving scatter_mean/add、unique_voxel 表 Released ✓
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/driving-sdk-context/, files: [scatter_mean.md, scatter_add.md, scatter_max.md, unique_voxel.md], collected: 2026-09-06}
+known_pitfalls:
+  - Patcher 的 TorchScatter 补丁为手动 add（非 default）——吸收式改 import 即可，不依赖它。
+  - torch_scatter 未安装时 import 崩属阻断项（scan 记 n/a-blocker 或本卡处置）。

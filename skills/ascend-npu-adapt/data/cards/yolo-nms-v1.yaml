@@ -1,0 +1,20 @@
+# 判定卡片：torchvision 后处理族（NMS/batched_nms/roi_align，YOLO 系高频）
+id: yolo-nms-v1
+gpu_op: torchvision.ops.nms / batched_nms / roi_align / generalized_box_iou（CUDA kernel）
+call_sites:
+  - "from torchvision.ops import nms, batched_nms（ultralytics 默认后处理路径）"
+  - "torchvision.ops.boxes（v5/v8 loss 分配 PairwiseBboxMatcher 类）"
+verdict: 原生支持
+replacement:
+  api_replacement: >
+    torch_npu：npu_nms/npu_batch_nms/npu_nms_v4/npu_nms_with_mask + npu_iou/npu_ciou/diou/giou
+    （含反向，functions.yaml 注册）；transfer_to_npu 桥接下多数 torchvision 调用点不改。
+  torch_rewrite: "CPU 兜底（后处理量小，device 往返可接受）"
+constraints: {note: "iou_threshold float 标量；boxes f32"}
+evidence: released-tested
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: "npu_nms|npu_batch_nms|npu_iou|npu_ciou", collected: 2026-09-06}
+known_pitfalls:
+  - YOLO（ultralytics）近纯 torch，算子层大概率无需开发项——**别硬凑 ④**（工单 11 裁：非空样本不向 YOLO 求）。
+  - ultralytics AMP 用 torch.cuda.amp autocast+GradScaler：见 amp-fp16-v1（bf16 不带 scaler）。

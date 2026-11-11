@@ -1,0 +1,15 @@
+# 判定卡片：border_align（FCOS 边界对齐）
+id: border-align-v1
+gpu_op: mmcv.ops.border_align（CUDA）
+call_sites: ["from mmcv.ops import BorderAlign"]
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "mx_driving.border_align（采样类，A2/A3/A5 ✓）"
+  torch_rewrite: "四边 gather+max 可向量化拼（语义简单）"
+constraints: {note: "查 context/border_align.md"}
+evidence: supported-unreleased
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/border_align.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/border_align.md}
+known_pitfalls:
+  - Mask2Former 示例也用到（02 §3）；FCOS 系训练热路径反向未实测 → 低置信。
