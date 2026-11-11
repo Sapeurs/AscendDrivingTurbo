@@ -23,7 +23,7 @@
   - [7.26-7.33 训练管线代码反模式（含预处理批量化）](#案例-726torchwhere--索引赋值-替换为-masked_fill_)
   - [7.34 锁页内存与持久化 worker 配置方法](#案例-734如何配置代码启用锁页内存pin_memory与持久化-workerpersistent_workers)
 - [八、GPU→NPU 迁移的算子改写与专用算子替换](#八gpu-npu-迁移的算子改写与专用算子替换)
-  - 8.1-8.7 七个改写方法（mask 预计算、同步消除、matmul→mul+sum、indexing→mask、Cast、batchmatmul、解三角矩阵）
+  - 8.1-8.8 八个改写方法（mask 预计算、同步消除、matmul→mul+sum、indexing→mask、Cast、batchmatmul、解三角矩阵、SyncBatchNorm 分布式统计量）
 - [附录：代码级排查清单](#附录代码级排查清单)
 - [附录：影响评估总表](#附录影响评估总表)
 
@@ -2920,7 +2920,7 @@ train_dataloader = dict(
 > **收益口径**：本章数字均为原文记录值（部分为实测、部分为预期）。标注"预期"的项未经整网复测，
 > 落地时必须用 step 11~200 均值重新验证，不可直接当作结论引用。
 
-### 8.0 七个方法速查
+### 8.0 八个方法速查
 
 | # | 方法 | 触发信号 | 改写方向 | 原文收益 |
 |---|------|---------|---------|---------|
@@ -2931,6 +2931,7 @@ train_dataloader = dict(
 | 8.5 | Cast 优化 | forward 内 `x.float()` ↔ `.bfloat16()` 往返 | 全程 BF16，末尾再转 FP32 | 预期 3-5% |
 | 8.6 | batchmatmul 优化 | `BatchMatMulV2` 耗时占比高、MAC 利用率 <5% | broadcast + `mul` + `reducesum(-2)` | 单算子 31ms；整网单步 500ms |
 | 8.7 | 解三角矩阵专用算子替换 | `MatrixTriangularSolve` 走 `AI_CPU` | 直接替换为 `turing_cloud_ops.linalg.solve_triangular` | 0.9→0.6ms（33%）、82→19ms（77%） |
+| 8.8 | SyncBatchNorm 统计量算子替换 | 训练中出现 `batch_norm_stats` / `all_gather`+`stack` / `batch_norm_gather_stats_with_counts` | `torch_npu.batch_norm_reduce` + `all_gather_into_tensor` + `torch_npu.batch_norm_gather_stats_update` | 理论估算 ~3.5x（未整网实测，见 8.8） |
 
 判断顺序：**先看 profiler 里是谁在耗时**（8.6/8.7 是算子级），**再看代码写法**（8.1-8.5 是写法级）。
 算子级替换收益最大、改动最小，应优先做。
@@ -3395,6 +3396,153 @@ AI_CPU 只能单线程顺序推进。专用 AscendC 算子的做法是：
 
 ---
 
+### 8.8 SyncBatchNorm 分布式统计量算子替换（world_size 越大收益越明显）
+
+**严重度：🟡 P1（`world_size ≥ 16` 且 BN 密集的模型按 🔴 P0 处理） | 收益口径：理论估算，未整网实测**
+
+`nn.SyncBatchNorm` 每一步都要跨 rank 同步 mean / var。原生实现是三段式：
+「本地统计 → `all_gather` 收集 → CPU 侧重算全局统计」。昇腾侧有对应的三个 NPU
+原生算子，可以改成「本地规约 → 一次连续 gather → 设备侧更新全局统计」，
+数学上完全等价，调用方只改实现、不改模型结构。
+
+**落地方式：在线猴子补丁（不改模型代码）**
+
+参考代码：`templates/sync_batchnorm_patch.py`。整个替换在运行时完成，分三步：
+
+| 步骤 | 函数 | 做的事 |
+|---|---|---|
+| ① 读取原实现 | `capture_original()` | `inspect.getsource()` 抓 `SyncBatchNorm.forward` **和** `torch.nn.modules._functions.SyncBatchNorm`（真正的旧算子写在后者里），把行数、命中的旧算子落日志 |
+| ② 自己实现一版 | `build_patched_forward()` | 照搬原实现的判定逻辑（动量、`num_batches_tracked`、是否需要同步），只把「同步统计量」那一段换成 `torch_npu` 三个算子 |
+| ③ 替换 | `apply()` | `SyncBatchNorm.forward = 新实现` |
+
+替换的是**类方法**，所以 `nn.SyncBatchNorm` 和 `convert_sync_batchnorm()` 转出来的所有层
+一起生效，不用逐层改。训练脚本里建完模型之后调一次即可：
+
+```python
+from sync_batchnorm_patch import apply, revert, capture_original
+
+info = capture_original()      # 可选：把原实现指纹落日志留痕
+print(info.deprecated_ops)     # 命中说明确实在走慢路径，如 ['batch_norm_stats', 'all_gather(', ...]
+
+ok = apply()                   # 返回 False 表示未替换（无 torch_npu / 算子版本过低），训练照常
+...
+revert()                       # 需要回滚时
+```
+
+安全边界都在代码里：没有 `torch_npu` 或算子包里缺 `batch_norm_reduce` /
+`batch_norm_gather_stats_update` 时不替换、只打 warning；推理态、`world_size == 1`、
+未初始化进程组时自动走原生 `F.batch_norm` 分支；重复 `apply()` 幂等。
+
+**第 ① 步读到的原实现（PyTorch）**
+
+```python
+mean, invstd = torch.batch_norm_stats(input, eps)                     # ① 本地统计量
+combined_list = [torch.empty_like(combined) for _ in range(world_size)]
+dist.all_gather(combined_list, combined, process_group, async_op=False)  # ② world_size 次收集
+combined = torch.stack(combined_list, dim=0)                          # ③ 再一次全量拷贝
+mean, invstd = torch.batch_norm_gather_stats_with_counts(...)         # ④ 算全局统计量
+```
+
+**第 ② 步自己实现的一版（`torch_npu`）**
+
+```python
+from torch_npu import batch_norm_reduce, batch_norm_gather_stats_update
+
+input_tensor = input_tensor.contiguous()
+input_shape = input_tensor.shape
+# 重塑成 (N, C, 1, H*W)，匹配 NPU 算子的最优输入格式
+input_tensor_ = input_tensor.reshape(input_shape[0], input_shape[1], 1, -1)
+
+# ① 本地 sum / sum_square，纯设备侧规约
+sum_val, sum_square_val = batch_norm_reduce(input_tensor_, eps)
+count = torch.full((1,), input_tensor.numel() // input_tensor.size(1),
+                   dtype=sum_val.dtype, device=sum_val.device)
+combined = torch.cat([sum_val, sum_square_val, count], dim=0)          # (2C + 1)
+
+# ② 一次预分配 + 一次连续 gather，省掉 stack
+combined_list = torch.empty((world_size,) + combined.shape,
+                            dtype=combined.dtype, device=combined.device)
+dist.all_gather_into_tensor(combined_list, combined, process_group, async_op=False)
+
+sum_all, square_sum_all, count_all = torch.split(combined_list, input_shape[1], dim=1)
+
+# ③ 全局 mean/invstd 在设备侧算，running_mean/var 原地更新
+mean, invstd = batch_norm_gather_stats_update(
+    input_tensor, sum_all, square_sum_all, running_mean, running_var,
+    momentum, eps, count_all.view(-1))
+
+out = torch.batch_norm_elemt(input_tensor, weight, bias, mean, invstd, eps)
+```
+
+反向同理：本地 `batch_norm_backward_reduce` 算 `sum_dy / sum_dy_xmu` → 一次
+`all_reduce` 合并 → `batch_norm_backward_elemt` 出输入梯度，
+`grad_weight / grad_bias` 直接取自 reduce 的返回值。
+
+**与原生实现的差异**
+
+| 方面 | 原生 | 昇腾 | 作用 |
+|---|---|---|---|
+| 本地统计 | `torch.batch_norm_stats` | `torch_npu.batch_norm_reduce` | 纯设备侧规约，避免统计量回 CPU |
+| 收集 | `all_gather` + `stack` | `all_gather_into_tensor` | 1 次分配替代 `world_size` 次；省掉 `stack` 的全量拷贝 |
+| 全局统计 | `batch_norm_gather_stats_with_counts` | `torch_npu.batch_norm_gather_stats_update` | 设备侧计算，顺带原地更新 running 统计 |
+| 内存 | `world_size` 个小 tensor | 1 块连续内存 | 减少碎片与分配次数，连续访问更友好 |
+| 布局 | 保持原始 shape | reshape 成 `(N, C, 1, H*W)` | 匹配 NPU 算子输入格式 |
+
+**收益口径（重要）**
+
+原文给的是**理论估算**：输入 `(4, 256, 64, 64)`、`world_size = 160` 时，
+原生约 9ms（stats 1ms + gather 5ms + stack 2ms + 计算 1ms），
+昇腾约 2.6ms（reduce 0.3ms + gather 2ms + update 0.3ms），约 **3.5x**。
+
+这个数字**未做整网复测，不能直接引用为结论**，落地必须按 step 11~200 均值重新测。
+收益随 `world_size` 与通道数 `C` 放大；`world_size ≤ 8` 时通常观察不到明显差异
+（通信量小、`stack` 开销也小）。
+
+**适用与限制**
+
+- 仅训练态使用；推理走普通 `BatchNorm` 即可，不需要分布式统计。
+- 依赖 `torch_npu`，且必须已初始化 `process_group` 与世界大小。
+- 需要额外一块 `world_size × (2C + 1)` 的连续显存，`C` 大 / `world_size` 大时先算显存。
+- `running_mean / running_var` 由 `batch_norm_gather_stats_update` 原地更新，
+  替换后不要再手动更新一次，否则动量会被计两遍。
+
+**排查方式**
+
+```bash
+grep -rn "SyncBatchNorm\|sync_batch_norm\|batch_norm_stats\|batch_norm_gather_stats" <code_path> --include="*.py"
+```
+
+命中原生 `SyncBatchNorm`，且 profiler 里 `all_gather` / `Stack` 出现在 BN 的步频上，
+就按本节替换。
+
+**验证方式**
+
+落地前先跑参考代码自带的自检（不需要 NPU，CPU 就能跑）：
+
+```bash
+python templates/sync_batchnorm_patch.py --self-test
+```
+
+它会用 CPU 侧的等价算子桩跑一遍补丁，校验：补丁后前向数值与原生 `F.batch_norm`
+逐元素一致（实测 max|Δ|≈9.5e-07）、`running_mean/running_var` 更新一致、
+`grad_weight/grad_bias` 一致，以及反向调用链是
+「一次 reduce → 一次 all_reduce → 一次 elemnt（count 用全局样本数）」。
+**注意**：`grad_input` 的数值在 CPU 上无法当标尺（原生 `batch_norm_elemt` /
+`batch_norm_backward_*` 只在 NPU/CUDA 后端有 kernel，桩与 aten 在 eps 项上处理不同），
+所以自检只校验它的调用链与有限性；`grad_input` 的数值对齐要在 NPU 上做。
+
+上机后的验证：
+
+- 数值：同 seed、同数据下对比 `running_mean / running_var` 与 loss 曲线，
+  BF16 用 `rtol=1e-2, atol=1e-2`，FP32 用 `rtol=1e-5, atol=1e-6`；
+- 性能：profiler 中 BN 段 `all_gather` 次数与耗时下降，且没有新增 D2H 同步；
+- 回归：至少跑完一个完整 epoch，确认统计量没有跑偏（BN 类问题通常第 2 个 epoch 才暴露）。
+
+**常与之配套的优化**：融合优化器（如 `NpuFusedAdamW`，减少优化器段通信）、
+梯度检查点（省显存）、AMP 混合精度（减计算与显存）、绑核（把计算固定到指定核）。
+
+---
+
 ## 附录：代码级排查清单
 
 ### P0：D2H/H2D 同步反模式
@@ -3577,7 +3725,7 @@ AI_CPU 只能单线程顺序推进。专用 AscendC 算子的做法是：
 | 7.4 | 多类型分支处理 `z` 坐标 | < 1% |
 | 7.16 | 手动 `for i in range` 构建坐标 | < 1% |
 
-### 🔵 专项：GPU→NPU 迁移改写（第八章）— 7 个方法
+### 🔵 专项：GPU→NPU 迁移改写（第八章）— 8 个方法
 
 | 案例 | 方法 | 收益（原文口径） | 改动量 |
 |------|------|-----------------|--------|
@@ -3588,13 +3736,14 @@ AI_CPU 只能单线程顺序推进。专用 AscendC 算子的做法是：
 | 8.4 | advanced indexing → mask 运算 | 规避 AI_CPU 回退（同类 3.4 为 81ms→0.17ms/call） | 低 |
 | 8.1 | mask 预计算 | 随层数 × step 线性放大（未量化） | 低 |
 | 8.3 | `torch.matmul` → `mul + sum` | 提升 matmul 性能（未量化） | 低 |
+| 8.8 | SyncBatchNorm 统计量算子替换 | 理论估算 ~3.5x（world_size=160，未整网复测；world_size ≤ 8 通常无感） | 中 |
 
-> 落地顺序建议：8.7 / 8.6（算子级，收益最大、改动最小）→ 8.2 / 8.4（P0，消除回退与同步）
+> 落地顺序建议：8.7 / 8.6 / 8.8（算子级，收益最大、改动最小）→ 8.2 / 8.4（P0，消除回退与同步）
 > → 8.1 / 8.3 / 8.5（写法级，需整网复测确认）。
 
 ---
 
-> **文档版本**：v1.6
-> **最后更新**：2026-11-10
-> **案例总数**：68 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 44 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **文档版本**：v1.7
+> **最后更新**：2026-11-11
+> **案例总数**：69 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 45 个独立 + 2 个引用, 🟢 P2: 5 个）
 > **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（CA stage2 / MV2DFusion / Helios / Depth-Anything-3 适配），收益数字保持原文口径。
