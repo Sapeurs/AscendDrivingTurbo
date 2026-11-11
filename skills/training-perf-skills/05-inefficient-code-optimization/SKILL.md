@@ -344,6 +344,7 @@ ssh ... "python -c 'import torch_npu; print(torch_npu.__version__)'"
 
 1. 算子耗时占比高 → 看 `op_statistic.csv` Top 5，逐个确认 `Core Type`：
    - 出现 `AI_CPU` → 优先查 8.4（advanced indexing）、8.7（解三角等专用算子）
+- 出现 `SyncBatchNorm` / BN 段 `all_gather`，或 `world_size ≥ 16` → 查 8.8（分布式统计量算子替换）
    - `AI_CORE` 但 `aic_mac_ratio` < 10% → 查 8.6（batchmatmul）、8.3（小 shape matmul）
 2. Free Time 占比高 → 查 8.2（冗余同步排空流水线）、1.x（D2H 反模式）
 3. 两类都不高 → 瓶颈在数据/通信，转对应 Skill
@@ -397,7 +398,7 @@ grep -rn " or \| and \|if " <code_path> --include="*.py" | grep -E "\.isnan|\.is
 # 案例 1.4：循环内 .item()
 grep -B2 "\.item()" <code_path> --include="*.py" -rn | grep -E "for |while "
 
-# ═══ 【GPU→NPU 迁移专项】第八章 7 个方法 ═══
+# ═══ 【GPU→NPU 迁移专项】第八章 8 个方法 ═══
 # 8.1 mask 预计算：每层/每 step 重建 causal 或 additive mask
 grep -rn "torch\.triu\|torch\.tril\|attn_mask\|causal_mask\|(1 - .*mask" <code_path> --include="*.py"
 grep -rn "for .*layer\|for .*block\|for .*step" <code_path> --include="*.py" -A10 | grep -E "mask.*=|triu|tril"
@@ -415,6 +416,10 @@ grep -rn "\.float()\|\.bfloat16()\|\.half()\|torch\.float" <code_path> --include
 grep -rn "matmul\|einsum\|bmm\|@" <code_path> --include="*.py" | grep -E "None, None|:, :, None"
 # 8.7 解三角矩阵专用算子
 grep -rn "solve_triangular\|linalg\.solve\|cholesky_solve\|lu_solve" <code_path> --include="*.py"
+# 8.8 SyncBatchNorm 分布式统计量（原生 batch_norm_stats + all_gather/stack → torch_npu 原生算子）
+# 触发信号：profiler 里 all_gather / Stack 出现在 BatchNorm 步频上；world_size ≥ 16 时更明显
+# 落地方式：在线猴子补丁 templates/sync_batchnorm_patch.py（apply() 替换，不改模型代码）
+grep -rn "SyncBatchNorm\|sync_batch_norm\|batch_norm_stats\|batch_norm_gather_stats" <code_path> --include="*.py"
 
 # ═══ P1：算子效率 ═══
 grep -rn "torch\.inverse\|torch\.pinverse" <code_path> --include="*.py"
@@ -855,6 +860,7 @@ Agent 立即执行远程 kill 命令。
 | 报告生成脚本 | `scripts/generate_report.py` | ✅ 已有 | Phase 5 生成报告时 |
 | 排查报告模板 | `templates/scan_report_template.md` | ✅ 已有 | Phase 2 生成报告时 |
 | 验证报告模板 | `templates/verification_report_template.md` | ✅ 已有 | Phase 5 生成报告时 |
+| SyncBN 猴子补丁参考代码 | `templates/sync_batchnorm_patch.py` | ✅ 已有 | 案例 8.8 落地时：`apply()` 在线替换 / `--self-test` 自检 |
 | 验证方案文档 | `workdir/reports/verification_plan.md` | Phase 3 生成产物 | Phase 3 用户确认时 |
 | 实战案例参考 | 本文件「附录 A」 | ✅ 已有 | Phase 2 扫描 + Phase 4 验证时，作为实测收益参照 |
 
