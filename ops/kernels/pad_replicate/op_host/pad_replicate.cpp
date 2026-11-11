@@ -380,7 +380,9 @@ public:
         this->AICore().SetTiling(optiling::TilingForPadReplicate);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+#if __DRIVING_HOST_AICORE__ == 310
         this->AICore().AddConfig("ascend950");
+#endif
         this->SetInferShape(ge::InferShapeForPadReplicate).SetInferDataType(ge::InferDataTypeForPadReplicate);
     }
 };
@@ -412,7 +414,9 @@ public:
         this->AICore().SetTiling(optiling::TilingForPadReplicateBackward);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+#if __DRIVING_HOST_AICORE__ == 310
         this->AICore().AddConfig("ascend950");
+#endif
         this->SetInferShape(ge::InferShapeForPadReplicateBackward).SetInferDataType(ge::InferDataTypeForPadReplicate);
     }
 };
