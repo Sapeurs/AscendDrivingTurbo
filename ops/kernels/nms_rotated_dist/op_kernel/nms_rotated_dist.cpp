@@ -132,6 +132,8 @@ template <typename T> class KernelNmsRotatedDist {
         angleLocalT_.SetValue(0, curBox.a);
         Cos(cosLocalT_, angleLocalT_);
         Sin(sinLocalT_, angleLocalT_);
+        SetFlag<HardEvent::V_S>(0);
+        WaitFlag<HardEvent::V_S>(0);
         curBoxCos = cosLocalT_.GetValue(0);
         curBoxSin = sinLocalT_.GetValue(0);
     }
