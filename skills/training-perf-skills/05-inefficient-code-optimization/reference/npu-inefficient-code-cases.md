@@ -23,7 +23,7 @@
   - [7.26-7.33 训练管线代码反模式（含预处理批量化）](#案例-726torchwhere--索引赋值-替换为-masked_fill_)
   - [7.34 锁页内存与持久化 worker 配置方法](#案例-734如何配置代码启用锁页内存pin_memory与持久化-workerpersistent_workers)
 - [八、GPU→NPU 迁移的算子改写与专用算子替换](#八gpu-npu-迁移的算子改写与专用算子替换)
-  - 8.1-8.8 八个改写方法（mask 预计算、同步消除、matmul→mul+sum、indexing→mask、Cast、batchmatmul、解三角矩阵、SyncBatchNorm 分布式统计量）
+  - 8.1-8.9 九个改写方法（mask 预计算、同步消除、matmul→mul+sum、indexing→mask、Cast、batchmatmul、解三角矩阵、SyncBatchNorm 分布式统计量、npu_fusion_attention 排布直通）
 - [九、优化器低效配置与融合优化](#九优化器低效配置与融合优化)
 - [附录：代码级排查清单](#附录代码级排查清单)
 - [附录：影响评估总表](#附录影响评估总表)
@@ -1530,6 +1530,60 @@ out[:, :d] = a[:, :d]; out[:, d:] = b[:, :d]
 **根因**：
 - `torch.cat` 每次新分配输出并把每个分片全量拷贝；`slice` 产生非连续 view，下游可能再触发隐式 contiguous 拷贝（见 5.1）
 - 多个小 GEMM/小核 launch 开销叠加；合并为一次大 GEMM 同向受益（见 6.1 矩阵拼接减少 kernel launch）
+
+---
+
+### 案例 5.6：耗时较大的 transpose — 根据前后调用关系调整消减
+
+> **严重度：🟡 P1 重要** | **预估收益：视张量规模与频次（大张量单次物化 ms 级，按层 × 步放大后整网 2-5%；理论分析值）**
+
+**通俗版**：`transpose` / `permute` 本身只改 stride 元数据、不搬数据，是"免费"的；贵的是它引发的**物化**——后续算子要求连续（或特定排布）内存时，框架/adapter 插入 Transpose / TransData / contiguous 算子做一次全量 HBM 读写。所以 profiling 里看到耗时靠前的 transpose 时，不要孤立地优化这一个算子：**展开它的前后调用链**，回答三个问题——① 前后是否各有一个转置相互抵消？② 前一个算子（生产者）能否直接产出目标布局？③ 后一个算子（消费者）能否接受当前布局？要消减的是"布局在数据流中的流转路径"，不是这一个算子本身。
+
+**排查方法**：
+```bash
+# 1. Ascend Profiler 的 op_statistic.csv 按总耗时排序，
+#    Transpose / TransData / Contiguous 等纯数据搬运算子进前列即为候选
+# 2. 对每个热点 transpose 定位代码位置，向上看 2~3 个生产者算子、向下看 2~3 个消费者算子
+# 3. 逐一回答上面的三个问题，命中任意一条即有消减空间
+```
+
+**根因**：
+- NPU 算子普遍要求连续（或特定排布）输入：`permute` 后的非连续 tensor 一旦进入 matmul、`view`、卷积等布局敏感算子，就被物化为一次全量拷贝（同案例 5.1；adapter 检测到非连续输入也会插入显式转换，同案例 3.10）
+- 转置多是"局部正确"的产物：每段代码只保证自己这段正确，布局在段与段之间来回切换，物化次数按转换点数量累计，再被层数 × 步数放大
+
+**消减手法**：
+
+**手法 1：抵消链删除（A→B→A）**——转过去又转回来、中间只有布局无关操作时，一对全删（同类 reshape 抵消链见案例 7.30）：
+
+```python
+# 反例：两次 transpose 相互抵消，中间只有逐元素操作（GELU/scale/dropout 对两种布局语义等价）
+x = x.transpose(1, 2)      # [B, C, N] → [B, N, C]   ← 热点 transpose
+x = F.gelu(x)
+x = x.transpose(1, 2)      # [B, N, C] → [B, C, N]   ← 与上一条抵消
+
+# 正例：一对 transpose 全删
+x = F.gelu(x)
+```
+注：逐元素操作语义上布局无关，但 NPU 上对非连续输入仍可能插入 TransData——这对转置是纯开销，删除后中间算子直接在连续内存上执行。
+
+**手法 2：转换上提（循环外 / 数据流边界一次转齐）**——布局与循环变量无关却在循环内每轮转，或每个消费者前各转一次；上提到入口一次转齐、整段统一布局流转（同案例 5.3 循环不变量外提、案例 3.10 的"全链路统一布局、只在边界转换一次"思路）：
+
+```python
+# 反例：循环体内每轮转一次（下游布局敏感算子每轮物化）
+for step in range(T):
+    feats_t = feats.transpose(1, 2)      # [B, C, N] → [B, N, C]
+    out = model(feats_t)
+
+# 正例：循环外一次转齐，循环内全程保持目标布局，物化 T 次 → 1 次
+feats = feats.transpose(1, 2).contiguous()
+for step in range(T):
+    out = model(feats)
+```
+
+**注意事项**：
+1. 删除抵消链前确认中间操作确实布局无关：matmul / `view` / 卷积对布局敏感，可能改走不同 kernel 路径（案例 5.1）
+2. 每处改写用 `torch.allclose` 对比前后输出；布局调整伴随求和顺序变化时，fp32 容差一般 1e-6 内
+3. 与案例 5.4（transpose 后习惯性 contiguous）、案例 7.30（reshape 抵消链）同向：全局搜 `transpose(` / `permute(`，沿数据流画一遍布局流转图，**转换点数量就是可消减空间**
 
 ---
 
@@ -3091,7 +3145,7 @@ train_dataloader = dict(
 > **收益口径**：本章数字均为原文记录值（部分为实测、部分为预期）。标注"预期"的项未经整网复测，
 > 落地时必须用 step 11~200 均值重新验证，不可直接当作结论引用。
 
-### 8.0 八个方法速查
+### 8.0 九个方法速查
 
 | # | 方法 | 触发信号 | 改写方向 | 原文收益 |
 |---|------|---------|---------|---------|
@@ -3103,8 +3157,9 @@ train_dataloader = dict(
 | 8.6 | batchmatmul 优化 | `BatchMatMulV2` 耗时占比高、MAC 利用率 <5% | broadcast + `mul` + `reducesum(-2)` | 单算子 31ms；整网单步 500ms |
 | 8.7 | 解三角矩阵专用算子替换 | `MatrixTriangularSolve` 走 `AI_CPU` | 直接替换为 `turing_cloud_ops.linalg.solve_triangular` | 0.9→0.6ms（33%）、82→19ms（77%） |
 | 8.8 | SyncBatchNorm 统计量算子替换 | 训练中出现 `batch_norm_stats` / `all_gather`+`stack` / `batch_norm_gather_stats_with_counts` | `torch_npu.batch_norm_reduce` + `all_gather_into_tensor` + `torch_npu.batch_norm_gather_stats_update` | 理论估算 ~3.5x（未整网实测，见 8.8） |
+| 8.9 | npu_fusion_attention 排布直通 | attention 走 `nn.MultiheadAttention` / 手写 matmul+softmax 的 BNSD 路径，QKV 前后多轮 reshape/transpose | 换 `torch_npu.npu_fusion_attention`，`input_layout` 选与上下游数据流一致的排布（BSH/SBH/BSND/BNSD） | attention 段融合单算子 + 进出转置全消（预期，未实测） |
 
-判断顺序：**先看 profiler 里是谁在耗时**（8.6/8.7 是算子级），**再看代码写法**（8.1-8.5 是写法级）。
+判断顺序：**先看 profiler 里是谁在耗时**（8.6/8.7/8.9 是算子级），**再看代码写法**（8.1-8.5 是写法级）。
 算子级替换收益最大、改动最小，应优先做。
 
 ---
@@ -3714,6 +3769,95 @@ python templates/sync_batchnorm_patch.py --self-test
 
 ---
 
+### 8.9 attention 排布直通：`nn.MultiheadAttention` 的 BNSD 路径 → `torch_npu.npu_fusion_attention` 原生排布
+
+**严重度：🟡 P1（attention 层数多、序列长、attention 段占比高的模型按 🔴 P0 处理） | 收益口径：预期值（attention 段融合为单算子 + 进出转置全消），未整网实测，落地须按 step 11~200 均值复测**
+
+**原理**
+
+`torch_npu.npu_fusion_attention`（昇腾 FlashAttention 融合算子）原生支持多种 QKV 排布，`input_layout` 一次指定、输出布局随输入：
+
+| input_layout | Q/K/V 形状 | 输出形状 | 匹配的数据流写法 |
+|---|---|---|---|
+| `BSH` | `[B, S, N·D]` | `[B, S, N·D]` | `batch_first=True` 的 `nn.MultiheadAttention` / HF transformers |
+| `SBH` | `[S, B, N·D]` | `[S, B, N·D]` | `batch_first=False`（默认）的 `nn.MultiheadAttention`、seq-first 主干 |
+| `BSND` | `[B, S, N, D]` | `[B, S, N, D]` | 手写 attention 常见的 4D 排布 |
+| `BNSD` | `[B, N, S, D]` | `[B, N, S, D]` | 逐头视角 / 部分 KV Cache 实现 |
+
+**原生支持多排布的含义有二**：
+
+1. **不需要把 Q/K/V 摆成 `[B, N, S, D]`（BNSD）一种格式才能算**。选一个与上下游数据流一致的排布，进出 attention 的 reshape/transpose 就可以全部消失
+2. **`matmul + 加 mask + softmax + matmul` 多算子链融合为单算子**：softmax 分数矩阵 `[B, N, S, S]` 不再材料化到显存，HBM 读写次数大减，长序列下显存峰值同步大幅下降
+
+不同排布适配不同注意力算子，**合理切换 QKV 维度布局，是昇腾侧注意力性能调优的重要方向**。
+
+**问题代码**
+
+普通 `nn.modules.MultiheadAttention` 与仿其写法的手写 attention 都在 BNSD 路径上工作。QKV 送入注意力机制参与计算前原始维度排布为 `[S, B, H]`（`nn.Linear` 对 `[S, B, H]` 投影天然保持该排布），代码执行多次维度重塑与转置操作、完成多轮 shape 变换，将 QKV 的数据排布从 `[S, B, H]` 转换为 `[B, N, S, D]`（BNSD）再参与计算，输出侧再转回：
+
+```python
+# 反模式：QKV 原始排布 [S, B, H]，为满足 BNSD 计算路径多轮转置
+q, k, v = self.qkv(x).chunk(3, dim=-1)              # 各 [S, B, H]
+S, B, H = q.shape
+N, D = self.num_heads, H // self.num_heads
+
+q = q.reshape(S, B * N, D).transpose(0, 1)          # [S, B·N, D] → [B·N, S, D]
+k = k.reshape(S, B * N, D).transpose(0, 1)
+v = v.reshape(S, B * N, D).transpose(0, 1)
+q, k, v = (t.reshape(B, N, S, D) for t in (q, k, v))  # → BNSD；进 matmul 时物化/插 TransData
+
+attn = torch.matmul(q, k.transpose(-2, -1)) * (D ** -0.5)   # [B, N, S, S] 全量材料化
+attn = attn.masked_fill(~mask, float("-inf"))
+attn = torch.softmax(attn, dim=-1)
+out = torch.matmul(attn, v)                          # [B, N, S, D]
+out = out.transpose(2, 0, 1, 3).reshape(S, B, H)     # 输出侧又物化转回 [S, B, H]
+```
+
+直接使用 `nn.MultiheadAttention` 同理——其内部 `F.multi_head_attention_forward` 就是把 `[S, B, E]` reshape/transpose 成 `[B·N, S, D]` 走两次 BatchMatMul、输出再转回，且默认 `need_weights=True` 还会额外材料化注意力权重并逐头求平均：
+
+```python
+self.attn = nn.MultiheadAttention(H, N)
+out, _ = self.attn(x, x, x, attn_mask=mask)   # x: [S, B, E]，内部同走 BNSD 路径
+```
+
+**根因**
+
+- **转置物化**：q/k/v 进 + out 出共 4 次大张量布局变换，每次物化都是全量 HBM 读写，按层数 × 步数放大
+- **非融合计算**：两次 BatchMatMul + mask + softmax 逐算子执行，`[B, N, S, S]` 分数矩阵全程驻留显存，长序列下 S² 项的显存与带宽开销是 attention 段的主要成本
+
+**修复方案**
+
+移除 QKV 从 `[S, B, H]` 到 `[B, N, S, D]` 的形状变换代码，直接用 `[S, B, H]`（SBH）格式的 QKV 进行注意力机制的计算：
+
+```python
+import torch_npu
+
+q, k, v = self.qkv(x).chunk(3, dim=-1)              # [S, B, H] 保持原排布，零转置
+scale = 1.0 / math.sqrt(D)
+
+# input_layout="SBH"：Q/K/V 与输出都是 [S, B, N·D]，与 [S, B, H] 天然一致
+out = torch_npu.npu_fusion_attention(
+    q, k, v,
+    head_num=N,
+    input_layout="SBH",
+    scale=scale,
+    attn_mask=mask,          # bool 掩码（广播到 [B, N, Sq, Skv]），True=参与计算，与 PyTorch 语义一致
+    keep_prob=1.0,           # dropout 保留概率，训练带 dropout 时 < 1.0
+)[0]                         # 返回 tuple，[0] 为 attention 输出
+# out 即 [S, B, H]，直接进入后续输出投影——进出 attention 的转置全部消失
+```
+
+排布选择跟着**上下游数据流**走，不跟着算子示例走：batch-first（`[B, S, H]`）数据流选 `BSH`；已持有 4D 张量选 `BSND` / `BNSD`。`nn.MultiheadAttention` 无法只换排布（内部布局写死），需把该层改写为"QKV 投影 + `npu_fusion_attention` + 输出投影"的等价结构（权重直接搬 `in_proj_weight` / `out_proj.weight`）。
+
+**mask 与高级特性**
+
+- `attn_mask`：bool 张量；纯因果场景可用 `sparse_mode="causal"` 代替传 mask，省一次大张量构造与读取
+- `pse`：相对位置偏置（ALiBi 类），替代手工加 bias
+- `padding_mask`：`[B, S_kv]` 有效长度掩码
+- `actual_seq_qlen` / `actual_seq_kvlen`：变长 packed 序列段边界
+
+---
+
 ## 九、优化器低效配置与融合优化
 
 ### 9.0 三个方法速查
@@ -3949,7 +4093,7 @@ optim_wrapper = dict(
 - [ ] `data.to(device)` 是否使用 `non_blocking=True`？
 - [ ] 是否有 for 循环内逐次 `.cpu()` + `.to()` 的模式？
 
-### P0/P1：GPU→NPU 迁移改写（第八章七个方法）
+### P0/P1：GPU→NPU 迁移改写（第八章）
 
 - [ ] causal / padding mask 是否每层、每次 forward 重建？（应按 `seq_len` 缓存，见 8.1）
 - [ ] profiler 中 `aclrtSynchronizeStream` / Host Synchronize 次数是否异常多？（预计算 + 延迟同步，见 8.2）
@@ -3959,6 +4103,7 @@ optim_wrapper = dict(
 - [ ] forward 内是否有 `.float()` ↔ `.bfloat16()` 往返？（统一 dtype，见 8.5）
 - [ ] profiler 中 `BatchMatMulV2` 占比是否偏高且 `aic_mac_ratio` < 10%？（改 vector mul+reducesum，见 8.6）
 - [ ] 是否有 `torch.linalg.solve_triangular` / `MatrixTriangularSolve` 落在 AI_CPU？（直接替换专用算子，见 8.7）
+- [ ] attention 是否走 `nn.MultiheadAttention` / 手写 matmul+softmax 的 BNSD 路径，QKV 前后多轮 reshape/transpose？（应换 `torch_npu.npu_fusion_attention`，`input_layout` 选与上下游一致的排布，见 8.9）
 
 ### P1：优化器配置与融合（第九章）
 
@@ -4063,7 +4208,7 @@ optim_wrapper = dict(
 | 7.20 | `num_workers=0` 单进程数据加载 | 10-20% | GPU 频繁等待 CPU |
 | 7.24 | 大量小文件逐文件读取 IOPS 饱和 | 5-10% | 磁盘 IOPS 瓶颈 |
 
-### 🟡 P1 重要（应尽快修复）— 42 个案例（含 2 个交叉引用）
+### 🟡 P1 重要（应尽快修复）— 43 个案例（含 2 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
@@ -4084,6 +4229,7 @@ optim_wrapper = dict(
 | 5.1 | `permute()` 后立即 `view()` 隐式拷贝 | 2-5% |
 | 5.4 | 冗余 `clone()` 保险式拷贝（含 contiguous 审查） | 1-3% |
 | 5.5 | 频繁 slice/cat 中间张量（QKV 合并 / KV Cache 预分配 / 多分支预分配写回） | 1-5% |
+| 5.6 | 耗时较大的 transpose 未按前后调用关系消减（抵消对 / 转换上提 / 换布局无关写法） | 视张量规模与频次，2-5% |
 | 6.2 | `forward` 中 `synchronize()` 埋点 | 3-5% |
 | 7.2 | 静态文件重复读取无缓存（同 4.2） | 3-5% |
 | 7.3 | `FileNotFoundError`（同 4.3） | 1-3% |
@@ -4122,7 +4268,7 @@ optim_wrapper = dict(
 | 7.4 | 多类型分支处理 `z` 坐标 | < 1% |
 | 7.16 | 手动 `for i in range` 构建坐标 | < 1% |
 
-### 🔵 专项：GPU→NPU 迁移改写（第八章）— 8 个方法
+### 🔵 专项：GPU→NPU 迁移改写（第八章）— 9 个方法
 
 | 案例 | 方法 | 收益（原文口径） | 改动量 |
 |------|------|-----------------|--------|
@@ -4134,8 +4280,9 @@ optim_wrapper = dict(
 | 8.1 | mask 预计算 | 随层数 × step 线性放大（未量化） | 低 |
 | 8.3 | `torch.matmul` → `mul + sum` | 提升 matmul 性能（未量化） | 低 |
 | 8.8 | SyncBatchNorm 统计量算子替换 | 理论估算 ~3.5x（world_size=160，未整网复测；world_size ≤ 8 通常无感） | 中 |
+| 8.9 | npu_fusion_attention 排布直通（BNSD → 与数据流一致的 SBH/BSH） | attention 段融合单算子 + 进出转置全消（预期，未整网复测；attention 密集 / 长序列模型按 🔴 P0 对待） | 中 |
 
-> 落地顺序建议：8.7 / 8.6 / 8.8（算子级，收益最大、改动最小）→ 8.2 / 8.4（P0，消除回退与同步）
+> 落地顺序建议：8.7 / 8.6 / 8.8 / 8.9（算子级，收益最大、改动最小）→ 8.2 / 8.4（P0，消除回退与同步）
 > → 8.1 / 8.3 / 8.5（写法级，需整网复测确认）。
 
 ### 🔵 专项：优化器配置与融合（第九章）— 3 个方法
@@ -4148,7 +4295,7 @@ optim_wrapper = dict(
 
 ---
 
-> **文档版本**：v1.8
+> **文档版本**：v1.9
 > **最后更新**：2026-11-11
-> **案例总数**：69 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 45 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **案例总数**：71 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 47 个独立 + 2 个引用, 🟢 P2: 5 个）
 > **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（CA stage2 / MV2DFusion / Helios / Depth-Anything-3 适配），收益数字保持原文口径。
