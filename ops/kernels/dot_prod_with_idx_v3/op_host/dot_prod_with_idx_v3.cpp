@@ -257,7 +257,9 @@ class DotProdWithIdxV3 : public OpDef {
         // 310P/950 支持性留待独立实测，不盲目扩配置）
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+#if __DRIVING_HOST_AICORE__ == 310
         this->AICore().AddConfig("ascend950");
+#endif
     }
 };
 
@@ -421,7 +423,9 @@ class DotProdWithIdxV3Grad : public OpDef {
         this->AICore().SetTiling(optiling::TilingForDotProdWithIdxV3Grad);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+#if __DRIVING_HOST_AICORE__ == 310
         this->AICore().AddConfig("ascend950");
+#endif
     }
 };
 

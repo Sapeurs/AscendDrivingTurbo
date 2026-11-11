@@ -172,7 +172,9 @@ public:
         this->AICore().SetTiling(optiling::gauss_focal_loss_tiling);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
+#if __DRIVING_HOST_AICORE__ == 310
         this->AICore().AddConfig("ascend950");
+#endif
     }
 };
 OP_ADD(GaussFocalLoss);
