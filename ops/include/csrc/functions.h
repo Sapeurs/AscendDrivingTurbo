@@ -180,4 +180,7 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> npu_query_and_group_forward(in
     const at::Tensor &new_offset, bool with_xyz, bool return_idx, bool xyz_plane);
 at::Tensor point_to_voxel(const at::Tensor &coords, const std::string &order);
 at::Tensor voxel_to_point(const at::Tensor &voxels, const std::string &order);
+// max_pool2d（NCHW fp32，padding=0，padding 语义由 python 侧前置处理）
+at::Tensor npu_max_pool2d(const at::Tensor &self, int64_t kernel_size_h, int64_t kernel_size_w,
+    int64_t stride_h, int64_t stride_w);
 #endif // CSRC_FUNCTIONS_H_

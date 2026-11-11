@@ -78,9 +78,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_pad_replicate
     m.def("npu_pad_replicate", &npu_pad_replicate);
     m.def("npu_pad_replicate_backward", &npu_pad_replicate_backward);
+    // npu_max_pool2d（max_pool2d 算子；NCHW fp32，padding=0）
+    m.def("npu_max_pool2d", &npu_max_pool2d, "max_pool2d NPU version",
+        py::arg("self"), py::arg("kernel_size_h"), py::arg("kernel_size_w"),
+        py::arg("stride_h"), py::arg("stride_w"));
     // npu_in_group_inds
     m.def("npu_in_group_inds", &npu_in_group_inds, "in_group_inds NPU version");
-    // npu_interpolation: D1 ��ʵ��̬����kernel Ϊ�� gather/scatter ����, Ȩ�������� torch �ࣨTL-1��
+    // npu_interpolation: D1 忠实形态——kernel 为纯 gather/scatter 载体, 权重三步在 torch 侧（TL-1）
     m.def("npu_interpolation_forward", &npu_interpolation_forward, "npu_interpolation_forward NPU version",
         py::arg("feat"), py::arg("idx"), py::arg("weight"));
     m.def("npu_interpolation_backward", &npu_interpolation_backward, "npu_interpolation_backward NPU version",
