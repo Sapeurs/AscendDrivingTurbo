@@ -1,0 +1,28 @@
+# 快照层采集清单（工单 05：上游机读表原样离线副本，skill 不整读，按算子名 grep 现查）
+# 联网刷新 = 重抓本表所列文件并 diff（工单 07 可选步骤，默认关）。刷新后更新各条 collected。
+
+collected_date: 2026-09-06
+files:
+  - path: op_plugin_functions.yaml
+    role: torch_npu 原生算子注册表（判定规则 2 的前向 grep 目标）
+    source: https://github.com/Ascend/op-plugin （master 分支；gitcode 镜像 gitcode.com/Ascend/op-plugin）
+    upstream: op-plugin master @ 2026-09-06（7766 行）
+    fetched_via: https://cdn.jsdelivr.net/gh/Ascend/op-plugin@master/op_plugin/config/op_plugin_functions.yaml
+  - path: derivatives.yaml
+    role: torch_npu 反向梯度声明（判定规则 2 的反向 grep 目标）
+    source: https://github.com/Ascend/op-plugin
+    upstream: op-plugin master @ 2026-09-06
+    fetched_via: https://cdn.jsdelivr.net/gh/Ascend/op-plugin@master/op_plugin/config/derivatives.yaml
+  - path: driving-sdk-api-README.md
+    role: DrivingSDK 61 算子总表（Released + A2/A3/A5 架构支持列，判定规则 2 第三层 grep 目标）
+    source: https://gitcode.com/Ascend/DrivingSDK
+    upstream: DrivingSDK master @ 2026-09-06（对应 v26.0.0 线，CANN 9.0.0）
+    fetched_via: https://cdn.jsdelivr.net/gh/Ascend/DrivingSDK@master/docs/zh/api/README.md
+  - path: driving-sdk-context/
+    role: 单算子规格（原型/dtype/shape/约束/示例），37 个文件，判定卡片 sources 的上游落点
+    source: https://gitcode.com/Ascend/DrivingSDK
+    upstream: DrivingSDK master @ 2026-09-06
+    fetched_via: https://cdn.jsdelivr.net/gh/Ascend/DrivingSDK@master/docs/zh/api/context/<op>.md
+
+# 采集环境注记：本环境 WebFetch 被拦截；raw.githubusercontent.com 不稳，走 jsDelivr CDN 镜像（一手仓库文件）。
+# 卡片层（data/cards/）非原样快照，是策划产物；其 sources[] 逐条指回本表文件与上游 URL。

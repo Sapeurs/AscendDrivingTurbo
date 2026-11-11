@@ -1,0 +1,14 @@
+# 判定卡片：fused_bias_leaky_relu（mmcv 扩展）
+id: fused-bias-leaky-relu-v1
+gpu_op: mmcv.ops.fused_bias_leaky_relu（CUDA fused_bias_leakyrelu）
+call_sites: ["from mmcv.ops import fused_bias_leakyrelu, FusedBiasLeakyReLU"]
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: "mx_driving.npu_fused_bias_leaky_relu（融合类，表 Released ✓）"
+  torch_rewrite: "F.leaky_relu(conv(x)+bias) 两步即等价（原生支持，纯性能档）"
+constraints: {note: "negative_slope 参数对齐"}
+evidence: released-tested
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/driving-sdk-api-README.md, grep: npu_fused_bias_leaky_relu, collected: 2026-09-06}
+known_pitfalls: []

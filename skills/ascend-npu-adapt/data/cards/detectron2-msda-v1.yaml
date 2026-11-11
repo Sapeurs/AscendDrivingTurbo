@@ -1,0 +1,25 @@
+# 判定卡片：MultiScaleDeformableAttention（detectron2 系，Mask2Former/Deformable DETR 变体）
+id: detectron2-msda-v1
+gpu_op: >
+  detectron2 modeling/ops 自带 CUDA 扩展的 MultiScaleDeformableAttnFunction_fp32
+  （Mask2Former 的 MSDeformAttn、Deformable DETR 系）。
+call_sites:
+  - "from detectron2.modeling import MSDeformAttn"
+  - "MultiScaleDeformableAttnFunction_fp32.apply(...)"
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: >
+    与 msda-v1 同签名：mx_driving.multi_scale_deformable_attn(value, spatial_shapes,
+    level_start_index, sampling_locations, attention_weights)。detectron2 版仅 fp32 入口，
+    替换后 fp32 走原生、fp16 需求对照 msda-v1 约束。
+  torch_rewrite: detectron2 ms_deform_attn_pytorch 参考实现（grid_sample 系，debug 用）
+constraints: {同 msda-v1}
+evidence: doc-only   # DrivingSDK 有 Mask2Former 模型示例，但走 mmcv FORCE_NPU+Patcher 路线；detectron2 直调形态无厂商实测记录
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/Mask2Former", upstream: master, collected: 2026-09-06}
+  - {ref: msda-v1 约束同源, collected: 2026-09-06}
+known_pitfalls:
+  - 与 mmcv 版是两个独立 CUDA 扩展，别按 msda-v1 的 RT 档处理——本形态判低置信，异常优先回验。
+  - detectron2 的 spatial_shapes 是 int64、attention_weights 布局与 mmcv 同（[bs,nq,heads,levels,points]），签名核对后再改。
+  - Mask2Former 官方路线还需依赖侧重编 detectron2（进报告 ⑤ D 清单）。

@@ -1,0 +1,14 @@
+# 模式卡：融合优化器与梯度裁剪
+id: npu-fused-optim-v1
+gpu_op: "optim_wrapper/optimizer type='AdamW'（NPU 上 clip_grad_norm_ 拆大量小算子）"
+call_sites: ["config optimizer dict", "mmcv OptimizerHook clip_grads"]
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "fp32 路 type='NpuFusedAdamW'（torch_npu/mmcv NPU 分支注册）；裁剪走 optimizer.clip_grad_norm_fused_(**grad_clip)——分支逻辑在 mmcv NPU 分支 optimizer.py（依赖侧 ⑤）"
+  torch_rewrite: "报错即回退 AdamW + 普通 clip_grad_norm_（纯性能项，不影响功能）"
+constraints: {note: "fp16 路不改（官方 fp16 用普通 AdamW + 静态 scale）"}
+evidence: doc-only   # 依赖 mmcv NPU 分支注册链，版本敏感
+arch: {A2: true, A3: true, A5: true}
+sources: [{url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFormer/{bev_former_config.patch,mmcv_config.patch}", upstream: master, collected: 2026-09-06}]
+known_pitfalls:
+  - KeyError/找不到 NpuFusedAdamW = mmcv NPU 分支未装对 → 进 ⑤ 依赖侧；本 skill 不在输入仓 patch 里注册它。

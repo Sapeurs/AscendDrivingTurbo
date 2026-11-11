@@ -1,0 +1,21 @@
+# 判定卡片：mmdet3d iou3d 族（BEV IoU/3D NMS，后处理）
+id: iou3d-nms-v1
+gpu_op: mmdet3d/ops/iou3d（boxes_iou_bev/boxes_overlap_bev/nms_gpu/nms3d/nms3d_normal/nms3d_on_sight，CUDA iou3d_cuda.cu）
+call_sites:
+  - "from mmdet3d.ops.iou3d.iou3d_utils import nms_gpu, nms_normal_gpu, boxes_iou_bev"
+  - "torch.ops.iou3d_nms.*"
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: >
+    mx_driving 检测类：boxes_iou_bev/boxes_overlap_bev/nms3d/nms3d_normal/nms3d_on_sight/
+    box_iou_quadri/roiaware_pool3d/roipoint_pool3d。2D NMS 另有 torch_npu 原生
+    npu_nms/npu_batch_nms/npu_nms_v4（见 yolo-nms-v1）。
+  torch_rewrite: "2D NMS 可回退 torchvision.ops.nms(CPU)搬回；3D/旋转 NMS 无 torch 等价——api 档不可用即需开发"
+constraints: {dtype: "boxes float32；iou_threshold float", note: "后处理类，无反向需求"}
+evidence: released-tested   # boxes_overlap_bev/boxes_iou_bev/nms3d_on_sight 表内 Released ✓；nms3d/nms3d_normal 空列——按最弱项处理见 pitfalls
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/{boxes_iou_bev,boxes_overlap_bev,nms3d,nms3d_normal,nms3d_on_sight}.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/}
+known_pitfalls:
+  - 卡内证据不齐平：Released ✓ 子集判标准，nms3d/nms3d_normal 判低置信（规则 1 逐条定档，不整卡拉平）。
+  - BEVFormer（NMSFreeCoder）不触发本卡；CenterPoint 系评估/训练采样才用。
