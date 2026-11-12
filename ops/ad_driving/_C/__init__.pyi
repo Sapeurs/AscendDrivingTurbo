@@ -159,6 +159,13 @@ def npu_pad_replicate(
     pad_w_l: int,
     pad_w_r: int,
 ) -> torch.Tensor: ...
+def npu_max_pool2d(
+    self: torch.Tensor,
+    kernel_size_h: int,
+    kernel_size_w: int,
+    stride_h: int,
+    stride_w: int,
+) -> torch.Tensor: ...
 def npu_pad_replicate_backward(
     grad_y: torch.Tensor,
     N: int,
@@ -335,6 +342,7 @@ __all__ = [
     "npu_query_and_group_forward",
     "npu_pad_replicate",
     "npu_pad_replicate_backward",
+    "npu_max_pool2d",
     "npu_in_group_inds",
     "npu_dot_prod_with_idx",
     "npu_dot_prod_with_idx_backward",
