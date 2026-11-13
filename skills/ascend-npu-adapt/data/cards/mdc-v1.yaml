@@ -1,0 +1,27 @@
+# 判定卡片：ModulatedDeformConv2d（DCNv2，R101-DCN backbone 触发）
+id: mdc-v1
+gpu_op: mmcv.ops.modulated_deform_conv.ModulatedDeformConv2dFunction / ModulatedDeformConv2dPack（CUDA _ext MMCVModulatedDeformConv2d）
+call_sites:
+  - "from mmcv.ops import ModulatedDeformConv2d, modulated_deform_conv2d"
+  - "config 里 backbone dcn=dict(type='DCNv2', deform_groups=1)（BEVFormer bevformer_base.py:52 式）"
+verdict: Patch替换/API替换(依赖侧)
+replacement:
+  api_replacement: >
+    mx_driving.modulated_deform_conv2d / ModulatedDeformConv2dFunction（底层
+    torch_npu.npu_deformable_conv2d modulated=True + npu_deformable_conv2dbk）。
+    mmcv 1.x 依赖侧：mmcv/ops/modulated_deform_conv.py 整文件换
+    `from mx_driving import modulated_deform_conv2d, ModulatedDeformConv2dFunction`
+    （DrivingSDK mmcv_config.patch 形态）+ FORCE_NPU=1 MMCV_WITH_OPS=1 源码编译。
+  torch_rewrite: torchvision.ops.deform_conv2d(modulated 版语义需自拼 mask 分支，慢——备选)
+constraints:
+  dtype: "DrivingSDK 档仅 float32；原生 npu_deformable_conv2d f32/f16"
+  shape: "deformable_groups=1（DrivingSDK 档）；mmcv groups=8（R101-DCN）在原生包络内"
+evidence: released-tested   # BEVFormer（R101-DCN）官方示例在用 + DETR3D mmcv.patch 一手实现
+arch: {A2: true, A3: true, A5: false}   # DrivingSDK 档 A5 ✗（原生档不受此限）
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFormer/mmcv_config.patch", upstream: master, collected: 2026-09-06}
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/DETR3D/mmcv.patch", upstream: master, collected: 2026-09-06}
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: npu_deformable_conv2d, collected: 2026-09-06}
+known_pitfalls:
+  - kernel 在 mmcv 仓（输入仓之外）：本 skill patch 不越界，判定结论落报告 ⑤ 依赖侧清单（08 边界裁决）。
+  - 旧 torch_npu 撞 `modulated_deformable_im2col_impl: device xla:0 not found`（mmcv #2834/#2983）——升级配套版本。

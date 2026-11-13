@@ -1,0 +1,14 @@
+# 判定卡片：assign_score_withk（PointNet++ 2020 系打分聚合）
+id: assign-score-withk-v1
+gpu_op: mmdet3d assign_score_withk（CUDA）
+call_sites: ["from mmdet3d.ops import assign_score_withk"]
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: "mx_driving.assign_score_withk（通用类，已 Released ✓）"
+  torch_rewrite: "gather+加权求和可拼（语义简单）"
+constraints: {note: "查 context/assign_score_withk.md"}
+evidence: released-tested   # 表 Released ✓
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/assign_score_withk.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/assign_score_withk.md}
+known_pitfalls: []

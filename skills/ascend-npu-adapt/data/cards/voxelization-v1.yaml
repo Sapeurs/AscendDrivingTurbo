@@ -1,0 +1,26 @@
+# 判定卡片：体素化 hard/dynamic voxelization（mmdet3d/VoxelNet/CenterPoint 系）
+id: voxelization-v1
+gpu_op: mmcv.ops.voxelize（hard_voxelize/dynamic_voxelization，CUDA voxelization_cuda.cu）；mmdet3d pts_voxel_layer
+call_sites:
+  - "from mmcv.ops import Voxelization / DynaVoxelization"
+  - "self.pts_voxel_layer = Voxelization(max_num_points=..., max_voxels=...)"
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: >
+    mx_driving.Voxelization / mx_driving.voxelization（mx_driving.point.Voxelization）。
+    max_points/max_voxels 非 -1 走 hard 路径，-1 走 dynamic；BEVFusion 适配形态：
+    `ret = self.pts_voxel_layer(res)[1:]`（NPU 输出多返回一项，切掉第 0 个）。
+  torch_rewrite: "dynamic 可用 scatter_mean 类拼；hard（确定性有界排序）纯 torch 难高效实现——尽量走 api 档"
+constraints:
+  dtype: "points 仅 float32"
+  shape: "max_points≤1000"
+evidence: released-tested   # BEVFusion 官方示例在用；表 Released 列为空见 pitfalls
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/voxelization.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/voxelization.md}
+  - {url: "gitcode.com/Ascend/DrivingSDK model_examples/BEVFusion/bevfusion.patch", upstream: master, collected: 2026-09-06}
+  - {url: "Patcher 表：mmcv Voxelization 为手动 add（非 default）", ref: driving-sdk.md 调研§2.3, collected: 2026-09-06}
+known_pitfalls:
+  - 返回元组长度与 mmcv 原版不同（[1:] 切片适配），不改会下游解包 ValueError。
+  - CANN recipes（cann-recipes-spatial-intelligence）另有条目可对照。
+  - Released 空列：非示例配置优先回验。

@@ -1,0 +1,16 @@
+# 判定卡片：furthest_point_sample（FPS 最远点采样）
+id: fps-v1
+gpu_op: mmcv.ops.furthest_point_sample（CUDA）；OpenPCDet 同名
+call_sites:
+  - "from mmcv.ops import furthest_point_sample, furthest_point_sample_with_dist"
+verdict: Patch替换/API替换(低置信)
+replacement:
+  api_replacement: "mx_driving.furthest_point_sampling / furthest_point_sample_with_dist（通用类）"
+  torch_rewrite: "cdist + 迭代 argmax 可实现但 O(N²)，大点云性能差——兜底"
+constraints: {note: "点数/维数上限查 context/furthest_point_sampling.md"}
+evidence: supported-unreleased   # 另见 CANN recipes cann-recipes-spatial-intelligence 的 FPS recipe
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {url: "gitcode.com/Ascend/DrivingSDK docs/zh/api/context/furthest_point_sampling.md", upstream: master, collected: 2026-09-06, local: data/snapshots/driving-sdk-context/furthest_point_sampling.md}
+known_pitfalls:
+  - 未 Released；PointNet++/Voxel_RCNN 系数据管线在训练侧调用，OOM 时优先回验。

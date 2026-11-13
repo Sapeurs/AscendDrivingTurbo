@@ -1,0 +1,26 @@
+# ascend-npu-adapt Judge 阶段机读副产物模板（工作目录落盘名 verdicts.yaml）
+# 不进交付三件套；Iterate 回验时查它。规则细则见 references/judge.md。
+
+schema_version: "1.0"
+kb_snapshot: {driving_sdk: "master @ 2026-09-06", op_plugin_functions: "op-plugin master @ 2026-09-06"}
+chip_arch: {chip: <910C>, arch: <A3>, map: data/chip-arch-map.yaml}
+
+verdicts:
+  - op: <与 manifest operator_call_sites 对应>
+    card: <卡 id 或 null>
+    rule_hit: 1-卡片命中 | 1-卡片命中;3-仲裁 | 2-快照grep兜底 | playbook模式 | 非算子
+    verdict: 原生支持 | Patch替换/API替换 | Patch替换/等价重写 | 需开发
+    confidence: 标准 | 低置信          # evidence=released-tested → 标准，其余一律低置信
+    arch_ok: [<A2>, <A3>, ...]
+    constraint_check: pass | fail(<哪条约束、实际值>)   # 卡片 constraints × manifest shape_profile
+    snapshot_hit: <规则 2 时的 grep 证据：file:line + 前向/反向；未命中写 miss>
+    replacement: <生效的替换签名或方案引用>
+    fallback: <未装 DrivingSDK / 约束不满足时的降级线>
+    note: <仲裁过程、依赖侧边界、与官方 patch 偏差等>
+    patch_sites:
+      - <file> (新增|改写)
+    deferred:
+      - <file:line>   # 有意延后项，报告 ⑦ 列出
+
+needs_development: []         # 报告 ④ 的机读源；每条形如 {op: <名>, sites: [<file:line>]}
+                              # 必附规则 2 grep 证据后方可入此表

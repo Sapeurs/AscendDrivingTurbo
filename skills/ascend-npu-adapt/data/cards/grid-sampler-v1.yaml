@@ -1,0 +1,19 @@
+# 判定卡片：grid_sampler（2D/3D 空间重采样，FCOS/DCE/光流系）
+id: grid-sampler-v1
+gpu_op: mmcv.ops.grid_sampler GridSampler（CUDA grid_sampler_cuda.cu）
+call_sites: ["from mmcv.ops import GridSampler, grid_sample"]
+verdict: 原生支持
+replacement:
+  api_replacement: >
+    torch_npu 原生 grid_sampler_2d/grid_sampler_3d（aten 即注册，双向 _backward 有）；
+    mmcv GridSampler 语义（align_corners 枚举/count_include_pad）与 aten 核对后直改
+    torch.nn.functional.grid_sample；性能路线 DrivingSDK grid_sampler2d_v2/3d_v1（采样类，优化版）。
+  torch_rewrite: "F.grid_sample 即原生路径"
+constraints: {note: "interp/ padding 枚举映射逐参数核对（mmcv INTERPOLATION 枚举 ≠ aten mode 字符串）"}
+evidence: released-tested
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: grid_sampler, collected: 2026-09-06}
+  - {local: data/snapshots/driving-sdk-context/, files: [grid_sampler2d_v2.md, grid_sampler3d_v1.md], collected: 2026-09-06}
+known_pitfalls:
+  - 仲裁（规则 3）：功能走 aten 原生即可；训练吞吐敏感处（如 msdeform 兜底反用 grid_sample）再上融合版。

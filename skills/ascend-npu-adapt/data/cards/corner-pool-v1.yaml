@@ -1,0 +1,17 @@
+# 判定卡片：corner_pool（CornerNet/CenterNet 角点聚合）
+id: corner-pool-v1
+gpu_op: mmdet3d/OpenCenterNet corner_pool（CUDA，_ext corner_pool_forward/backward）
+call_sites: ["from mmdet3d.ops import CornerPool / corner_pool"]
+verdict: Patch替换/等价重写(低置信)
+replacement:
+  api_replacement: "无——DrivingSDK 61 表与 torch_npu 原生均无此族（判前仍需规则 2 grep 留证）"
+  torch_rewrite: >
+    语义=沿单一空间方向的 max-pool 链：`F.max_pool2d`/shift+cummax 可向量化重写
+    （pool_hm[:, :, i, :] 逐行滚动取 max），性能可接受、语义等价。
+constraints: {dtype: "f32", note: "重写版反向走 autograd 自动获得"}
+evidence: community   # 重写思路来自 OpenCenterNet/torch 实现的通用形态
+arch: {A2: true, A3: true, A5: true}   # 重写路线与架构无关
+sources:
+  - {ref: "02 调研判定表（mmcv _ext 全量清单含 corner_pool，DrivingSDK 无对应条目）", collected: 2026-09-06}
+known_pitfalls:
+  - 低置信：重写版需与 CPU 参考实现对拍（报告 ⑥ 抽查中间量）后再信任。

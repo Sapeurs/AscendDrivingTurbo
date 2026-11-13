@@ -1,0 +1,18 @@
+# 模式卡：混合精度路径（GradScaler / loss_scale / bf16）
+id: amp-fp16-v1
+gpu_op: "torch.cuda.amp.GradScaler + autocast 直写；原版自维护 fp16 Function 分支"
+call_sites: ["tools/fp16/train.py 式入口", "config fp16 段", "自写 GradScaler"]
+verdict: Patch替换/API替换
+replacement:
+  api_replacement: >
+    mmcv 1.x 栈：Fp16OptimizerHook + 静态 `fp16 = dict(loss_scale=512.)`（DrivingSDK BEVFormer 路线）；
+    mmengine 栈：AmpOptimWrapper(loss_scale='dynamic')；裸 torch：torch_npu.npu.amp.autocast/GradScaler
+    （transfer_to_npu 也桥 amp.*）。mmdet3d PR #2379：device=='npu' 时自动开动态 scale 的官方形态可抄。
+  torch_rewrite: "删 fp16 专用 CUDA Function 分支（mx_driving 算子原生 f16，见 msda-v1）"
+constraints: {note: "bf16 autocast 不配 GradScaler（同指数位宽无需缩放，配了报 not implemented）"}
+evidence: released-tested
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {ref: "04 调研 §一.7 + G6（mmdet3d PR #2379）+ GradScaler 源码 gitee ascend/pytorch", collected: 2026-09-06}
+known_pitfalls:
+  - fp16 异常先用 fp32 配置隔离变量再归因（playbook §2 fp16 NaN 行）。

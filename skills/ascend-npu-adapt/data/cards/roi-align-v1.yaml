@@ -1,0 +1,18 @@
+# 判定卡片：ROIAlign/RoIPool/PSROI（2D 检测 head 池化）
+id: roi-align-v1
+gpu_op: mmcv.ops.roi_align（CUDA _ext）；detectron2 layers ROIAlign；mmcv psroi_align/roi_pool
+call_sites:
+  - "from mmcv.ops import RoIAlign, roi_align, PSROIAlign"
+  - "from detectron2.layers import ROIAlign"
+verdict: 原生支持
+replacement:
+  api_replacement: "torch_npu 原生 npu_roi_align + npu_roi_alignbk（含反向）、npu_ps_roi_pooling（含反向）；mmcv 依赖侧 FORCE_NPU 编译自带 npu 分支"
+  torch_rewrite: "单框小数量可 torchvision.ops.roi_align CPU 兜底（慢）"
+constraints: {note: "sampling_ratio/pooled_size 常规约束，查 hiascend PTA 列表"}
+evidence: released-tested   # functions.yaml 注册，torch_npu 发行版含
+arch: {A2: true, A3: true, A5: true}
+sources:
+  - {local: data/snapshots/op_plugin_functions.yaml, grep: npu_roi_align, collected: 2026-09-06}
+known_pitfalls:
+  - 旋转 ROIAlign（roi_align_rotated）不在本卡：走 DrivingSDK（rotated-iou-v1 同区域，context/roi_align_rotated.md，未 Released）。
+  - 3D 池化（roiaware_pool3d/roipoint_pool3d）在 DrivingSDK 检测类（roipoint_pool3d 已 Released ✓）。
