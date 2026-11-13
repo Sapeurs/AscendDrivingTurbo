@@ -1,0 +1,69 @@
+# Tensor 合并优化排查报告
+
+> 生成时间: {{scan_time}}
+> 代码路径: `{{code_path}}`
+
+---
+
+## 1. 扫描概要
+
+| 项目 | 值 |
+|------|------|
+| 扫描时间 | {{scan_time}} |
+| 代码路径 | `{{code_path}}` |
+| 匹配案例数 | {{match_count}} 个（P0: {{p0_count}}, P1: {{p1_count}}, P2: {{p2_count}}） |
+| NPU 平台 | {{npu_platform}} |
+
+---
+
+## 2. 🔴 P0 — 必须立即修复（按预估收益排序）
+
+{{#each p0_items}}
+### Top {{index}}: [{{case_id}}] {{title}}
+- **文件**: `{{file_path}}:{{line_number}}`
+- **问题代码**: `{{problem_code}}`
+- **问题**: {{problem_description}}
+- **根因分析**: {{root_cause}}
+- **修复方案**:
+  ```python
+  {{fix_code}}
+  ```
+- **预估收益**: {{estimated_benefit}}
+- **修复成本**: {{fix_cost}}
+
+{{/each}}
+
+---
+
+## 3. 🟡 P1 — 应尽快修复
+
+{{#each p1_items}}
+### {{index}}: [{{case_id}}] {{title}}
+- **文件**: `{{file_path}}:{{line_number}}`
+- **问题代码**: `{{problem_code}}`
+- **修复方案**: {{solution}}
+- **预估收益**: {{estimated_benefit}}
+
+{{/each}}
+
+---
+
+## 4. 🟢 P2 — 有时间再修
+
+{{#each p2_items}}
+### {{index}}: [{{case_id}}] {{title}}
+- **文件**: `{{file_path}}:{{line_number}}`
+- **问题**: {{problem_description}}
+
+{{/each}}
+
+---
+
+## 5. 建议优化顺序
+
+1. {{recommendation_1}} — 预估收益 {{benefit_1}}，修复成本 {{cost_1}}
+2. {{recommendation_2}} — 预估收益 {{benefit_2}}，修复成本 {{cost_2}}
+3. {{recommendation_3}} — 预估收益 {{benefit_3}}，修复成本 {{cost_3}}
+
+> **核心原理**: 一堆小 Tensor 各自下发算子 = 多次调度、每次都不饱和；
+> 拼成一个大 Tensor 一次算，调度次数降为 1，Cube 利用率上来，Free Time 自然下去。
