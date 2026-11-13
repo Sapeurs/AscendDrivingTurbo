@@ -25,16 +25,21 @@
  *     改为栈上构造 + set_xxx() + ADD_TILING_DATA（本仓宏链类的唯一合法写入方式）；
  *   - 原工程的 def/infershape/tiling 三文件划分合并为单文件（cloud_solve_inv 风格）。
  */
+#include <algorithm>
+#include <cstdint>
+
+#include <graph/types.h>
+#include <log/log.h>
+#include <register/op_def.h>
+
 #include "max_pool2d_tiling.h"
 #include "ge/utils.h"
 #include "register/op_def_registry.h"
 #include "register/op_impl_registry.h"
 #include "exe_graph/runtime/infer_shape_context.h"
-#include "op_common/log/log.h"
 #include "tiling/platform/platform_ascendc.h"
 
-namespace optiling {
-
+namespace {
 constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t TYPE_SIZE = 4;       // 首期仅 fp32
 constexpr int64_t ELEMS_PER_BLOCK = 8;  // 32B / sizeof(float)（sw>1 稀疏块语义，两平台一致）
@@ -60,22 +65,32 @@ constexpr size_t ATTR_STRIDE_H = 2;
 constexpr size_t ATTR_STRIDE_W = 3;
 constexpr int64_t MAX_KERNEL_SIZE = 255; // 窗口上限，防止 Ring/UB 计算溢出
 constexpr int64_t MAX_STRIDE = 255;      // pooling 步长上限
+} // namespace
 
 static inline int64_t CeilDivLocal(int64_t a, int64_t b)
 {
     return (a + b - 1) / b;
 }
 
+namespace optiling {
+
 // 获取平台信息：AIV 核数、UB 大小
 static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t* ubSize, int64_t* coreNum)
 {
+    CHECK_NULLPTR(context);
     fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
-    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    CHECK_NULLPTR(platformInfoPtr);
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
     *coreNum = ascendcPlatform.GetCoreNumAiv();
-    OP_CHECK_IF(*coreNum <= 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    if (*coreNum <= 0) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: coreNum is 0.");
+        return ge::GRAPH_FAILED;
+    }
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, *ubSize);
-    OP_CHECK_IF(*ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    if (*ubSize == 0) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: ubSize is 0.");
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -83,93 +98,114 @@ static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t* u
 static ge::graphStatus GetKernelAndStride(
     gert::TilingContext* context, int64_t* kh, int64_t* kw, int64_t* sh, int64_t* sw)
 {
+    CHECK_NULLPTR(context);
     auto attrs = context->GetAttrs();
-    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    if (attrs == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: attrs is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
     const int64_t* khPtr = attrs->GetAttrPointer<int64_t>(ATTR_KERNEL_H);
     const int64_t* kwPtr = attrs->GetAttrPointer<int64_t>(ATTR_KERNEL_W);
     const int64_t* shPtr = attrs->GetAttrPointer<int64_t>(ATTR_STRIDE_H);
     const int64_t* swPtr = attrs->GetAttrPointer<int64_t>(ATTR_STRIDE_W);
-    OP_CHECK_NULL_WITH_CONTEXT(context, khPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, kwPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, shPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, swPtr);
+    if (khPtr == nullptr || kwPtr == nullptr || shPtr == nullptr || swPtr == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: kernel_size/stride attr is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
     *kh = *khPtr;
     *kw = *kwPtr;
     *sh = *shPtr;
     *sw = *swPtr;
-    OP_CHECK_IF(
-        *kh <= 0 || *kw <= 0 || *kh > MAX_KERNEL_SIZE || *kw > MAX_KERNEL_SIZE,
-        OP_LOGE(context, "MaxPool2d: invalid kernel_size kh=%ld, kw=%ld", *kh, *kw), return ge::GRAPH_FAILED);
-    OP_CHECK_IF(
-        *sh <= 0 || *sw <= 0 || *sh > MAX_STRIDE || *sw > MAX_STRIDE,
-        OP_LOGE(context, "MaxPool2d: invalid stride sh=%ld, sw=%ld", *sh, *sw), return ge::GRAPH_FAILED);
+    if (*kh <= 0 || *kw <= 0 || *kh > MAX_KERNEL_SIZE || *kw > MAX_KERNEL_SIZE) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: invalid kernel_size kh=%ld, kw=%ld.", *kh, *kw);
+        return ge::GRAPH_FAILED;
+    }
+    if (*sh <= 0 || *sw <= 0 || *sh > MAX_STRIDE || *sw > MAX_STRIDE) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: invalid stride sh=%ld, sw=%ld.", *sh, *sw);
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
 static ge::graphStatus GetShapeInfo(gert::TilingContext* context, int64_t kh, int64_t kw, int64_t* planes, int64_t* h, int64_t* w)
 {
+    CHECK_NULLPTR(context);
     auto xShapePtr = context->GetInputShape(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, xShapePtr);
+    if (xShapePtr == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: input shape is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
     auto xShape = xShapePtr->GetStorageShape();
-    OP_CHECK_IF(
-        xShape.GetDimNum() != 4, OP_LOGE(context, "MaxPool2d: input must be 4D NCHW"), return ge::GRAPH_FAILED);
+    if (xShape.GetDimNum() != 4) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: input must be 4D NCHW.");
+        return ge::GRAPH_FAILED;
+    }
 
     const int64_t n = xShape.GetDim(0);
     const int64_t c = xShape.GetDim(1);
     *h = xShape.GetDim(2);
     *w = xShape.GetDim(3);
-    OP_CHECK_IF(
-        *h < kh || *w < kw,
-        OP_LOGE(context, "MaxPool2d: input H/W smaller than kernel: H=%ld, W=%ld, kh=%ld, kw=%ld", *h, *w, kh, kw),
-        return ge::GRAPH_FAILED);
+    if (*h < kh || *w < kw) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: input H/W smaller than kernel: H=%ld, W=%ld, kh=%ld, kw=%ld.", *h, *w, kh, kw);
+        return ge::GRAPH_FAILED;
+    }
     *planes = n * c;
-    OP_CHECK_IF(*planes <= 0, OP_LOGE(context, "MaxPool2d: N*C must be > 0"), return ge::GRAPH_FAILED);
+    if (*planes <= 0) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: N*C must be > 0.");
+        return ge::GRAPH_FAILED;
+    }
 
     // dtype 校验：首期仅支持 float32
     auto inputDesc = context->GetInputDesc(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
-    OP_CHECK_IF(
-        inputDesc->GetDataType() != ge::DT_FLOAT,
-        OP_LOGE(context, "MaxPool2d: only float32 is supported, got dtype=%d",
-                static_cast<int>(inputDesc->GetDataType())),
-        return ge::GRAPH_FAILED);
+    if (inputDesc == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: input desc is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
+    if (inputDesc->GetDataType() != ge::DT_FLOAT) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: only float32 is supported, got dtype=%d.",
+            static_cast<int>(inputDesc->GetDataType()));
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
 static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
 {
+    CHECK_NULLPTR(context);
     size_t* currentWorkspace = context->GetWorkspaceSizes(WORKSPACE_NUM);
-    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    CHECK_NULLPTR(currentWorkspace);
     currentWorkspace[0] = WS_SYS_SIZE;
     return ge::GRAPH_SUCCESS;
 }
 
 static ge::graphStatus MaxPool2dTilingFunc(gert::TilingContext* context)
 {
+    CHECK_NULLPTR(context);
+
     uint64_t ubSize = 0;
     int64_t coreNum = 0;
-    OP_CHECK_IF(
-        GetPlatformInfo(context, &ubSize, &coreNum) != ge::GRAPH_SUCCESS,
-        OP_LOGE(context, "GetPlatformInfo error"), return ge::GRAPH_FAILED);
+    if (GetPlatformInfo(context, &ubSize, &coreNum) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
 
     int64_t kh = 0;
     int64_t kw = 0;
     int64_t sh = 0;
     int64_t sw = 0;
-    OP_CHECK_IF(
-        GetKernelAndStride(context, &kh, &kw, &sh, &sw) != ge::GRAPH_SUCCESS, OP_LOGE(context, "GetKernelAndStride error"),
-        return ge::GRAPH_FAILED);
+    if (GetKernelAndStride(context, &kh, &kw, &sh, &sw) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
 
     int64_t planes = 0;
     int64_t h = 0;
     int64_t w = 0;
-    OP_CHECK_IF(
-        GetShapeInfo(context, kh, kw, &planes, &h, &w) != ge::GRAPH_SUCCESS, OP_LOGE(context, "GetShapeInfo error"),
-        return ge::GRAPH_FAILED);
+    if (GetShapeInfo(context, kh, kw, &planes, &h, &w) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
 
-    OP_CHECK_IF(
-        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS, OP_LOGE(context, "GetWorkspaceSize error"),
-        return ge::GRAPH_FAILED);
+    if (GetWorkspaceSize(context) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
 
     // padding=0 的输出公式：out = (in - k) / stride + 1
     const int64_t outH = (h - kh) / sh + 1;
@@ -184,22 +220,20 @@ static ge::graphStatus MaxPool2dTilingFunc(gert::TilingContext* context)
     int64_t rowFactor = IN_QUEUE_DEPTH * kw + OUT_QUEUE_DEPTH + kh;
     if (sw > 1) {
         // blockCount（搬运块个数）取值范围为 [0, 4095]，strided 通路依赖逐块搬运
-        OP_CHECK_IF(
-            outW > 4095,
-            OP_LOGE(context, "MaxPool2d: stride_w>1 requires outWidth<=4095, got %ld", outW),
-            return ge::GRAPH_FAILED);
+        if (outW > 4095) {
+            AD_DRIVING_LOGE("MaxPool2d tiling: stride_w>1 requires outWidth<=4095, got %ld.", outW);
+            return ge::GRAPH_FAILED;
+        }
         rowElems = outW * ELEMS_PER_BLOCK;
         rowFactor = IN_QUEUE_DEPTH + OUT_QUEUE_DEPTH + kh;
     }
     const uint64_t ubNeed =
         static_cast<uint64_t>(rowFactor) * static_cast<uint64_t>(rowElems) * TYPE_SIZE;
-    OP_CHECK_IF(
-        ubNeed > ubSize,
-        OP_LOGE(
-            context,
-            "MaxPool2d: UB not enough, need=%lu bytes, ubSize=%lu bytes. kh=%ld, kw=%ld, outWidth=%ld, stride_w=%ld",
-            ubNeed, ubSize, kh, kw, outW, sw),
-        return ge::GRAPH_FAILED);
+    if (ubNeed > ubSize) {
+        AD_DRIVING_LOGE("MaxPool2d tiling: UB not enough, need=%lu bytes, ubSize=%lu bytes. kh=%ld, kw=%ld, outWidth=%ld, stride_w=%ld.",
+            ubNeed, ubSize, kh, kw, outW, sw);
+        return ge::GRAPH_FAILED;
+    }
 
     // 任务粒度 = 一个输出行（展平 plane*outH）
     const int64_t totalRows = planes * outH;
@@ -224,6 +258,9 @@ static ge::graphStatus MaxPool2dTilingFunc(gert::TilingContext* context)
     tiling.set_taskPerCore(taskPerCore);
     tiling.set_usedCoreNum(usedCoreNum);
     ADD_TILING_DATA(context, tiling);
+    AD_DRIVING_LOGI("MaxPool2d tiling: planes=%ld, inHeight=%ld, inWidth=%ld, outHeight=%ld, outWidth=%ld, "
+                    "kernelH=%ld, kernelW=%ld, strideH=%ld, strideW=%ld, taskPerCore=%ld, usedCoreNum=%ld.",
+        planes, h, w, outH, outW, kh, kw, sh, sw, taskPerCore, usedCoreNum);
 
     context->SetBlockDim(static_cast<uint32_t>(usedCoreNum));
     return ge::GRAPH_SUCCESS;
@@ -233,47 +270,51 @@ static ge::graphStatus MaxPool2dTilingFunc(gert::TilingContext* context)
 
 namespace ops {
 
-constexpr size_t ATTR_KERNEL_H = 0;
-constexpr size_t ATTR_KERNEL_W = 1;
-constexpr size_t ATTR_STRIDE_H = 2;
-constexpr size_t ATTR_STRIDE_W = 3;
-
 static ge::graphStatus InferShape4MaxPool2d(gert::InferShapeContext* context)
 {
+    CHECK_NULLPTR(context);
     const gert::Shape* xShape = context->GetInputShape(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, xShape);
+    if (xShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     gert::Shape* yShape = context->GetOutputShape(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, yShape);
+    if (yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
 
     const size_t dimNum = xShape->GetDimNum();
-    OP_CHECK_IF(
-        dimNum != 4, OP_LOGE(context, "MaxPool2d: input must be 4D NCHW, got dimNum=%zu", dimNum),
-        return ge::GRAPH_FAILED);
+    if (dimNum != 4) {
+        AD_DRIVING_LOGE("MaxPool2d infershape: input must be 4D NCHW, got dimNum=%zu.", dimNum);
+        return ge::GRAPH_FAILED;
+    }
 
     auto attrs = context->GetAttrs();
-    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    if (attrs == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d infershape: attrs is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
     const int64_t* khPtr = attrs->GetAttrPointer<int64_t>(ATTR_KERNEL_H);
     const int64_t* kwPtr = attrs->GetAttrPointer<int64_t>(ATTR_KERNEL_W);
     const int64_t* shPtr = attrs->GetAttrPointer<int64_t>(ATTR_STRIDE_H);
     const int64_t* swPtr = attrs->GetAttrPointer<int64_t>(ATTR_STRIDE_W);
-    OP_CHECK_NULL_WITH_CONTEXT(context, khPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, kwPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, shPtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, swPtr);
+    if (khPtr == nullptr || kwPtr == nullptr || shPtr == nullptr || swPtr == nullptr) {
+        AD_DRIVING_LOGE("MaxPool2d infershape: kernel_size/stride attr is nullptr.");
+        return ge::GRAPH_FAILED;
+    }
     const int64_t kh = *khPtr;
     const int64_t kw = *kwPtr;
     const int64_t sh = *shPtr;
     const int64_t sw = *swPtr;
-    OP_CHECK_IF(
-        kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0,
-        OP_LOGE(context, "MaxPool2d: kernel_size/stride must be > 0, got kh=%ld, kw=%ld, sh=%ld, sw=%ld", kh, kw, sh, sw),
-        return ge::GRAPH_FAILED);
-    OP_CHECK_IF(
-        xShape->GetDim(2) < kh || xShape->GetDim(3) < kw,
-        OP_LOGE(
-            context, "MaxPool2d: input H/W smaller than kernel: H=%ld, W=%ld, kh=%ld, kw=%ld",
-            xShape->GetDim(2), xShape->GetDim(3), kh, kw),
-        return ge::GRAPH_FAILED);
+    if (kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0) {
+        AD_DRIVING_LOGE("MaxPool2d infershape: kernel_size/stride must be > 0, got kh=%ld, kw=%ld, sh=%ld, sw=%ld.",
+            kh, kw, sh, sw);
+        return ge::GRAPH_FAILED;
+    }
+    if (xShape->GetDim(2) < kh || xShape->GetDim(3) < kw) {
+        AD_DRIVING_LOGE("MaxPool2d infershape: input H/W smaller than kernel: H=%ld, W=%ld, kh=%ld, kw=%ld.",
+            xShape->GetDim(2), xShape->GetDim(3), kh, kw);
+        return ge::GRAPH_FAILED;
+    }
 
     // out = (in - k) / stride + 1
     yShape->SetDimNum(0);
@@ -286,6 +327,7 @@ static ge::graphStatus InferShape4MaxPool2d(gert::InferShapeContext* context)
 
 static ge::graphStatus InferDataType4MaxPool2d(gert::InferDataTypeContext* context)
 {
+    CHECK_NULLPTR(context);
     context->SetOutputDataType(0, context->GetInputDataType(0));
     return ge::GRAPH_SUCCESS;
 }
