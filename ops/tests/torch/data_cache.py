@@ -47,7 +47,12 @@ def save_data(data, save_path, case_name):
             elif isinstance(result, torch.Tensor):
                 filename_i = case_name + str(i) + ".pth"
                 file_save_path = os.path.join(save_path, filename_i)
-                torch.save(result, file_save_path)
+                # NPU tensor 转 CPU 再存：消除 torch_npu 对 npu tensor 序列化的告警，
+                # 且缓存文件跨环境可加载（CPU tensor 原样通过，无行为变化）
+                if result.device.type != "cpu":
+                    result = result.detach().cpu()
+                # 显式指定新格式序列化，消除 torch_npu 对 "_use_new_zipfile_serialization = False" 的告警
+                torch.save(result, file_save_path, _use_new_zipfile_serialization=True)
             elif isinstance(result, (int, float, list, tuple)):
                 filename_i = case_name + str(i) + ".json"
                 file_save_path = os.path.join(save_path, filename_i)
@@ -68,7 +73,12 @@ def save_data(data, save_path, case_name):
     elif isinstance(data, torch.Tensor):
         filename = case_name + ".pth"
         file_save_path = os.path.join(save_path, filename)
-        torch.save(data, file_save_path)
+        # NPU tensor 转 CPU 再存：消除 torch_npu 对 npu tensor 序列化的告警，
+        # 且缓存文件跨环境可加载（CPU tensor 原样通过，无行为变化）
+        if data.device.type != "cpu":
+            data = data.detach().cpu()
+        # 显式指定新格式序列化，消除 torch_npu 对 "_use_new_zipfile_serialization = False" 的告警
+        torch.save(data, file_save_path, _use_new_zipfile_serialization=True)
         file_names.append(filename)
     elif isinstance(data, (int, float, list, tuple)):
         filename = case_name + ".json"

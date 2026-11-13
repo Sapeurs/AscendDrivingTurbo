@@ -1,9 +1,26 @@
+import os
+
+# 大核机器（>128 核）上 OpenBLAS 线程数超过预编译 NUM_THREADS 时会动态扩展线程元数据
+# 数组，触发 "BLAS : Bad memory unallocation!" 并最终 Segmentation fault
+# （golden 的 CPU fp64 inv 与 fp32 x@y 校验均走 OpenBLAS）。
+# 必须在 import numpy/torch 之前设置，OpenBLAS 初始化时读取。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "16")
+os.environ.setdefault("OMP_NUM_THREADS", "16")
+
+import warnings
+
 import torch
 from data_cache import golden_data_cache
 from torch_npu.testing.testcase import TestCase, run_tests
 
 import ad_driving
 from ad_driving.ops.cloud_solve_inv import CloudSolveInv
+
+# torch_npu 在 allow_internel_format=False 时创建 NPU tensor 的内部提示（TensorFactories.cpp），
+# 属 info 性质；开启 allow_internal_format 会改变 tensor 格式行为，故仅过滤该告警
+warnings.filterwarnings(
+    "ignore", message="Cannot create tensor with interal format while allow_internel_format=False"
+)
 
 
 # 精度常量（来源：cann-cloud-turbo test_cloud_solve_inv，fp16 中间计算提升至 fp32）
@@ -13,30 +30,24 @@ FP16_RTOL = 0.02
 FP16_ATOL = 0.01
 
 TEST_SHAPES = [
-    # --- 单矩阵：覆盖 2x2/3x3 快速路径 → Gauss-Jordan 路径 ---
-    (2, 2),              # 2x2 硬编码快速路径
-    (3, 3),              # 3x3 硬编码快速路径
-    (4, 4),              # 大矩阵路径起点（N=4 边界）
-    (8, 8),              # 中等 N Gauss-Jordan
-    (32, 32),            # 大 N Gauss-Jordan
+    # --- N=2/N=3 Scalar 快速路径（小 batch 单核基线 → 大 batch 多核 + UB 多轮）---
+    (2, 2),                # N=2 硬编码公式，单核
+    (3, 3),                # N=3 伴随矩阵，单核
+    (4, 3, 3),             # N=3 多 batch（batch < 核数，尾核分配）
+    (10240, 2, 2),         # N=2 大 batch：多核 + UB 多轮循环（CopyIn/Compute/CopyOut）
 
-    # --- 小 batch：batch 调度 + kernel 路径覆盖 ---
-    (1, 4, 4),           # batch=1 边界
-    (4, 3, 3),           # 小 batch + 小矩阵路径
-    (8, 4, 4),           # 小 batch + 大矩阵路径
+    # --- N>=4 Gauss 路径，fp32 走 VF ping-pong 向量化 ---
+    (4, 4),                # VF 路径起点 N=4（fp16 侧为全标量路径起点）
+    (32, 32),              # VF 多次 sweep + 大 N（fp16 侧 Scalar 大 N）
+    (1024, 64, 64),        # N=64 = VF_MAX_N 上边界（<=64 走 VF），大 batch
+    (4, 66, 66),           # N>64：fp32 全标量分支 GaussJordanKernelScalar（此前未覆盖）
+    (8, 4, 4),             # 3D batch>1 的 VF 路径
+    (10240, 4, 4),         # UB 修复回归点：大 batch VF 多轮
 
-    # --- 大 batch 小 N：UB 多轮循环 ---
-    (10240, 2, 2),       # 大 batch + 小矩阵
-    (10240, 4, 4),       # UB 修复回归点
-
-    # --- 大 batch 大 N：性能极限 ---
-    (10, 32, 32),        # 中 batch + 大 N
-    (1024, 64, 64),      # 大 batch + 大 N
-
-    # --- 高维：维度展平 ---
-    (2, 3, 4, 4),           # 4D
-    (1024, 4, 4, 5, 5),    # 5D 大 batch
-    (1280, 3, 3, 4, 6, 6), # 6D 大 batch
+    # --- 高维展平 + N%4 尾行组合（VF4 行组 + 单行 VF 尾部）---
+    (2, 3, 4, 4),          # 4D 展平
+    (1024, 4, 4, 5, 5),    # 5D 展平 + N=5（N%4==1，1 尾行单行 VF）+ 大 batch
+    (1280, 3, 3, 4, 6, 6), # 6D 展平 + N=6（N%4==2，2 尾行单行 VF）+ 大 batch
 ]
 
 
