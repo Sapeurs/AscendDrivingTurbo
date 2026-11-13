@@ -22,6 +22,7 @@ constexpr uint32_t FLOAT_SIZE = 4;
 constexpr uint32_t ALIGN_MASK = 31U;
 constexpr uint32_t MIN_BUFFER_BYTES = 32;
 constexpr uint32_t MATRIX_SIZE_3X3 = 3;
+constexpr uint32_t SIMT_UB_RESERVED_BYTES = 40 * 1024;
 } // namespace
 
 namespace optiling {
@@ -71,6 +72,14 @@ static ge::graphStatus TilingForCloudSolveInv(gert::TilingContext *context) {
     uint32_t availableUB = static_cast<uint32_t>(ubSize) > UB_RESERVED_BYTES ?
                                static_cast<uint32_t>(ubSize) - UB_RESERVED_BYTES :
                                MIN_BUFFER_BYTES;
+    // Ascend950: the Gauss path runs on SIMT threads whose DCache shares the UB space;
+    // reserve 40KB to avoid UB overrun (L3 SIMT tiling requirement).
+    // The Ascend950 Gauss path runs on SIMT threads whose DCache shares the UB space;
+    // reserve 40KB to avoid UB overrun (L3 SIMT tiling requirement). Reserving it
+    // unconditionally keeps the tiling conservative on other platforms (no functional impact).
+    if (availableUB > SIMT_UB_RESERVED_BYTES) {
+        availableUB -= SIMT_UB_RESERVED_BYTES;
+    }
 
     uint32_t usedCoreNum = std::min(coreNum, batchSize);
     if (usedCoreNum == 0) {

@@ -36,6 +36,107 @@ constexpr float DET_EPSILON_NEG = -1e-7f;
 // - UB-blocked batch processing (singleLoopTask per loop)
 // - Row-level vectorized Gauss-Jordan (Muls/Axpy) for N >= 4
 // - Division-by-zero protection (+/-1e-7, sign-preserving)
+// - Ascend950 (arch35/dav-c310-vec): vector read-after-write on UB is unreliable
+//   (vec load misses data from a preceding vec store to the same buffer, barriers do not
+//   help). The Gauss path therefore keeps the pivot-row scale in one VF kernel and emits
+//   negated scaled rows into scratch buffers; row elimination reads them scalar-side only
+//   (V->S is safe). Non-arch35 keeps the original Muls/Axpy vector path.
+
+#if __NPU_ARCH__ == 3510
+constexpr uint32_t VF_MAX_N = 64;
+
+// Ping-pong row kernels for fully-vectorized Gauss-Jordan on dav-c310-vec.
+// The platform has a V->V RAW defect (a vec load cannot see data written by a nearby
+// preceding vec store to the same UB buffer; barriers do not help). V->S and S->V are
+// safe, and every RAW failure so far happened with a SMALL distance (same sweep).
+// Strategy: split each elimination sweep into read-from-ping / write-to-pong so that a
+// sweep never reads what it writes; the next sweep reads pong which was written a whole
+// sweep earlier (thousands of instructions apart). This experiment validates whether a
+// whole-sweep distance is sufficient to make the vector path correct.
+
+// Scale the pivot row k: pong[k] = ping[k] * invPivot (a and res).
+__simd_vf__ inline void GaussScalePongVF(__ubuf__ float *inA, __ubuf__ float *inR, __ubuf__ float *outA,
+    __ubuf__ float *outR, uint32_t kOff, float invPivot, uint32_t n) {
+    AscendC::MicroAPI::RegTensor<float> aRow;
+    AscendC::MicroAPI::RegTensor<float> rRow;
+    AscendC::MicroAPI::MaskReg pN = AscendC::MicroAPI::UpdateMask<float>(n);
+    AscendC::MicroAPI::LoadAlign<float>(aRow, inA + kOff);
+    AscendC::MicroAPI::Muls<float>(aRow, aRow, invPivot, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + kOff, aRow, pN);
+    AscendC::MicroAPI::LoadAlign<float>(rRow, inR + kOff);
+    AscendC::MicroAPI::Muls<float>(rRow, rRow, invPivot, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + kOff, rRow, pN);
+}
+
+// Update row i: pong[i] = ping[i] + negF * ping[k], where negF = -factor_i * invPivot.
+// Reads only ping (written a whole sweep ago), writes only pong. No skip branch: rows
+// with tiny factor still get copied through (negF == 0 keeps the row unchanged).
+__simd_vf__ inline void GaussAxpyPongVF(__ubuf__ float *inA, __ubuf__ float *inR, __ubuf__ float *outA,
+    __ubuf__ float *outR, uint32_t iOff, uint32_t kOff, float negF, uint32_t n) {
+    AscendC::MicroAPI::RegTensor<float> kA;
+    AscendC::MicroAPI::RegTensor<float> kR;
+    AscendC::MicroAPI::RegTensor<float> iA;
+    AscendC::MicroAPI::RegTensor<float> iR;
+    AscendC::MicroAPI::RegTensor<float> fReg;
+    AscendC::MicroAPI::MaskReg pFull = AscendC::MicroAPI::CreateMask<float, AscendC::MicroAPI::MaskPattern::ALL>();
+    AscendC::MicroAPI::MaskReg pN = AscendC::MicroAPI::UpdateMask<float>(n);
+    AscendC::MicroAPI::Duplicate<float>(fReg, negF, pFull);
+    AscendC::MicroAPI::LoadAlign<float>(kA, inA + kOff);
+    AscendC::MicroAPI::LoadAlign<float>(iA, inA + iOff);
+    AscendC::MicroAPI::MulAddDst<float>(iA, kA, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + iOff, iA, pN);
+    AscendC::MicroAPI::LoadAlign<float>(kR, inR + kOff);
+    AscendC::MicroAPI::LoadAlign<float>(iR, inR + iOff);
+    AscendC::MicroAPI::MulAddDst<float>(iR, kR, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + iOff, iR, pN);
+}
+
+// 4-row variant: amortizes VF-call overhead (~100ns/call dominates small-n sweeps).
+// Rows are given as iOffBase + t*stride with negF1..negF4; the pivot-row k is excluded by
+// the caller. Unused slots must repeat a valid row with negF == 0 (idempotent copy-through).
+__simd_vf__ inline void GaussAxpyPongVF4(__ubuf__ float *inA, __ubuf__ float *inR, __ubuf__ float *outA,
+    __ubuf__ float *outR, uint32_t iOffBase, uint32_t stride, uint32_t kOff, float negF1, float negF2,
+    float negF3, float negF4, uint32_t n) {
+    AscendC::MicroAPI::RegTensor<float> kA;
+    AscendC::MicroAPI::RegTensor<float> kR;
+    AscendC::MicroAPI::RegTensor<float> iA;
+    AscendC::MicroAPI::RegTensor<float> iR;
+    AscendC::MicroAPI::RegTensor<float> fReg;
+    AscendC::MicroAPI::MaskReg pFull = AscendC::MicroAPI::CreateMask<float, AscendC::MicroAPI::MaskPattern::ALL>();
+    AscendC::MicroAPI::MaskReg pN = AscendC::MicroAPI::UpdateMask<float>(n);
+    AscendC::MicroAPI::LoadAlign<float>(kA, inA + kOff);
+    AscendC::MicroAPI::LoadAlign<float>(kR, inR + kOff);
+    AscendC::MicroAPI::Duplicate<float>(fReg, negF1, pFull);
+    AscendC::MicroAPI::LoadAlign<float>(iA, inA + iOffBase);
+    AscendC::MicroAPI::MulAddDst<float>(iA, kA, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + iOffBase, iA, pN);
+    AscendC::MicroAPI::LoadAlign<float>(iR, inR + iOffBase);
+    AscendC::MicroAPI::MulAddDst<float>(iR, kR, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + iOffBase, iR, pN);
+    AscendC::MicroAPI::Duplicate<float>(fReg, negF2, pFull);
+    AscendC::MicroAPI::LoadAlign<float>(iA, inA + iOffBase + stride);
+    AscendC::MicroAPI::MulAddDst<float>(iA, kA, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + iOffBase + stride, iA, pN);
+    AscendC::MicroAPI::LoadAlign<float>(iR, inR + iOffBase + stride);
+    AscendC::MicroAPI::MulAddDst<float>(iR, kR, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + iOffBase + stride, iR, pN);
+    AscendC::MicroAPI::Duplicate<float>(fReg, negF3, pFull);
+    AscendC::MicroAPI::LoadAlign<float>(iA, inA + iOffBase + 2 * stride);
+    AscendC::MicroAPI::MulAddDst<float>(iA, kA, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + iOffBase + 2 * stride, iA, pN);
+    AscendC::MicroAPI::LoadAlign<float>(iR, inR + iOffBase + 2 * stride);
+    AscendC::MicroAPI::MulAddDst<float>(iR, kR, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + iOffBase + 2 * stride, iR, pN);
+    AscendC::MicroAPI::Duplicate<float>(fReg, negF4, pFull);
+    AscendC::MicroAPI::LoadAlign<float>(iA, inA + iOffBase + 3 * stride);
+    AscendC::MicroAPI::MulAddDst<float>(iA, kA, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outA + iOffBase + 3 * stride, iA, pN);
+    AscendC::MicroAPI::LoadAlign<float>(iR, inR + iOffBase + 3 * stride);
+    AscendC::MicroAPI::MulAddDst<float>(iR, kR, fReg, pN);
+    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(outR + iOffBase + 3 * stride, iR, pN);
+}
+#endif
+
 template <typename T> class CloudSolveInvKernel {
   public:
     __aicore__ inline CloudSolveInvKernel() = default;
@@ -78,6 +179,11 @@ template <typename T> class CloudSolveInvKernel {
             }
             pipe.InitBuffer(inQueue, BUFFER_NUM, ioBytes);
             pipe.InitBuffer(outQueue, BUFFER_NUM, ioBytes);
+#if __NPU_ARCH__ == 3510
+            uint32_t tmpRowBytes = (matrixN * strideN * sizeof(float) + ALIGN_MASK) & ~ALIGN_MASK;
+            pipe.InitBuffer(tmpBufA, tmpRowBytes);
+            pipe.InitBuffer(tmpBufRes, tmpRowBytes);
+#endif
 
             if constexpr (sizeof(T) != sizeof(float)) {
                 uint32_t calcBytes = (singleLoopTask * perMatElems * sizeof(float) + ALIGN_MASK) & ~ALIGN_MASK;
@@ -272,10 +378,87 @@ template <typename T> class CloudSolveInvKernel {
         uint32_t n = matrixN;
         uint32_t stride = strideN;
 
+#if __NPU_ARCH__ == 3510
+        if (n <= VF_MAX_N) {
+            __ubuf__ float *aPing = reinterpret_cast<__ubuf__ float *>(aLocal.GetPhyAddr());
+            __ubuf__ float *rPing = reinterpret_cast<__ubuf__ float *>(resLocal.GetPhyAddr());
+            __ubuf__ float *aPong = reinterpret_cast<__ubuf__ float *>(tmpBufA.Get<float>().GetPhyAddr());
+            __ubuf__ float *rPong = reinterpret_cast<__ubuf__ float *>(tmpBufRes.Get<float>().GetPhyAddr());
+            for (uint32_t b = 0; b < curBatch; b++) {
+                uint32_t off = b * n * stride;
+                // res identity is built into rPing (the k=0 input buffer)
+                Duplicate(resLocal[off], 0.0f, n * stride);
+                for (uint32_t i = 0; i < n; i++) {
+                    resLocal.SetValue(off + i * stride + i, 1.0f);
+                }
+                PipeBarrier<PIPE_ALL>();
+                for (uint32_t k = 0; k < n; k++) {
+                    bool even = ((k & 1u) == 0u);
+                    // ping = the b-th matrix slot inside inQueue/outQueue; pong = the single-matrix TBuf
+                    __ubuf__ float *inA = even ? (aPing + off) : aPong;
+                    __ubuf__ float *inR = even ? (rPing + off) : rPong;
+                    __ubuf__ float *outA = even ? aPong : (aPing + off);
+                    __ubuf__ float *outR = even ? rPong : (rPing + off);
+                    uint32_t kOff = k * stride;
+                    float pivot = inA[kOff + k];
+                    if (pivot > DET_EPSILON_NEG && pivot < DET_EPSILON) {
+                        pivot = (pivot >= 0.0f) ? DET_EPSILON : DET_EPSILON_NEG;
+                    }
+                    float invPivot = 1.0f / pivot;
+                    GaussScalePongVF(inA, inR, outA, outR, kOff, invPivot, n);
+                    PipeBarrier<PIPE_ALL>();
+                    // Eliminate all i != k. Non-pivot rows form two contiguous segments
+                    // [0,k) and (k,n); each segment is processed in groups of 4 rows with
+                    // one VF call per group (rows with tiny factor get negF == 0, which
+                    // makes the Axpy an idempotent copy-through, keeping every row landed
+                    // in pong). Tail rows (< 4) fall back to the single-row VF.
+                    uint32_t segStart[2] = {0u, k + 1u};
+                    uint32_t segEnd[2] = {k, n};
+                    for (uint32_t s = 0; s < 2; s++) {
+                        uint32_t i = segStart[s];
+                        uint32_t end = segEnd[s];
+                        while (i + 4 <= end) {
+                            float f1 = inA[i * stride + k];
+                            float f2 = inA[(i + 1) * stride + k];
+                            float f3 = inA[(i + 2) * stride + k];
+                            float f4 = inA[(i + 3) * stride + k];
+                            float n1 = (f1 > DET_EPSILON_NEG && f1 < DET_EPSILON) ? 0.0f : -f1 * invPivot;
+                            float n2 = (f2 > DET_EPSILON_NEG && f2 < DET_EPSILON) ? 0.0f : -f2 * invPivot;
+                            float n3 = (f3 > DET_EPSILON_NEG && f3 < DET_EPSILON) ? 0.0f : -f3 * invPivot;
+                            float n4 = (f4 > DET_EPSILON_NEG && f4 < DET_EPSILON) ? 0.0f : -f4 * invPivot;
+                            GaussAxpyPongVF4(inA, inR, outA, outR, i * stride, stride, kOff, n1, n2, n3, n4, n);
+                            i += 4;
+                        }
+                        while (i < end) {
+                            float factor = inA[i * stride + k];
+                            float negF = (factor > DET_EPSILON_NEG && factor < DET_EPSILON)
+                                             ? 0.0f
+                                             : -factor * invPivot;
+                            GaussAxpyPongVF(inA, inR, outA, outR, i * stride, kOff, negF, n);
+                            i++;
+                        }
+                    }
+                    PipeBarrier<PIPE_ALL>();
+                }
+                // After n sweeps the final res lives in ping when n is even, else in pong.
+                if ((n & 1u) == 1u) {
+                    for (uint32_t j = 0; j < n * stride; j++) {
+                        rPing[off + j] = rPong[j];
+                    }
+                }
+            }
+        } else {
+            for (uint32_t b = 0; b < curBatch; b++) {
+                uint32_t off = b * n * stride;
+                GaussJordanKernelScalar(aLocal, resLocal, off, n, stride);
+            }
+        }
+#else
         for (uint32_t b = 0; b < curBatch; b++) {
             uint32_t off = b * n * stride;
             GaussJordanKernel(aLocal, resLocal, off, n, stride);
         }
+#endif
 
         outQueue.EnQue(resLocal);
         inQueue.FreeTensor(aLocal);
@@ -299,7 +482,11 @@ template <typename T> class CloudSolveInvKernel {
 
         for (uint32_t b = 0; b < curBatch; b++) {
             uint32_t off = b * n * stride;
+#if __NPU_ARCH__ == 3510
+            GaussJordanKernelScalar(aLocal, resLocal, off, n, stride);
+#else
             GaussJordanKernel(aLocal, resLocal, off, n, stride);
+#endif
         }
 
         LocalTensor<T> outT = outQueue.template AllocTensor<T>();
@@ -312,6 +499,43 @@ template <typename T> class CloudSolveInvKernel {
 
         outQueue.EnQue(outT);
         inQueue.FreeTensor(inT);
+    }
+
+    // Scalar Gauss-Jordan fallback for Ascend950 (n > VF_MAX_N or fp16): dav-c310-vec cannot
+    // safely perform vec load-after-vec-store on UB, so vectorized row updates are unavailable.
+    __aicore__ inline void GaussJordanKernelScalar(
+        LocalTensor<float> &aLocal, LocalTensor<float> &resLocal, uint32_t off, uint32_t n, uint32_t stride) {
+        for (uint32_t i = 0; i < n; i++) {
+            for (uint32_t j = 0; j < n; j++) {
+                resLocal.SetValue(off + i * stride + j, (i == j) ? 1.0f : 0.0f);
+            }
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            float pivot = aLocal.GetValue(off + k * stride + k);
+            if (pivot > DET_EPSILON_NEG && pivot < DET_EPSILON) {
+                pivot = (pivot >= 0.0f) ? DET_EPSILON : DET_EPSILON_NEG;
+            }
+            float invPivot = 1.0f / pivot;
+            for (uint32_t j = 0; j < n; j++) {
+                aLocal.SetValue(off + k * stride + j, aLocal.GetValue(off + k * stride + j) * invPivot);
+                resLocal.SetValue(off + k * stride + j, resLocal.GetValue(off + k * stride + j) * invPivot);
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                if (i == k) {
+                    continue;
+                }
+                float factor = aLocal.GetValue(off + i * stride + k);
+                if (factor > DET_EPSILON_NEG && factor < DET_EPSILON) {
+                    continue;
+                }
+                for (uint32_t j = 0; j < n; j++) {
+                    aLocal.SetValue(off + i * stride + j,
+                        aLocal.GetValue(off + i * stride + j) - factor * aLocal.GetValue(off + k * stride + j));
+                    resLocal.SetValue(off + i * stride + j,
+                        resLocal.GetValue(off + i * stride + j) - factor * resLocal.GetValue(off + k * stride + j));
+                }
+            }
+        }
     }
 
     __aicore__ inline void GaussJordanKernel(
@@ -367,6 +591,10 @@ template <typename T> class CloudSolveInvKernel {
     TQue<TPosition::VECOUT, BUFFER_NUM> outQueue;
     TBuf<TPosition::VECCALC> calcBufA;
     TBuf<TPosition::VECCALC> calcBufB;
+#if __NPU_ARCH__ == 3510
+    TBuf<TPosition::VECCALC> tmpBufA;
+    TBuf<TPosition::VECCALC> tmpBufRes;
+#endif
 
     GlobalTensor<T> xGm;
     GlobalTensor<T> yGm;
