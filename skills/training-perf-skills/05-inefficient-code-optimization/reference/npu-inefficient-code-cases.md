@@ -1128,6 +1128,97 @@ result = ad_driving.cloud_solve_inv(matrix)
 - 与案例 3.1 的关系：3.1 描述了问题并建议使用专用算子，本案例提供具体算子实现
 - 与案例 1.2 的关系：若同时存在 `.cpu().cuda()` 设备往返，应先消除往返（案例 1.2），再替换为专用算子
 
+### 案例 3.12：[B,1, M, K]@[B,N, K, 1]模式矩阵乘优化为[B, M, K]@[B, K, N]
+
+> **严重度：🔴 P0 关键** | **预估收益：5-10%**（将大量小矩阵乘法合并为批量矩阵乘法，避免显式的 repeat 操作）
+
+**问题代码**：
+```python
+coords = coords.view(1, 1, W, H, D, 4, 1).repeat(B, N, 1, 1, 1, 1, 1)
+img2lidars = img2lidars.view(B, N, 1, 1, 1, 4, 4).repeat(1, 1, W, H, D, 1, 1)
+coords3d = torch.matmul(img2lidars, coords).squeeze(-1)[..., :3]
+```
+
+**根因**：
+- 大量重复操作：将 coords (W×H×D×4) 和 img2lidars (B×N×4×4) 分别扩展为 (B×N×W×H×D×4×1) 和 (B×N×W×H×D×4×4)
+- 内存占用巨大：以典型配置 B=1, N=6, W=200, H=100, D=64 为例，扩展后的张量大小约为：
+coords: 1×6×200×100×64×4×1 × 4 bytes ≈ 3.07 GB
+img2lidars: 1×6×200×100×64×4×4 × 4 bytes ≈ 12.29 GB
+- NPU 效率低下：NPU 对大规模矩阵乘法有硬件加速，但对大量小矩阵的逐元素乘法效率较低，重复扩展操作导致内存带宽成为瓶颈
+
+**修复方案**：
+```python
+coords = coords.view(1, 1, W*H*D, 4).repeat(B, N, 1, 1).permute(0, 1, 3, 2).contiguous()  # [B, N, 4, W*H*D] 
+ret = torch.matmul(img2lidars, coords)
+coords3d = ret.permute(0, 1, 3, 2).contiguous().view(B, N, W, H, D, 4)[..., :3]
+```
+
+**技术细节**
+- 矩阵乘法合并：
+原始：对每个 (b, n, w, h, d) 位置执行 [4×4] × [4×1] 的矩阵乘法
+优化：将所有空间位置展平为 M = W×H×D，执行 (B,N,4,4) × (B,N,4,M) 的批量矩阵乘法
+- 内存优化：
+原始需要分配 ~15GB 临时内存
+优化后仅需分配 ~0.1GB 临时内存（减少 99%）
+- NPU 友好设计：
+使用 contiguous() 确保内存连续性
+批量矩阵乘法更好地利用 NPU 的矩阵计算单元（Cube Unit）
+
+**经验总结**
+- NPU 编程最佳实践：
+优先使用批量矩阵乘法而非逐元素小矩阵运算
+避免大规模 repeat/expand 操作，改用 broadcast 或 reshape
+确保张量内存连续 (contiguous())
+- 通用优化原则：
+将计算密集型操作合并，减少 kernel launch 次数
+优化内存访问模式，提高缓存命中率
+在算法等价的前提下，选择硬件友好的实现方式
+
+### 案例 3.12：nn.Conv2D算子kernel_size=1、strid=1优化为Matmul
+
+> **严重度：🔴 P1 关键** | **预估收益：1-5%**（减少卷积调度开销）
+
+**问题代码**：
+```python
+class Conv1x1Block(nn.Module):
+    def __init__(self, c_in, c_out, bias=True):
+        super().__init__()
+        self.conv = nn.Conv2d(c_in, c_out, kernel_size=1, stride=1, padding=0, bias=bias)
+        self.act = nn.ReLU(inplace=True)
+    def forward(self, x):
+        return self.act(self.conv(x))
+```
+
+**修复方案**：
+```python
+class MatMulBlock(nn.Module):
+    def __init__(self, c_in, c_out, bias=True):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(c_out, c_in))
+        self.bias = nn.Parameter(torch.empty(c_out)) if bias else None
+        nn.init.kaiming_uniform_(self.weight, a=5**0.5)
+    def forward(self, x):
+        # x: (N, C, H, W)
+        N, C, H, W = x.shape
+        # NHWC -> (N*H*W, C)
+        x = x.permute(0, 2, 3, 1).reshape(-1, C)
+        y = x @ self.weight.t()
+        if self.bias is not None:
+            y = y + self.bias
+        y = F.relu(y)
+        y = y.view(N, H, W, -1).permute(0, 3, 1, 2).contiguous()
+        return y
+```
+
+**经验总结**
+- padding=0 才可直接 MatMul
+若 padding>0，需要先显式 F.pad，再 MatMul；否则边缘零填充语义不同。dilation 对 1x1 核本身无影响，但 stride>1 不满足逐像素等价。
+
+- groups=1 才是一个普通 MatMul
+若 groups>1，应做分组 MatMul / bmm，每组独立线性变换。
+
+- bias 和激活可融合
+bias 可在 MatMul 后加；若后面接 ReLU/GELU 等，可考虑融合以减少额外 kernel 调度。
 ---
 
 ## 四、CPU 端低效算法
