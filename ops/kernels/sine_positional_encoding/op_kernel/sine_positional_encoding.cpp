@@ -138,8 +138,7 @@ private:
         Muls(dimT, dimT, factor, alignedN);
         Muls(dimT, dimT, lnTemp_, alignedN);
         Exp(dimT, dimT, alignedN);
-        SetFlag<HardEvent::V_S>(EVENT_ID1);
-        WaitFlag<HardEvent::V_S>(EVENT_ID1);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void CumSumH(LocalTensor<float> embed, uint32_t aCols)
@@ -150,8 +149,7 @@ private:
         LocalTensor<float> lastRow = lastRowUB_.Get<float>();
         LocalTensor<uint8_t> sharedTmp = sharedTmpUB_.Get<uint8_t>();
         AscendC::CumSum<float, kCumSumFirstAxisCfg>(embed, lastRow, embed, sharedTmp, info);
-        SetFlag<HardEvent::V_V>(EVENT_ID2);
-        WaitFlag<HardEvent::V_V>(EVENT_ID2);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void CumSumW(LocalTensor<float> embed, uint32_t rows)
@@ -162,8 +160,7 @@ private:
         LocalTensor<float> lastRow = lastRowUB_.Get<float>();
         LocalTensor<uint8_t> sharedTmp = sharedTmpUB_.Get<uint8_t>();
         AscendC::CumSum<float, kCumSumLastAxisCfg>(embed, lastRow, embed, sharedTmp, info);
-        SetFlag<HardEvent::V_V>(EVENT_ID2);
-        WaitFlag<HardEvent::V_V>(EVENT_ID2);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void NormalizeY(LocalTensor<float> embed, uint32_t aCols)
@@ -182,17 +179,14 @@ private:
     __aicore__ inline void NormalizeX(LocalTensor<float> embed, uint32_t rows)
     {
         LocalTensor<float> denom = denomUB_.Get<float>();
-        SetFlag<HardEvent::V_S>(EVENT_ID3);
-        WaitFlag<HardEvent::V_S>(EVENT_ID3);
+        PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < rows; r++) {
             float lastVal = embed.GetValue(r * alignedW_ + (W_ - 1));
             denom.SetValue(r, lastVal);
         }
-        SetFlag<HardEvent::S_V>(EVENT_ID3);
-        WaitFlag<HardEvent::S_V>(EVENT_ID3);
+        PipeBarrier<PIPE_V>();
         Adds(denom, denom, eps_, rows);
-        SetFlag<HardEvent::V_S>(EVENT_ID3);
-        WaitFlag<HardEvent::V_S>(EVENT_ID3);
+        PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < rows; r++) {
             float invDenom = scale_ / denom.GetValue(r);
             Adds(embed[r * alignedW_], embed[r * alignedW_], offset_, alignedW_);
@@ -212,8 +206,7 @@ private:
         uint64_t planeSize = static_cast<uint64_t>(H_) * W_;
         DataCopyExtParams params{1, static_cast<uint32_t>(cols * sizeof(float)), 0, 0, 0};
 
-        SetFlag<HardEvent::V_S>(EVENT_ID1);
-        WaitFlag<HardEvent::V_S>(EVENT_ID1);
+        PipeBarrier<PIPE_V>();
 
         for (uint32_t j = 0; j < CeilDiv(numFeats_, 2u); j++) {
             uint32_t k = 2 * j;
