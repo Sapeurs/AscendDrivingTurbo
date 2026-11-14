@@ -76,7 +76,7 @@ constexpr int kHashBufMaxSize = kHashBufSize + 1024;
 extern thread_local char g_hashBuf[kHashBufSize];
 extern thread_local int g_hashOffset;
 
-#define GET_OP_API_FUNC(apiName) reinterpret_cast<_##apiName>(GetOpApiFuncAddr(#apiName))
+#define GET_OP_API_FUNC(apiName) reinterpret_cast<_##apiName>(GetOpApiFuncAddrAscend(#apiName))
 
 #define MEMCPY_TO_BUF(data_expression, size_expression) \
     if (g_hashOffset + (size_expression) > kHashBufSize) { \
@@ -86,11 +86,11 @@ extern thread_local int g_hashOffset;
     memcpy(g_hashBuf + g_hashOffset, data_expression, size_expression); \
     g_hashOffset += size_expression;
 
-inline const char *GetOpApiLibName(void) { return "libopapi.so"; }
+inline const char *GetOpApiLibNameAscend(void) { return "libopapi.so"; }
 
-inline const char *GetCustOpApiLibName(void) { return g_opApiSoPath.c_str(); }
+inline const char *GetCustOpApiLibNameAscend(void) { return g_opApiSoPath.c_str(); }
 
-inline void *GetOpApiFuncAddrInLib(void *handler, const char *libName, const char *apiName) {
+inline void *GetOpApiFuncAddrInLibAscend(void *handler, const char *libName, const char *apiName) {
     auto funcAddr = dlsym(handler, apiName);
     if (funcAddr == nullptr) {
         ASCEND_LOGW("dlsym %s from %s failed, error:%s.", apiName, libName, dlerror());
@@ -98,7 +98,7 @@ inline void *GetOpApiFuncAddrInLib(void *handler, const char *libName, const cha
     return funcAddr;
 }
 
-inline void *GetOpApiLibHandler(const char *libName) {
+inline void *GetOpApiLibHandlerAscend(const char *libName) {
     auto handler = dlopen(libName, RTLD_LAZY);
     if (handler == nullptr) {
         ASCEND_LOGW("dlopen %s failed, error:%s.", libName, dlerror());
@@ -106,20 +106,20 @@ inline void *GetOpApiLibHandler(const char *libName) {
     return handler;
 }
 
-inline void *GetOpApiFuncAddr(const char *apiName) {
-    static auto custOpApiHandler = GetOpApiLibHandler(GetCustOpApiLibName());
+inline void *GetOpApiFuncAddrAscend(const char *apiName) {
+    static auto custOpApiHandler = GetOpApiLibHandlerAscend(GetCustOpApiLibNameAscend());
     if (custOpApiHandler != nullptr) {
-        auto funcAddr = GetOpApiFuncAddrInLib(custOpApiHandler, GetCustOpApiLibName(), apiName);
+        auto funcAddr = GetOpApiFuncAddrInLibAscend(custOpApiHandler, GetCustOpApiLibNameAscend(), apiName);
         if (funcAddr != nullptr) {
             return funcAddr;
         }
     }
 
-    static auto opApiHandler = GetOpApiLibHandler(GetOpApiLibName());
+    static auto opApiHandler = GetOpApiLibHandlerAscend(GetOpApiLibNameAscend());
     if (opApiHandler == nullptr) {
         return nullptr;
     }
-    return GetOpApiFuncAddrInLib(opApiHandler, GetOpApiLibName(), apiName);
+    return GetOpApiFuncAddrInLibAscend(opApiHandler, GetOpApiLibNameAscend(), apiName);
 }
 
 inline c10::Scalar ConvertTensorToScalar(const at::Tensor &tensor) {
@@ -455,28 +455,28 @@ typedef void (*ReleaseHugeMem)(void *, bool);
 
 #define DO_COMPATIBILITY(aclnn_api, originCallExpression) \
     do { \
-        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize"); \
-        static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api); \
+        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api "GetWorkspaceSize"); \
+        static const auto opApiFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api); \
         if (getWorkspaceSizeFuncAddr == nullptr || opApiFuncAddr == nullptr) { \
             ASCEND_LOGW("%s or %sGetWorkspaceSize not in %s, or %s not found. Will call %s", #aclnn_api, #aclnn_api, \
-                GetOpApiLibName(), GetOpApiLibName(), #originCallExpression); \
+                GetOpApiLibNameAscend(), GetOpApiLibNameAscend(), #originCallExpression); \
             return originCallExpression; \
         } \
     } while (0)
 
 #define EXEC_NPU_CMD(aclnn_api, ...) \
     do { \
-        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize"); \
-        static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api); \
-        static const auto initMemAddr = GetOpApiFuncAddr("InitHugeMemThreadLocal"); \
-        static const auto unInitMemAddr = GetOpApiFuncAddr("UnInitHugeMemThreadLocal"); \
-        static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem"); \
-        static const auto ptaGetExecCacheAddr = GetOpApiFuncAddr("PTAGetExecCache"); \
-        static const auto initPTACacheThreadLocalAddr = GetOpApiFuncAddr("InitPTACacheThreadLocal"); \
-        static const auto setPTAHashKeyAddr = GetOpApiFuncAddr("SetPTAHashKey"); \
-        static const auto canUsePTACacheAddr = GetOpApiFuncAddr("CanUsePTACache"); \
+        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api "GetWorkspaceSize"); \
+        static const auto opApiFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api); \
+        static const auto initMemAddr = GetOpApiFuncAddrAscend("InitHugeMemThreadLocal"); \
+        static const auto unInitMemAddr = GetOpApiFuncAddrAscend("UnInitHugeMemThreadLocal"); \
+        static const auto releaseMemAddr = GetOpApiFuncAddrAscend("ReleaseHugeMem"); \
+        static const auto ptaGetExecCacheAddr = GetOpApiFuncAddrAscend("PTAGetExecCache"); \
+        static const auto initPTACacheThreadLocalAddr = GetOpApiFuncAddrAscend("InitPTACacheThreadLocal"); \
+        static const auto setPTAHashKeyAddr = GetOpApiFuncAddrAscend("SetPTAHashKey"); \
+        static const auto canUsePTACacheAddr = GetOpApiFuncAddrAscend("CanUsePTACache"); \
         TORCH_CHECK(getWorkspaceSizeFuncAddr != nullptr && opApiFuncAddr != nullptr, #aclnn_api, " or ", \
-            #aclnn_api "GetWorkspaceSize", " not in ", GetOpApiLibName(), ", or ", GetOpApiLibName(), "not found."); \
+            #aclnn_api "GetWorkspaceSize", " not in ", GetOpApiLibNameAscend(), ", or ", GetOpApiLibNameAscend(), "not found."); \
         auto acl_stream = c10_npu::getCurrentNPUStream().stream(false); \
         uint64_t workspace_size = 0; \
         uint64_t *workspace_size_addr = &workspace_size; \
@@ -556,15 +556,15 @@ typedef void (*ReleaseHugeMem)(void *, bool);
 
 #define EXEC_NPU_CMD_SYNC(aclnn_api, ...) \
     do { \
-        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize"); \
-        static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api); \
-        static const auto initMemAddr = GetOpApiFuncAddr("InitHugeMemThreadLocal"); \
-        static const auto unInitMemAddr = GetOpApiFuncAddr("UnInitHugeMemThreadLocal"); \
-        static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem"); \
-        static const auto initPTACacheThreadLocalAddr = GetOpApiFuncAddr("InitPTACacheThreadLocal"); \
-        static const auto setPTAHashKeyAddr = GetOpApiFuncAddr("SetPTAHashKey"); \
+        static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api "GetWorkspaceSize"); \
+        static const auto opApiFuncAddr = GetOpApiFuncAddrAscend(#aclnn_api); \
+        static const auto initMemAddr = GetOpApiFuncAddrAscend("InitHugeMemThreadLocal"); \
+        static const auto unInitMemAddr = GetOpApiFuncAddrAscend("UnInitHugeMemThreadLocal"); \
+        static const auto releaseMemAddr = GetOpApiFuncAddrAscend("ReleaseHugeMem"); \
+        static const auto initPTACacheThreadLocalAddr = GetOpApiFuncAddrAscend("InitPTACacheThreadLocal"); \
+        static const auto setPTAHashKeyAddr = GetOpApiFuncAddrAscend("SetPTAHashKey"); \
         TORCH_CHECK(getWorkspaceSizeFuncAddr != nullptr && opApiFuncAddr != nullptr, #aclnn_api, " or ", \
-            #aclnn_api "GetWorkspaceSize", " not in ", GetOpApiLibName(), ", or ", GetOpApiLibName(), "not found."); \
+            #aclnn_api "GetWorkspaceSize", " not in ", GetOpApiLibNameAscend(), ", or ", GetOpApiLibNameAscend(), "not found."); \
         auto acl_stream = c10_npu::getCurrentNPUStream().stream(false); \
         uint64_t workspace_size = 0; \
         uint64_t *workspace_size_addr = &workspace_size; \
