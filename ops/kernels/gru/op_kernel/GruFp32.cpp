@@ -263,7 +263,7 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::CopyWithSigmoidAddBias(LocalTensor
   LocalTensor<float> ubLocalIn = qidVecIn.AllocTensor<float>();
   CopyGate(ubLocalIn, mixGm, mIdx, nIdx, gateOffset);
   ubLocalIn = qidVecIn.DeQue<float>();
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Sigmoid(dstUb, ubLocalIn, calcSizeAlign);
   qidVecIn.FreeTensor(ubLocalIn);
 }
@@ -327,9 +327,9 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::CopyInHC(LocalTensor<T>& dstUb, Gl
               padParams);
   qidVecIn.EnQue(ubLocalIn);
   ubLocalIn = qidVecIn.DeQue<T>();
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Adds(dstUb, ubLocalIn, (float)0.0, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   qidVecIn.FreeTensor(ubLocalIn);
 }
 
@@ -337,7 +337,7 @@ template <typename T>
 __aicore__ inline void GruMmSplitNDNDFP32<T>::CopyOutput(GlobalTensor<T>& gm, LocalTensor<T>& ub, int64_t tIdx,
                                                           int64_t mIdx, int64_t nIdx) {
   LocalTensor<T> outLocal = qidVecOut.AllocTensor<T>();
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Muls(outLocal, ub, (float)1.0, calcSizeAlign);
   qidVecOut.EnQue(outLocal);
   outLocal = qidVecOut.DeQue<T>();
@@ -388,7 +388,7 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::ProcessVectorOnce(int64_t tIdx, in
   calcSize = calcM * calcN;
   calcSizeAlign = calcM * Ceil(calcN, calBlockSize) * calBlockSize;
 
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   
   auto rSigmoid = ubLocal1;
   LocalTensor<float> ubLocalIn = qidVecIn.AllocTensor<float>();
@@ -404,9 +404,9 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::ProcessVectorOnce(int64_t tIdx, in
   ubLocalInHh = qidVecInHh.DeQue<float>();
 
   Add(rSigmoid, ubLocalIn, ubLocalInHh, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Sigmoid(rSigmoid, rSigmoid, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   CopyOutput(outputGm.outRGM, rSigmoid, tIdx, mIdx, nIdx);
 
   qidVecIn.FreeTensor(ubLocalIn);
@@ -426,9 +426,9 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::ProcessVectorOnce(int64_t tIdx, in
   ubLocalInHh = qidVecInHh.DeQue<float>();
 
   Add(zSigmoid, ubLocalIn, ubLocalInHh, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Sigmoid(zSigmoid, zSigmoid, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   CopyOutput(outputGm.outZGM, zSigmoid, tIdx, mIdx, nIdx);
   qidVecIn.FreeTensor(ubLocalIn);
   qidVecInHh.FreeTensor(ubLocalInHh);
@@ -447,18 +447,18 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::ProcessVectorOnce(int64_t tIdx, in
   ubLocalInHh = qidVecInHh.DeQue<float>();
 
   Mul(nTanh, rSigmoid, ubLocalInHh, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Add(nTanh, nTanh, ubLocalIn, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Tanh(nTanh, nTanh, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   CopyOutput(outputGm.outNGM, nTanh, tIdx, mIdx, nIdx);
   CopyOutput(outputGm.outN2Gm, ubLocalInHh, tIdx, mIdx, nIdx);
 
   qidVecIn.FreeTensor(ubLocalIn);
   qidVecInHh.FreeTensor(ubLocalInHh);
   
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
 
   ubLocalInHh = qidVecInHh.AllocTensor<float>();
   CopyHH(ubLocalInHh, inputGm.initHGm, mIdx, nIdx, 0);
@@ -466,12 +466,12 @@ __aicore__ inline void GruMmSplitNDNDFP32<T>::ProcessVectorOnce(int64_t tIdx, in
   ubLocalInHh = qidVecInHh.DeQue<float>();
   
   Sub(rSigmoid, ubLocalInHh, nTanh, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Mul(rSigmoid, rSigmoid, zSigmoid, calcSizeAlign);
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   Add(rSigmoid, rSigmoid, nTanh, calcSizeAlign);
 
-  pipe_barrier(PIPE_V);
+  PipeBarrier<PIPE_V>();
   CopyOutput(outputGm.outHPrevGM, ubLocalInHh, tIdx, mIdx, nIdx);
   qidVecInHh.FreeTensor(ubLocalInHh);
   

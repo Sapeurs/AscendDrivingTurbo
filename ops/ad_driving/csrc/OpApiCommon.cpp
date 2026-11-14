@@ -23,7 +23,7 @@ typedef void (*AddTensorAddrToCachedList)(void* addr);
 
 void AddParamToBuf(const at::Tensor& at_tensor)
 {
-    static const auto addTensorAddrToCachedListAddr = GetOpApiFuncAddr("AddTensorAddrToCachedList");
+    static const auto addTensorAddrToCachedListAddr = GetOpApiFuncAddrAscend("AddTensorAddrToCachedList");
     AddTensorAddrToCachedList addTensorAddrToCachedListFunc =
         reinterpret_cast<AddTensorAddrToCachedList>(addTensorAddrToCachedListAddr);
     if (!at_tensor.defined()) {
