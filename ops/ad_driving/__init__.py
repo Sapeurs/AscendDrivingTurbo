@@ -22,6 +22,8 @@ __all__ = [
     "l2_distance",
     "nms_rotated_dist",
     "NmsRotatedDistModel",
+    "batched_nms",
+    "BatchedNmsModel",
     "npu_pad_replicate",
     "npu_max_pool2d",
     "npu_lmax",
@@ -80,6 +82,7 @@ from .ops.dot_prod_with_idx import npu_dot_prod_with_idx
 from .ops.bincount import bincount
 from .ops.fake_tensor_quant import npu_fake_tensor_quant, npu_fake_tensor_quant_inplace, npu_fake_tensor_quant_with_axis
 from .ops.farthest_point_sampling import farthest_point_sampling
+from .ops.batched_nms import batched_nms, BatchedNmsModel
 from .ops.kinectics import kinectics
 from .ops.interpolation import Interpolation, interpolation
 from ._C import unique_voxel

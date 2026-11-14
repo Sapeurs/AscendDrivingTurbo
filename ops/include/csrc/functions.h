@@ -95,6 +95,9 @@ at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10
 
 std::tuple<at::Tensor, at::Tensor> nms_rotated_dist(const at::Tensor &boxes, double threshold);
 
+std::tuple<at::Tensor, at::Tensor> batched_nms(const at::Tensor &boxes, const at::Tensor &scores,
+    const at::Tensor &idxs, double iou_threshold, int64_t offset = 0);
+
 at::Tensor npu_pad_replicate(const at::Tensor &x, int64_t pad_h_l, int64_t pad_h_r,
     int64_t pad_w_l, int64_t pad_w_r);
     
