@@ -36,7 +36,8 @@ __all__ = [
     "npu_fake_tensor_quant",
     "npu_fake_tensor_quant_inplace",
     "npu_fake_tensor_quant_with_axis",
-	"interpolation"
+	"interpolation",
+    "npu_roi_align_rotated"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -85,6 +86,7 @@ from .ops.farthest_point_sampling import farthest_point_sampling
 from .ops.batched_nms import batched_nms, BatchedNmsModel
 from .ops.kinectics import kinectics
 from .ops.interpolation import Interpolation, interpolation
+from .ops.npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated
 from ._C import unique_voxel
 
 def _set_env():
