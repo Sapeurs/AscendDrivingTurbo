@@ -15,10 +15,15 @@
 #include "tiling/platform/platform_ascendc.h"
 
 namespace {
-constexpr uint64_t CHUNK_ROWS = 64;      // kernel 单 chunk 行数（列搬运 / 常驻分段粒度）
-constexpr uint64_t N_UB_MAX = 10240;     // VECTOR 路径 UB 常驻 4 数组上限（N_pad = ceil(N/64)*64）
-constexpr uint64_t N_SCALAR_MAX = 65536; // SCALAR 兜底 suppB 上限（N*1B <= 64KB UB）
-constexpr uint64_t WS_REGIONS = 6;       // workspace 分区数（SoA x1/x2/y1/y2/areas + codeF 预留区）
+constexpr uint64_t CHUNK_ROWS = 64;      // SCALAR 兜底搬运粒度
+constexpr uint64_t N_SCALAR_MAX = 65536; // 契约 N 上限（SCALAR 兜底 suppB 上限）
+constexpr uint64_t N_VEC_MAX = 65536;    // [两级掩码] VECTOR 路径上限：条带缓冲 min(N,stripe)*N_pad，O(N) 常数
+constexpr uint64_t W_BLOCK = 1024;       // 向量化列块宽
+constexpr uint64_t MASK_BATCH = 8;       // 掩码批处理行数（kernel 双批 ping-pong）
+constexpr uint64_t MASK_ALIGN = 256;     // 掩码行宽对齐（MTE3 小块存储规避面）
+constexpr uint64_t SOA_ALIGN = 8;        // SoA 列 32B 对齐（元素数粒度 8）
+constexpr uint64_t STRIPE_ROWS = 1024;            // [两级掩码] 条带行数下限（自适应，见 TilingForBatchedNms）
+constexpr uint64_t STRIPE_CAP_BYTES = 64 << 20;    // [自适应条带] GM 条带缓冲预算（条带行数放大上限）
 } // namespace
 
 namespace optiling {
@@ -31,12 +36,7 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     const float *thrPtr = attrsPtr->GetAttrPointer<float>(0);
     const int64_t *offsetPtr = attrsPtr->GetAttrPointer<int64_t>(1);
     CHECK_NULLPTR(thrPtr);
-    // [T7-fix r14 ★] OPTIONAL attr 值与默认等值（offset=0）时指针可空（实测 T1/T2 offset=0
-    // 零抑制 + T3 offset=1 正常：空指针解引用得野值→offsetF=NaN→iw/ih/union 全 0→永不抑制）。
-    // 空指针按 SPEC 默认值 0 处理。
-    // [T7-fix r15 ★] OPTIONAL attr 与默认等值（offset=0）不物化，GetAttrPointer 指向未初始化槽
-    // （实测野值 ≤ -10 → iw/ih 钳 0 → inter/union 全 0 → 零抑制；offset=1/2 物化正常）。
-    // 双保险：OpDef offset 改 REQUIRED（强制物化）+ 按 SPEC offset∈{0,1} 钳制野值回默认 0。
+    // [T7-fix r14/r15] OPTIONAL attr 与默认等值不物化时指针可空/野值，双保险按 SPEC 钳回 0
     float offsetF = 0.0f;
     if (offsetPtr != nullptr) {
         const int64_t v = *offsetPtr;
@@ -55,60 +55,116 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     CHECK_NULLPTR(context->GetPlatformInfo());
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    const uint32_t coreNum = ascendcPlatform.GetCoreNumAiv();
 
     const uint64_t n = static_cast<uint64_t>(N);
     const uint32_t nChunks = static_cast<uint32_t>((n + CHUNK_ROWS - 1) / CHUNK_ROWS);
     const uint32_t tailRows =
         (n == 0) ? 0 : static_cast<uint32_t>(n - static_cast<uint64_t>(nChunks - 1) * CHUNK_ROWS);
 
+    uint32_t mode = 1;
+    uint32_t blockDim = 1;
+    uint32_t rowsPerCore = 0;
+    uint32_t W = 0;
+    uint32_t nColBlocks = 0;
+    uint32_t N_sa = 0;
+    uint32_t N_pad = 0;
+    uint32_t stripeRows = 0;
+
+    if (n > 0 && n <= N_VEC_MAX) {
+        uint64_t ubTotal = 0;
+        ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubTotal);
+        // [两级掩码] VECTOR 路径 UB 预算：单 pool 分相别名（阶段A 向量计算缓冲 / 阶段B
+        // removed+maskRow / SCALAR 回退 supp），pool 取三者最大值。
+        // 与 kernel Init 的 vecPool_ 分配严格同式，漂移即 UB 溢出。
+        const uint64_t nPad = (n + MASK_ALIGN - 1) / MASK_ALIGN * MASK_ALIGN;
+        // [自适应条带] 条带缓冲驻 GM（非 UB 常驻），按 64MiB 预算放大条带行数压缩条带数，
+        // 摊薄阶段A列重载倍数（N=9058: 9→2 条带；N=20480: 20→7 条带）。
+        // 取 256 倍数（kernel base 尾块恒等式 / remBytes ≤ remRead 预留的参数化前提）；
+        // 下限 STRIPE_ROWS，n ≤ 下限时取下限（单条带，等价旧行为）。
+        uint64_t stripeAdapt = std::min<uint64_t>(n, STRIPE_CAP_BYTES / nPad);
+        stripeAdapt = stripeAdapt / MASK_ALIGN * MASK_ALIGN;
+        if (stripeAdapt < STRIPE_ROWS) {
+            stripeAdapt = STRIPE_ROWS;
+        }
+        const uint64_t aBytes = 6 * W_BLOCK * 4 * 2      // iBufs + jBufs
+                                + 3 * W_BLOCK * 4        // bcast + zero + off
+                                + 7 * W_BLOCK * 4        // work
+                                + 2 * MASK_BATCH * W_BLOCK // maskOut ping-pong
+                                + W_BLOCK                // maskTmp
+                                + stripeAdapt;           // remRead（条带 skip 读缓冲，字节 = stripeRows）
+        const uint64_t bBytes = 2 * nPad;                // removed + maskRow（与阶段A别名，分相使用）
+        const uint64_t suppBytes = (n + 31) / 32 * 32;   // SCALAR 回退 supp 视图（别名同上）
+        const uint64_t poolBytes = std::max(std::max(aBytes, bBytes), suppBytes);
+        const uint64_t vecNeed = poolBytes
+                                 + CHUNK_ROWS * 16 + CHUNK_ROWS * 8 + 6 * CHUNK_ROWS * 4 // soaBuild 三件
+                                 + 4096                  // flagBuf（blockDim*32B 槽位，≤128 核）
+                                 + 64 + 256 + 32 + 64    // row/temp/numOut/keep64 公共小件
+                                 + 2048;                 // 余量
+        if (vecNeed <= ubTotal) {
+            mode = 2;
+            W = static_cast<uint32_t>(W_BLOCK);
+            stripeRows = static_cast<uint32_t>(stripeAdapt);
+            nColBlocks = static_cast<uint32_t>((n + W_BLOCK - 1) / W_BLOCK);
+            // 分核：目标每核约 64 行，最多用满 GetCoreNumAiv() 个核；
+            // rowsPerCore 上取整到 8 保证 SoA 行首 32B 对齐；rpc 可 > W（kernel 按行子块循环承载）
+            const uint64_t targetCores = std::min<uint64_t>(coreNum, (n + 63) / 64);
+            const uint64_t rpcRaw = (targetCores < 1) ? n : ((n + targetCores - 1) / targetCores);
+            const uint64_t rpc = (rpcRaw + SOA_ALIGN - 1) / SOA_ALIGN * SOA_ALIGN;
+            blockDim = static_cast<uint32_t>((n + rpc - 1) / rpc);
+            if (blockDim < 1) {
+                blockDim = 1;
+            }
+            rowsPerCore = static_cast<uint32_t>(rpc);
+            N_sa = static_cast<uint32_t>((n + SOA_ALIGN - 1) / SOA_ALIGN * SOA_ALIGN);
+            N_pad = static_cast<uint32_t>((n + MASK_ALIGN - 1) / MASK_ALIGN * MASK_ALIGN);
+        }
+    }
+
     BatchedNmsTilingData tiling;
     tiling.set_N(static_cast<uint32_t>(n));
-    tiling.set_tailRows(tailRows);
-    tiling.set_nChunks(nChunks);
+    tiling.set_N_pad(N_pad);
+    tiling.set_N_sa(N_sa);
+    tiling.set_nColBlocks(nColBlocks);
+    tiling.set_W(W);
+    tiling.set_blockDim(blockDim);
+    tiling.set_rowsPerCore(rowsPerCore);
+    tiling.set_stripeRows(stripeRows);
     tiling.set_iouThreshold(*thrPtr);
-    tiling.set_offsetF(offsetF); // [T7-fix r14] 空指针防御
-    // [T7-fix r11 ★终局] VECTOR 路径退场：其 strided MTE2 列载（blockCount=rows, blockLen=4B,
-    // srcStride=12B）命中原教训 OD-73①「dav_c220 本机 MTE2 2D 跨块 stride 不生效」——该破坏面
-    // 使 DMA 完成跟踪失效（flag 假退休），标量流穿越全部虚设门控后在首个真 drain-wait 楔死
-    // （T7 轮 0-10 共 11 轮 fault PC 取证闭环，T7 faults #1）。SCALAR 全 N 兜底为 T7 实证可用形
-    // （域外 N=1/2/3 + 轮11 起 in-domain 全 N）；V 路径代码保留，待 CANN 修复后由 T8 重评重开。
-    tiling.set_mode(1u);
-    tiling.set_coreUsed(1u); // V1 退化式重算（OD-43）：coreUsed = min(blockDim=1, ceil(N/1)) = 1
-    tiling.set_wsUserOffset(sysWorkspaceSize); // [T7-fix r9] 用户区偏移下沉 tiling（kernel 基址跳过系统区）
+    tiling.set_offsetF(offsetF);
+    tiling.set_mode(mode);
+    tiling.set_nChunks(nChunks);
+    tiling.set_tailRows(tailRows);
 
-    // [T8-H1] SCALAR UB 常驻缓存档位门控（与 kernel Init 的 InitBuffer 分配严格同式——
-    // 漂移即 UB 溢出）。预算：boxes 16B/行 + idxI32 4B/行（档1）+ supp ceil32(N) + 固定小段
-    // 768B（row 64 + temp 32 + numOut 32 + keep64 64 + idx 预扫 512 + 对齐余 64）+ 安全余量。
-    // [T8-O1] 余量 6144→5120：实测 ubTotal=196608（Ascend910_9382.ini），N=9058 档1需求
-    // 197160 仅超 552B（0.28%）→ 落档2，idx per-pair 32B DMA 致 9058 比 8750 慢 3.3×
-    // （T8 基线 PipeUtilization 实证：8750 aiv_mte2=6e-5 vs 9058/10240 aiv_mte2=0.62）。
-    // 5120 后 9058 档1需求 196136 ≤ 196608（472B 余）。
-    // [T8-O3] 新增档3=idx-only（4B/行）：tier1 不可达时优先 idx 缓存（wrapper 组连续喂入下
-    // break-on-group-change 生效，组内对才走 box legacy DMA）；档2（boxes-only）在其后保留
-    //（档3 预算恒小于档2，本 SoC 上档2 不可达，路径保留作兼容）。10240 档3需求 50112 ✓。
+    // SCALAR 兜底 UB 常驻缓存档位（仅 mode==1 时 kernel 消费）
     uint64_t ubTotal = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubTotal);
-    constexpr uint64_t SC_UB_RESERVE = 5120; // [T8-O1] 6144→5120（见上注）
+    constexpr uint64_t SC_UB_RESERVE = 5120;
     constexpr uint64_t SC_FIXED_BYTES = 768;
     const uint64_t suppBytes = ((n + 31) / 32) * 32;
     uint32_t scalarCache = 0;
     if (20 * n + suppBytes + SC_FIXED_BYTES + SC_UB_RESERVE <= ubTotal) {
         scalarCache = 1;
     } else if (4 * n + suppBytes + SC_FIXED_BYTES + SC_UB_RESERVE <= ubTotal) {
-        scalarCache = 3; // [T8-O3] idx-only 档
+        scalarCache = 3;
     } else if (16 * n + suppBytes + SC_FIXED_BYTES + SC_UB_RESERVE <= ubTotal) {
         scalarCache = 2;
     }
     tiling.set_scalarCache(scalarCache);
 
-    context->SetBlockDim(1);
+    context->SetBlockDim(blockDim);
     context->SetTilingKey(0);
 
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     CHECK_NULLPTR(currentWorkspace);
-    // 用户区 = 6 分区 × chunk 对齐行数 × 4B（SoA x1/x2/y1/y2/areas + codeF 预留；chunk 对齐保证
-    // kernel 侧列搬运尾 chunk 整 256B 不出界）。SCALAR 兜底 suppB（N*1B）复用用户区头部。
-    const uint64_t userBytes = WS_REGIONS * static_cast<uint64_t>(nChunks) * CHUNK_ROWS * sizeof(float);
+    // 用户区 = [SoA 6*N_sa*4] + [掩码条带 min(N,stripe)*N_pad] + [removedGM N_pad] + [域门 flags]
+    // （VECTOR 两级路径）；SCALAR 路径零 workspace 依赖，仅留最小段。
+    // removedGM 区宽取 N_pad（256 对齐）：条带零化/镜像写按 256B 尾对齐不出界。
+    const uint64_t maskRows = (n < stripeRows) ? n : stripeRows;
+    const uint64_t flagBytes = ((static_cast<uint64_t>(blockDim) * 32 + 255) / 256) * 256;
+    const uint64_t userBytes = (mode == 2)
+        ? (6 * static_cast<uint64_t>(N_sa) * 4 + maskRows * N_pad + N_pad + flagBytes)
+        : 1024;
     currentWorkspace[0] = static_cast<size_t>(sysWorkspaceSize) + userBytes;
 
     ADD_TILING_DATA(context, tiling);
