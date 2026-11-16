@@ -314,6 +314,28 @@ def npu_fake_tensor_quant_inplace(inputs: torch.Tensor, amax: torch.Tensor,
     num_bits: int, is_unsigned: bool, narrow_range: bool) -> torch.Tensor: ...
 def npu_fake_tensor_quant_with_axis(inputs: torch.Tensor, amax: torch.Tensor,
     axis: int, num_bits: int, is_unsigned: bool, narrow_range: bool) -> torch.Tensor: ...
+def npu_roi_align_rotated_forward(
+    input: torch.Tensor,
+    rois_map: torch.Tensor,
+    output: torch.Tensor,
+    spatial_scale: float,
+    sampling_ratio: int,
+    pooled_height: int,
+    pooled_width: int,
+    aligned: bool,
+    clockwise: bool,
+) -> None: ...
+def npu_roi_align_rotated_grad(
+    input: torch.Tensor,
+    rois: torch.Tensor,
+    grad_output: torch.Tensor,
+    pooled_height: int,
+    pooled_width: int,
+    spatial_scale: float,
+    sampling_ratio: int,
+    aligned: bool,
+    clockwise: bool,
+) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -361,4 +383,6 @@ __all__ = [
     "npu_fake_tensor_quant_inplace",
     "npu_fake_tensor_quant_with_axis",
     "npu_interpolation_forward",
+    "npu_roi_align_rotated_forward",
+    "npu_roi_align_rotated_grad",
 ]

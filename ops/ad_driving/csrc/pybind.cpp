@@ -118,4 +118,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "npu_attention_step2_with_rel_pos_value_v2_backward NPU version");
     m.def("npu_fake_tensor_quant_inplace", &npu_fake_tensor_quant_inplace, "fake_tensor_quant_inplace NPU version");
     m.def("npu_fake_tensor_quant_with_axis", &npu_fake_tensor_quant_with_axis, "fake_tensor_quant_with_axis NPU version");
+    // npu_roi_align_rotated_forward
+    m.def("npu_roi_align_rotated_forward", &npu_roi_align_rotated_forward);
+    // npu_roi_align_rotated_grad
+    m.def("npu_roi_align_rotated_grad", &npu_roi_align_rotated_grad);
 }

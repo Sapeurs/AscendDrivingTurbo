@@ -186,4 +186,12 @@ at::Tensor voxel_to_point(const at::Tensor &voxels, const std::string &order);
 // max_pool2d（NCHW fp32，padding=0，padding 语义由 python 侧前置处理）
 at::Tensor npu_max_pool2d(const at::Tensor &self, int64_t kernel_size_h, int64_t kernel_size_w,
     int64_t stride_h, int64_t stride_w);
+
+// npu_roi_align_rotated（正向输出 NHWC 布局，python 侧后处理转 NCHW）
+void npu_roi_align_rotated_forward(const at::Tensor &input, const at::Tensor &rois_map, at::Tensor &output,
+    double spatial_scale, int32_t sampling_ratio, int32_t pooled_height, int32_t pooled_width, bool aligned,
+    bool clockwise);
+at::Tensor npu_roi_align_rotated_grad(const at::Tensor &input, const at::Tensor &rois, const at::Tensor &grad_output,
+    int32_t pooled_height, int32_t pooled_width, double spatial_scale, int32_t sampling_ratio, bool aligned,
+    bool clockwise);
 #endif // CSRC_FUNCTIONS_H_
