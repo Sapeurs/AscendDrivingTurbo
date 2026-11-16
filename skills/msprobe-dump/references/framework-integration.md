@@ -92,7 +92,7 @@ verl 一致性专用预处理采集文档：≥v0.7.0 用 `dump/verl_async_consi
 
 ## 6. 已验证完整配方：MMEngine 系（自研 Runner + 自定义 Loop）
 
-实测环境：CANN 8.3.RC1 / Ascend910 / py3.11 / torch 2.7.1 / torch_npu / mmengine；模型为 BEV 多任务感知（含 mmdet/qcraft 栈）。
+实测环境：CANN 8.3.RC1 / Ascend910 / py3.11 / torch 2.7.1 / torch_npu / mmengine；模型为 BEV 多任务感知（含 mmdet 系栈）。
 
 ### 6.1 定位实际训练循环
 
@@ -143,9 +143,9 @@ if self._msprobe_debugger:
 
 机理：mix/L0 会给业务模块注册 forward/backward hook；而这类 shim 用装饰器**手动复制** `module._call_impl` 流程（pre-hook → `BackwardHook.setup_input_hook` → 调方法），hook 存在时 `setup_input_hook` 会把参数变形为 tuple 再传给**已被 msprobe 包装**的 `torch.mul/add/...`，API wrapper 拿到 tuple 即崩。纯 L1 不给业务模块挂 hook，路径不触发。
 
-**判别（是否触发，动手前先查，避免白跑一次训练）**：不要只看启动命令有无 `--qat_*`——量化模块可能被**无条件写进 backbone `__init__`**（非 QAT 训练也实例化）。实测 BEV 感知模型 `qcraft/models/backbones/henet.py` 在 `__init__` 里直接 `self.quant=QuantStub(); self.mul=QuantizedMul(); self.add=QuantizedAdd()`，forward 里 `self.add.add(input, self.mul.mul(self.quant(...), x))`，命令无任何 qat flag 仍 step0 崩。排查命令：
+**判别（是否触发，动手前先查，避免白跑一次训练）**：不要只看启动命令有无 `--qat_*`——量化模块可能被**无条件写进 backbone `__init__`**（非 QAT 训练也实例化）。实测 BEV 感知模型 `models/backbones/henet.py` 在 `__init__` 里直接 `self.quant=QuantStub(); self.mul=QuantizedMul(); self.add=QuantizedAdd()`，forward 里 `self.add.add(input, self.mul.mul(self.quant(...), x))`，命令无任何 qat flag 仍 step0 崩。排查命令：
 ```bash
-grep -rn 'QuantizedMul\|QuantizedAdd\|QuantizedCat\|QuantStub\|call_with_hooks' qcraft/models/   # 或对应业务模型目录
+grep -rn 'QuantizedMul\|QuantizedAdd\|QuantizedCat\|QuantStub\|call_with_hooks' <项目根>/models/   # 或对应业务模型目录
 # 再看命中行是否在 __init__ 直接实例化（无条件）vs 在 if horizon_qat_flag: 分支内（仅 QAT 触发）
 ```
 命中在 `__init__` 无条件实例化 → 直接走 L1，别试 L0/mix。

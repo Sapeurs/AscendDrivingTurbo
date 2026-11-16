@@ -82,7 +82,7 @@ supported_agents:
 9. **train sampler `shuffle`**：`True → False`。保证两端按相同顺序加载样本。仅关闭 train，val/test 保留。**⚠ 注意：`shuffle=False` 只控 DataLoader 采样器，不碰数据集内部 group 顺序 / 起始帧**——见 §1.8 与 §2.9b，必须单独分析 dataloader 代码流程。
 9b. **数据集内部 shuffle / 起始帧随机性（`shuffle=False` 不覆盖，Phase 1 必查）**：`shuffle=False` 不会覆盖数据集类自己在 `__init__` / hook 里对 clip group 顺序与每 clip 起始帧的随机化。**分析 dataloader 代码流程**：
     - grep 数据集类定义 `class .*Dataset`（训练用的那个，非基类），读其 `__init__`：找 `np.random.shuffle(` / `random.shuffle(` 打乱 group/snippet/clip 顺序；找 `relative_offset`、`random.randint(`、`np.random.choice` 设置每 clip 随机起始帧/采样。
-    - grep `custom_hooks` 配置中 `*DatasetHook`（如 `ShufflePerceptionOneModelDatasetHook`、`*Shuffle*Hook`），读其 `_after_epoch`/`_before_epoch` 是否调 `dataset.shuffle_groups()` / 再 shuffle——epoch0 首步不受 hook 影响，但构造期 shuffle 影响首步。
+    - grep `custom_hooks` 配置中 `*DatasetHook`（如自定义 `*Shuffle*Hook`），读其 `_after_epoch`/`_before_epoch` 是否调 `dataset.shuffle_groups()` / 再 shuffle——epoch0 首步不受 hook 影响，但构造期 shuffle 影响首步。
     - 确认这些调用用的是**全局** `np.random`/`random`（受 seed 控制，但 seed 后到构造点的 RNG 消耗跨平台不等价）还是**隔离** RNG。
     - **修法**：把构造期 + `shuffle_groups()` 里的全局 RNG 换成**隔离 seeded RNG**——循环前建 `_nprng=np.random.RandomState(1234); _rng=random.Random(1234)`，`np.random.shuffle(x)`→`_nprng.shuffle(x)`，`random.randint(a,b)`→`_rng.randint(a,b)`（**每个 `shuffle_groups` 调用点新建一份**，保证跨平台确定且每 epoch 确定序列）。或直接用 §4(a) dump 首步数据法绕过全部 dataset 内部随机。
     - **验证**：注入 env-gated 打印（`__getitem__` 首次调用打印 `clip_id`+`relative_offset`），两端首步值一致才算固定成功。
@@ -158,7 +158,7 @@ seed: 1234  |  改动端: <NPU/GPU @host>  |  源码根: <path>
              +cudnn.deterministic+CUBLAS_WORKSPACE_CONFIG
      复核: grep manual_seed(1234) ✓ | py_compile ✓
 
-[文件] configs_v2/.../onemodel_dataset.py
+[文件] <配置目录>/..._dataset.py
   ① rand_mask: True→False (×1)   grep rand_mask=False ✓
   ② samples_per_gpu: 5/3→1 (×2 base+NPU)   grep samples_per_gpu.*1 ✓
   ③ workers_per_gpu: 5/3→0 (×2)   grep ✓

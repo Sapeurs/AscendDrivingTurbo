@@ -49,7 +49,7 @@ msProbe（`pip` 包名 **mindstudio-probe**，import 名 `msprobe`，CLI 命令 
 | 用户场景 | 路径 | 用户需提供的脚本/入口 | 详细文档 |
 |---|---|---|---|
 | 自己写的 PyTorch 训练/评测脚本 | **路径 A**（本文主线） | 训练/评测入口脚本（含 train/eval 循环，如 `train.py`、`torchrun` 入口） | [references/pytorch-train-dump.md](references/pytorch-train-dump.md) |
-| LLaMA-Factory / Megatron / torchtitan / DeepSpeed / verl / **MMEngine 系（mmdet/qcraft 等 Runner+自定义 Loop）** 等大模型框架 | **路径 B** | 框架的启动脚本或命令（`train_bash.py`、launch shell、verl yaml、`dist_train_xxx.sh` 等） | [references/framework-integration.md](references/framework-integration.md) |
+| LLaMA-Factory / Megatron / torchtitan / DeepSpeed / verl / **MMEngine 系（mmdet 等 Runner+自定义 Loop）** 等大模型框架 | **路径 B** | 框架的启动脚本或命令（`train_bash.py`、launch shell、verl yaml、`dist_train_xxx.sh` 等） | [references/framework-integration.md](references/framework-integration.md) |
 | vLLM / SGLang 在线推理或评测（跑数据集打分） | **路径 C** | 服务启动命令（server args）或离线评测脚本；**无需改源码**，只需传 config.json 的入口 | [references/inference-eval-dump.md](references/inference-eval-dump.md) |
 | MindSpore / MSAdapter | **路径 D** | MindSpore 训练/评估入口脚本（`Model.fit` / 自定义循环） | [references/mindspore-dump.md](references/mindspore-dump.md) |
 | **本机没有 NPU**（CPU/GPU 单机、Windows）采 golden 数据/演示 | **路径 E** | 任意可运行的 PyTorch 训练/评测脚本（与 golden 侧同模型/同数据）；无则用最小示例 | [references/no-npu-golden-dump.md](references/no-npu-golden-dump.md) |
