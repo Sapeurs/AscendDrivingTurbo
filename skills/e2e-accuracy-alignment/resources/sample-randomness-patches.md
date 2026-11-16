@@ -285,10 +285,10 @@ grep -rn "shuffle=False\|shuffle.*False" <项目根> --include="*.py" --include=
 # 10b. 数据集内部 shuffle / 起始帧随机性已隔离（shuffle=False 覆盖不到的盲区，见 §11b）
 # 找数据集类 __init__ / hook 里的全局 np.random.shuffle / random.randint（relative_offset）
 grep -rn "np.random.shuffle\|random.shuffle" <项目根> --include="*.py" | grep -iv "test\|__pycache__"
-grep -rn "relative_offset.*randint\|random.randint" <项目根>/qcraft/datasets --include="*.py" | grep -iv test
+grep -rn "relative_offset.*randint\|random.randint" <项目根>/datasets --include="*.py" | grep -iv test
 grep -rn "DatasetHook\|shuffle_groups\|ShufflePerception" <项目根> --include="*.py" --include="*.yaml" | grep -iv test
 # 确认已改成隔离 RNG（_align_nprng / _align_rng），无残留全局 np.random.shuffle 在数据集类
-grep -rn "_align_nprng\|_align_rng" <项目根>/qcraft/datasets --include="*.py"
+grep -rn "_align_nprng\|_align_rng" <项目根>/datasets --include="*.py"
 
 # 11. FocalLoss gamma 已设为0
 grep -rn "gamma=0.0\|gamma=0," <项目根> --include="*.py" --include="*.yaml"

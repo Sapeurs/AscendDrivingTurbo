@@ -3627,7 +3627,7 @@ profiler 中检索 `aclrtSynchronizeStream` / `Host Synchronize` / `aten::to` �
 **问题代码（Depth-Anything-3 真实 diff，同一文件 4 处 + 其他文件 1 处）**
 
 ```python
-# qcraft/models/necks/_base_/depth_aware_view_transformer.py:210
+# models/necks/_base_/depth_aware_view_transformer.py:210
 bev2world_map = torch.matmul(
     self.bev2pose.view(1, 1, 4, 3).unsqueeze(1), bev_grid.unsqueeze(-1)
 )  # ((1, 1, 1, 4, 3) @ (B x N, H, W, 3, 1) -> (B x N, H, W, 4, 1)
@@ -3649,7 +3649,7 @@ else:
 ```
 
 同一文件其余 3 处形态一致（`4×4 @ [...,4,1]`、`3×3 @ [...,3,1]`），改法相同；
-`qcraft/models/necks/bevrg/sequential_fusion_new.py` 与 `.../occformer/view_transformer.py` 各 1 处同理：
+`models/necks/bevrg/sequential_fusion_new.py` 与 `.../occformer/view_transformer.py` 各 1 处同理：
 
 ```python
 # 通用模板
@@ -4627,4 +4627,4 @@ optim_wrapper = dict(
 > **文档版本**：v1.9
 > **最后更新**：2026-11-11
 > **案例总数**：73 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 49 个独立 + 2 个引用, 🟢 P2: 5 个）
-> **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（CA stage2 / MV2DFusion / Helios / Depth-Anything-3 适配），收益数字保持原文口径。
+> **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（覆盖检测、生成、分割等模型），收益数字保持原文口径。
