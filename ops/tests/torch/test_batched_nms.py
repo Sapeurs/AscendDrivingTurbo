@@ -30,7 +30,12 @@ golden 语义:
      期望值手推独立重算（SEMANTIC_EXPECTED, 与 golden 现算交叉核对）
   J5 全零/空输出检出: N>0 且 thr<1 → M>=1; N=0 → 空 keep + num_out=0
   J6 退化框 union<=0 → IoU 记 0（不抑制, 无 NaN/Inf）
-  J8 双路径卡点: N=10240（VECTOR 上界）/ N=10241（SCALAR 首档）
+  J8 条带卡点: N=10240（6400+3840 两段条带）/ N=10241（6144+4097 尾条带, rowsTotal<stripeRows）——
+     [两级掩码] 后均走 VECTOR 条带路径（VECTOR 上界扩至 65536, 旧 12000 上限作废;
+     stripeRows host 自适应 = 256 倍数且 ≥1024, 按 GM 条带缓冲 64MiB 预算放大）
+  J9 int32 域内边缘组号（-2^31 / -1 / 0 / 2^31-1）→ VECTOR int32 精确组比较
+     （[② 去fp32] 后负组号/大组号不再回退 SCALAR）
+  J10 int64 域外组号（|idx| ≥ 2^31）→ 域门回退 SCALAR（supp 视图取 pool 别名）
   型 3 结构不变量（恒检）: keep 按 score 降序/无重复/值域 [0,N)/num_out==M/
      同组保留框两两 IoU<=thr
   型 2 tie 防御: 不主动生成 tie case（golden stable argsort 与 kernel 输入序
@@ -198,8 +203,9 @@ def _make_case_inputs():
     """构造全部用例输入 {case_name: (boxes, scores, idxs, kwargs)}（CPU 生成，
     确定性 seed）。
 
-    覆盖: N 对齐档 9056/9057/9058/8750 + J8 卡点 10240/10241 + 边界 0/1/8 +
-    分布档（密集组/独立组/同组不重叠, N=100）+ 语义构造 case（J2/J3/J4/J6/J7）。
+    覆盖: N 对齐档 9056/9057/9058/8750 + J8 条带卡点 10240/10241 + [两级] 多条带档
+    20480（7 条带）+ 边界 0/1/8 + 分布档（密集组/独立组/同组不重叠, N=100）+ 语义构造 case
+    （J2/J3/J4/J6/J7/J9/J10）。
     """
     device = torch.device("cpu")
     cases = {}
@@ -210,8 +216,9 @@ def _make_case_inputs():
         ("n9057_unaligned", 9057, 202),
         ("n9058_profile", 9058, 203),
         ("n8750_p0", 8750, 204),
-        ("n10240_vector_max", 10240, 205),
-        ("n10241_scalar_first", 10241, 206),
+        ("n10240_stripe_aligned", 10240, 205),  # J8: stripeRows=6400 → 2 条带（尾 3840, N 为 256 倍数）
+        ("n10241_stripe_tail", 10241, 206),     # J8: stripeRows=6144 → 2 条带（尾 4097, rowsTotal<stripeRows）
+        ("n20480_two_level", 20480, 207),       # [两级] 7 条带（6×3072+2048 尾）: 跨条带抑制/removed-skip/keepCnt 累计
     ]:
         idxs = _gen_group_idxs(n, device, seed=seed + 2)
         boxes = _gen_boxes(n, device, seed=seed, idxs=idxs)
@@ -262,7 +269,9 @@ def _make_case_inputs():
     cases["j4_offset0_keep"] = (bo, so, z2, {"iou_threshold": 0.82, "offset": 0})
     cases["j4_offset1_suppress"] = (bo, so, z2, {"iou_threshold": 0.82, "offset": 1})
 
-    # J7 域外防御：负组号 + 组号 >= 2^24（kernel 域检查 [0, 2^24) 外走标量兜底）
+    # J7 组号域防御回归：负组号 + 组号 2^24/2^25（[② 去fp32] 后 kernel VECTOR 域门为
+    # int32 全域 [-2^31, 2^31)，本 case 全部域内 → 走 VECTOR int32 精确组比较；
+    # 语义期望不变，域外（|idx| ≥ 2^31）回退面由 j10 覆盖）
     n7 = 12
     boxes7 = torch.tensor([[0, 0, 10, 10]] * n7, dtype=torch.float32, device=device)
     scores7 = torch.tensor([0.99, 0.9, 0.8, 0.7, 0.6, 0.5,
@@ -273,6 +282,34 @@ def _make_case_inputs():
     idxs7 = torch.tensor([-1, -1, -1, 0, 0, 0, 1 << 25, 1 << 25, 1 << 25,
                           big, big, big], dtype=torch.int64, device=device)
     cases["j7_domain_out"] = (boxes7, scores7, idxs7, {"iou_threshold": 0.5, "offset": 0})
+
+    # J9 int32 域内边缘组号: {-2^31, -1, 0, 2^31-1} 各 4 框全重叠（组内 IoU=1 各留
+    #     最高分, 组间永不比较）。[② 去fp32] 后全部走 VECTOR int32 精确组比较（旧版
+    #     负值/≥2^24 即回退 SCALAR）→ 期望 [0,4,8,12]（各组首框即组内最高分）
+    n9 = 16
+    boxes9 = torch.tensor([[0, 0, 10, 10]] * n9, dtype=torch.float32, device=device)
+    scores9 = torch.tensor([0.97, 0.87, 0.77, 0.67,     # 组 -2^31
+                            0.96, 0.86, 0.76, 0.66,     # 组 -1
+                            0.95, 0.85, 0.75, 0.65,     # 组 0
+                            0.94, 0.84, 0.74, 0.64],    # 组 2^31-1
+                           dtype=torch.float32, device=device)
+    idxs9 = torch.tensor([-(1 << 31)] * 4 + [-1] * 4 + [0] * 4
+                         + [(1 << 31) - 1] * 4, dtype=torch.int64, device=device)
+    cases["j9_int32_edge"] = (boxes9, scores9, idxs9, {"iou_threshold": 0.5, "offset": 0})
+
+    # J10 int64 域外组号: {2^31, -(2^31+1)} 域外 + {0, 5} 域内混合, 各 3 框全重叠 →
+    #     kernel 域门失败回退 SCALAR（[① 两级] 后 supp 视图取 pool 别名 removedU_,
+    #     若 Init 条件视图缺失将直接出错, 回归价值高）→ 期望 [0,3,6,9]
+    n10 = 12
+    boxes10 = torch.tensor([[0, 0, 10, 10]] * n10, dtype=torch.float32, device=device)
+    scores10 = torch.tensor([0.99, 0.79, 0.59,     # 组 2^31（域外, ≥ IDX_I32_MAX）
+                             0.98, 0.78, 0.58,     # 组 -(2^31+1)（域外, < IDX_I32_MIN）
+                             0.97, 0.77, 0.57,     # 组 0（域内）
+                             0.96, 0.76, 0.56],    # 组 5（域内）
+                            dtype=torch.float32, device=device)
+    idxs10 = torch.tensor([(1 << 31)] * 3 + [-(1 << 31) - 1] * 3
+                          + [0] * 3 + [5] * 3, dtype=torch.int64, device=device)
+    cases["j10_int64_out"] = (boxes10, scores10, idxs10, {"iou_threshold": 0.5, "offset": 0})
 
     # J6 数值稳定：大坐标 1e4 + 退化框（x2 < x1 负宽度）+ 零面积
     n5 = 64
@@ -357,7 +394,11 @@ def check_nms_invariant(boxes, idxs, keep, iou_threshold, offset):
 #   j4: 框0=[0,0,9,9] 框1=[0,0,10,10]; offset=0 IoU=81/100=0.81<0.82 -> [0,1];
 #       offset=1 IoU=100/121≈0.8264>0.82 -> [0]
 #   j7_domain_out: 4 组（-1/0/2^25/2^24）各 3 框全重叠, 组内 IoU=1 各留最高分,
-#       组间永不比较 -> [0,3,6,9]
+#       组间永不比较 -> [0,3,6,9]（[② 去fp32] 后全部域内走 VECTOR int32, 期望不变）
+#   j9_int32_edge: 4 组（-2^31/-1/0/2^31-1）各 4 框全重叠, 各组首框即组内最高分
+#       （0.97/0.96/0.95/0.94）, 按 score 降序 -> [0,4,8,12]
+#   j10_int64_out: 4 组（2^31/-(2^31+1)/0/5）各 3 框全重叠, 域外组号触发域门回退
+#       SCALAR, 各组首框（0.99/0.98/0.97/0.96）按 score 降序 -> [0,3,6,9]
 SEMANTIC_EXPECTED = {
     "j2_cross_group_keep": [0, 2],
     "j2_same_group_overlap": [0],
@@ -366,6 +407,8 @@ SEMANTIC_EXPECTED = {
     "j4_offset0_keep": [0, 1],
     "j4_offset1_suppress": [0],
     "j7_domain_out": [0, 3, 6, 9],
+    "j9_int32_edge": [0, 4, 8, 12],
+    "j10_int64_out": [0, 3, 6, 9],
 }
 
 
@@ -389,7 +432,8 @@ def validate_golden():
     # -- 1. 随机画像档 + 边界档（契约 + NMS 不变量 + 全零检出 + 特例断言）--
     print("\n[1] 随机画像 + 边界档（契约断言 + NMS 不变量 + 全零检出）")
     for name in ("n9056_aligned16", "n9057_unaligned", "n9058_profile",
-                 "n8750_p0", "n10240_vector_max", "n10241_scalar_first",
+                 "n8750_p0", "n10240_stripe_aligned", "n10241_stripe_tail",
+                 "n20480_two_level",
                  "n0_empty", "n1_single", "n8_small",
                  "dense_groups_n100", "singleton_groups_n100",
                  "disjoint_same_group_n100", "j6_degenerate_large_coord"):
@@ -422,7 +466,7 @@ def validate_golden():
         print(f"  n9056 thr={thr}: M={m} ... PASS")
 
     # -- 3. 语义判据档（手推期望表 vs golden 现算交叉核对）--
-    print("\n[3] 语义判据（J2/J3/J4/J7, 手推期望 vs golden 现算）")
+    print("\n[3] 语义判据（J2/J3/J4/J7/J9/J10, 手推期望 vs golden 现算）")
     for name, expected in SEMANTIC_EXPECTED.items():
         boxes, scores, idxs, kw = cases[name]
         keep, num_out = batched_nms_golden(boxes, scores, idxs, **kw)
@@ -491,9 +535,10 @@ if _HAS_NPU:
             return keep_g, num_g, keep_n, num_n
 
         def test_01_align_profile_cases(self):
-            """N 对齐档 9056/9057/9058 + 8750 + J8 卡点 10240/10241。"""
+            """N 对齐档 9056/9057/9058 + 8750 + J8 条带卡点 10240/10241 + [两级] 20480。"""
             for name in ("n9056_aligned16", "n9057_unaligned", "n9058_profile",
-                         "n8750_p0", "n10240_vector_max", "n10241_scalar_first"):
+                         "n8750_p0", "n10240_stripe_aligned", "n10241_stripe_tail",
+                         "n20480_two_level"):
                 self._run_case(name)
 
         def test_02_boundary_cases(self):
@@ -512,20 +557,22 @@ if _HAS_NPU:
                 m_prev = m
 
         def test_04_semantic_j2_j3_j4(self):
-            """J2 同组抑制/跨组保留 + J3 严格大于 + J4 offset 语义（期望值手推）。"""
+            """J2 同组抑制/跨组保留 + J3 严格大于 + J4 offset 语义 + J9/J10 组号域
+            （期望值手推, SEMANTIC_EXPECTED 交叉核对）。"""
             for name in ("j2_cross_group_keep", "j2_same_group_overlap",
                          "j3_iou_eq_threshold", "j3_iou_gt_threshold",
-                         "j4_offset0_keep", "j4_offset1_suppress"):
+                         "j4_offset0_keep", "j4_offset1_suppress",
+                         "j9_int32_edge", "j10_int64_out"):
                 _, _, keep_n, _ = self._run_case(name, thr=None)
                 expected = SEMANTIC_EXPECTED[name]
                 assert keep_n.tolist() == expected, \
                     f"{name} NPU 输出 {keep_n.tolist()} != 手推期望 {expected}"
 
         def test_05_j7_domain_out(self):
-            """J7 idxs 域外（-1/2^25/2^24）混合分组。"""
+            """J7 混合组号（-1/2^25/2^24, [② 去fp32] 后域内走 VECTOR int32 精确比较）。"""
             _, _, keep_n, _ = self._run_case("j7_domain_out")
             assert keep_n.tolist() == SEMANTIC_EXPECTED["j7_domain_out"], \
-                f"域外分组手推期望 [0,3,6,9], NPU 实得 {keep_n.tolist()}"
+                f"混合组号手推期望 [0,3,6,9], NPU 实得 {keep_n.tolist()}"
 
         def test_06_batch_distribution(self):
             """多 batch idxs 分布: 密集单组/独立成组/同组全不重叠。"""
