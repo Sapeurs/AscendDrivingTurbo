@@ -38,8 +38,8 @@ class NpuRoIAlignRotatedFunction(Function):
         batch_size, num_channels, data_height, data_width = feature_map.size()
         num_rois = rois.size(0)
 
-        # 前向 kernel 对有效 roi 的 7×7 全量写回（tail 由 index 保护跳过），无需 zero 初始化
-        output = torch.empty(num_rois, ctx.pooled_height, ctx.pooled_width, num_channels,
+        # C 非 32B 对齐时 kernel 走 SetAtomicAdd 累加路径，output 必须预清零（torch.empty 会残留脏数据）
+        output = torch.zeros(num_rois, ctx.pooled_height, ctx.pooled_width, num_channels,
                              dtype=feature_map.dtype, device=feature_map.device)
 
         ad_driving._C.npu_roi_align_rotated_forward(
