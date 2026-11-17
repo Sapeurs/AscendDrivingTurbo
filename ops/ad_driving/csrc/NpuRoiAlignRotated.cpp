@@ -41,8 +41,9 @@ at::Tensor npu_roi_align_rotated_grad(const at::Tensor& input, const at::Tensor&
 
     c10::SmallVector<int64_t, SIZE> grad_input_size = {input.size(0), input.size(2), input.size(3), input.size(1)};
 
-    // SetAtomicAdd 散射累加要求 grad_input 预清零；kernel 侧 ClearBBox 仅 arch35 存在，
-    // 910b/910_93 kernel 无清零阶段，桥接层 at::zeros 是唯一清零来源（RoiAlignRotatedV2 同款）
+    // SetAtomicAdd 散射累加要求 grad_input 预清零；kernel 侧清零阶段已统一移除（A5 原
+    // ClearBBox+SyncAll 与此处双清零冗余且 SyncAll 为多核死锁面，910b/910_93 本就无清零阶段），
+    // 桥接层 at::zeros 是唯一清零来源（RoiAlignRotatedV2 同款）
     at::Tensor grad_input = at::zeros(grad_input_size, input.options());
 
     EXEC_NPU_CMD(aclnnNpuRoiAlignRotatedGrad, input, rois, grad_output, pooled_height, pooled_width, spatial_scale,

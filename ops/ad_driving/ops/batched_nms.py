@@ -32,9 +32,10 @@ class BatchedNmsFunction(Function):
         scores_sort = scores[order].contiguous()
         idxs_sort = idxs[order].long().contiguous()  # idxs 同步重排 + int64 适配
         keep, num_out = ad_driving._C.batched_nms(boxes_sort, scores_sort, idxs_sort, iou_threshold, offset)
-        # [T7-fix r1] F-9 契约对齐：返回 (keep_orig, num_out) 双元组（SPEC arity=2；
-        # test_batched_nms.py:111 双解包 + check_contract 要求 num_out (1,) int64 == M）
-        keep_orig = order[keep[:num_out.item()].long()].contiguous()
+        # [P1 恢复] 无同步提取：kernel 已把 keep[M..N) 填 -1（尾部契约已恢复），device 端掩码
+        # 切分取有效段，不再 .item() 强制同步（D2H 同步阻塞热路径，实测每次调用吃满 kernel 时延）。
+        # num_out 仍随元组返回（F-9 契约 arity=2 不变）。
+        keep_orig = order[keep[keep >= 0].long()].contiguous()
         if keep_orig.numel() > 1:  # [T8-O2] 保留集按 (score desc, 原始索引 asc) 还原输出契约
             # [T8-O3] 索引 < 2^24 恒精确（N ≤ 65536）→ fp32 快路径；score stable desc 保 tie 序
             f1 = torch.argsort(keep_orig.float())
@@ -51,7 +52,8 @@ class BatchedNmsFunction(Function):
 def batched_nms(boxes, scores, idxs, iou_threshold=0.5, offset=0):
     """跨批 NMS：boxes (N,4) fp32、scores (N,) fp32、idxs (N,) int64（批号）。
 
-    返回 (keep, num_out) 双元组：keep 为降序 score 的保留框原始索引（int64，
-    长度 M=num_out.item()）；num_out 为 (1,) int64。offset 为退化框几何补偿（默认 0）。
+    返回 (keep, num_out) 双元组：keep 为降序 score 的保留框原始索引（int64，长度 M）；
+    num_out 为 (1,) int64（device 标量，取值会触发同步，热路径勿 .item()）。
+    offset 为退化框几何补偿（默认 0）。
     """
     return BatchedNmsFunction.apply(boxes, scores, idxs, iou_threshold, offset)

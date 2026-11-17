@@ -55,13 +55,16 @@ public:
         }
 
         // SCALAR 兜底公共套（mode==1 主路径，或 VECTOR 域检查失败转兜底）
+        // [fix] tempBuf_ 移出公共段：原公共段 32B 与 VECTOR 段 512B 对同一 TBuf 重复
+        // InitBuffer（TPipe 重复登记，mode!=1 一旦重开即 UB 越界面），改为按 mode 各自分配
+        //（host SCALAR 固定预算 768B 按 temp=32B 计，两侧行为不变）。
         const int64_t suppBytes = (N_ + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES;
         pipe_->InitBuffer(suppBuf_, static_cast<uint32_t>(suppBytes));
         pipe_->InitBuffer(rowBuf_, 64);                          // 单行 4 fp32 = 16B
-        pipe_->InitBuffer(tempBuf_, static_cast<uint32_t>(MIN_BUF_BYTES)); // SCALAR 单点 idx64 8B 中转
         pipe_->InitBuffer(numOutBuf_, static_cast<uint32_t>(MIN_BUF_BYTES));
 
         if (mode_ == 1) {
+            pipe_->InitBuffer(tempBuf_, static_cast<uint32_t>(MIN_BUF_BYTES)); // SCALAR 单点 idx64 8B 中转（extIdx 32B 补齐读）
             pipe_->InitBuffer(keep64Buf_, 64); // [T7-fix r7] SCALAR 主模式：8B 中转段
             // [T8-H1] SCALAR UB 常驻缓存（host 预算门控，batched_nms.cpp T8-H1 同式）：
             // 消除 SCALAR 热路径每对 (i,j) 的 2×MTE2 微 DMA + 2×MTE2_S 同步对
@@ -552,6 +555,31 @@ private:
                     suppBUbf.SetValue(j, static_cast<uint8_t>(1));
                 }
             }
+        }
+        // [P1 契约恢复] keep[M..N) 填 -1：csrc keep 张量全长 N 且 at::zeros 预置 0，尾部残留 0
+        // 会被 `keep >= 0` 掩码误判为有效索引 0。恢复旧契约尾部语义后，Python 侧恢复无同步
+        // 掩码提取（order[keep[keep >= 0]]，不再 .item() 强制同步）。keep64Buf_ 64B = 8 × int64
+        // 作 -1 常量段整块 DMA 写出（块间内容不变无需逐块同步，尾块按剩余字节数收窄；
+        // 64B 落在实证可用面 8B~256B 内）。
+        const int64_t tail = n - keepCnt;
+        if (tail > 0) {
+            constexpr int64_t NEG_CHUNK = 8;
+            for (int64_t q = 0; q < NEG_CHUNK; q++) {
+                keep64Local.SetValue(q, static_cast<int64_t>(-1));
+            }
+            SetFlag<HardEvent::S_MTE3>(evSMte3_); // 标量写 -1 常量段毕 -> MTE3 可读
+            WaitFlag<HardEvent::S_MTE3>(evSMte3_);
+            int64_t off = 0;
+            for (; off + NEG_CHUNK <= tail; off += NEG_CHUNK) {
+                DataCopyPad(keepGm_[keepCnt + off], keep64Local,
+                    DataCopyExtParams{1, static_cast<uint32_t>(NEG_CHUNK * sizeof(int64_t)), 0, 0, 0});
+            }
+            if (off < tail) {
+                DataCopyPad(keepGm_[keepCnt + off], keep64Local,
+                    DataCopyExtParams{1, static_cast<uint32_t>((tail - off) * sizeof(int64_t)), 0, 0, 0});
+            }
+            SetFlag<HardEvent::MTE3_V>(evMte3V_); // 尾部填充落盘闭合对
+            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
         }
         // [T7-fix r4] round2 已删除：keep 在 round1 访问时直写（贪心不变量），仅剩 num_out。
         WriteNumOut(keepCnt);
