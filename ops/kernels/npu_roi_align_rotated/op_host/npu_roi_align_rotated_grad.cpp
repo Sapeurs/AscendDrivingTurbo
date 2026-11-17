@@ -89,6 +89,11 @@ static ge::graphStatus TilingFuncForNpuRoiAlignRotatedGrad(gert::TilingContext *
     uint32_t channelNum = inputShape.GetDim(CHANNEL_DIM);
     uint32_t width = inputShape.GetDim(WIDTH_DIM);
     uint32_t height = inputShape.GetDim(HEIGHT_DIM);
+    if (batchSize == 0 && boxSize > 0) {
+        // [fix] grad_input 为空（batchSize=0）而 rois 非空属非法输入：散射写无合法目标，
+        // 任何落笔均为越界写，直接拒绝而非放行到 device。
+        return ge::GRAPH_FAILED;
+    }
 
     bool aligned = *alignedAttr;
     bool clockwise = *clockwiseAttr;
@@ -100,9 +105,11 @@ static ge::graphStatus TilingFuncForNpuRoiAlignRotatedGrad(gert::TilingContext *
     uint32_t coreRoisNums;
     uint32_t coreRoisTail;
 #if __DRIVING_HOST_AICORE__ == 310
-    // A5(ascend950)：kernel 为整块读 + ClearBBox 清零方案，按 boxSize 对全部 AIV 核简单均分
+    // A5(ascend950)：kernel 为整块读方案，按 boxSize 均分任务。
+    // [fix] blockDim 按 boxSize 缩减（对齐 A2/A3 分支写法）：rois 数常远小于 AIV 核数，
+    // 全量核启动产生大量空核，且尾核 CopyIn 8 对齐补齐段越过 rois 尾部（MTE2 读越界面）。
     parallelMode = PARALLEL_MODE_ROI;
-    usedCoreNum = coreNum;
+    usedCoreNum = (boxSize == 0) ? 1 : ((boxSize < coreNum) ? boxSize : coreNum);
     context->SetBlockDim(usedCoreNum);
     coreRoisNums = boxSize / usedCoreNum;
     coreRoisTail = boxSize % usedCoreNum;

@@ -6,7 +6,9 @@
  * kernel 侧以 __CCE_AICORE__ == 310 区分 A5 代码（CANN 编译 ascend950 时自动定义），
  * host 侧对应宏为 __DRIVING_HOST_AICORE__ == 310（op_host/npu_roi_align_rotated_grad.cpp）。
  * 两套实现的任务切分协议不同，与 host tiling 分支一一配对：
- * A5：按 boxSize 对全部 AIV 核简单均分 + ClearBBox 清零 pass + fusedGradRead 整块读；
+ * A5：按 boxSize 均分任务（host 侧 blockDim 按 boxSize 缩减）+ fusedGradRead 整块读；
+ *     grad_input 清零统一由 wrapper at::zeros 兜底（kernel 内 ClearBBox+SyncAll 双清零方案
+ *     已删除：与 wrapper 重复清零，且 SyncAll 为 kernel 内唯一多核强同步死锁面）；
  * A2/A3：4 种 parallelMode 任务切分（ROI/POOLED_ROW/LARGE_ROI/POOLED_ROW_GROUP）。
  */
 #include "kernel_operator.h"
@@ -76,20 +78,10 @@ class KernelNpuRoiAlignRotatedGrad {
         GetLocalTensor();
         uint32_t computeBatchSize = constComputeBatchSize;
         uint32_t computeBatchNum = (coreRoisNums + constComputeBatchSize - 1) / constComputeBatchSize;
-        // pass1: 按 roi bbox(外扩1) 清零 grad_input，替代 wrapper 全量 at::zeros。
-        // 写零幂等，多核 bbox 重叠安全；C 非 8 倍数时跳过（wrapper 侧回退 at::zeros 全量清零）。
-        if (channelNum == alignChannelNum) {
-            for (uint32_t taskBatchIdx = 0; taskBatchIdx < computeBatchNum; taskBatchIdx++) {
-                uint32_t offset = startOffset + taskBatchIdx * constComputeBatchSize;
-                uint32_t cbs = (taskBatchIdx == computeBatchNum - 1) ?
-                    (coreRoisNums - taskBatchIdx * constComputeBatchSize) : constComputeBatchSize;
-                uint32_t alignN = (cbs + dataSize - 1) / dataSize * dataSize;
-                CopyIn(offset, alignN);
-                ClearBBox(cbs);
-            }
-            SyncAll();
-        }
-        // pass2: scatter 累积（原逻辑）
+        // [fix] 删除 pass1 ClearBBox 清零 + SyncAll：grad_input 清零由 wrapper at::zeros 统一兜底
+        // （A2/A3 kernel 本就无清零阶段，两平台清零来源单一化）；同时消除 kernel 内唯一多核
+        // 强同步点（SyncAll 死锁面）与双重清零。
+        // pass2: scatter 累积（SetAtomicAdd 要求 grad_input 预清零，由 wrapper 保证）
         for (uint32_t taskBatchIdx = 0; taskBatchIdx < computeBatchNum; taskBatchIdx++) {
             uint32_t offset = startOffset + taskBatchIdx * constComputeBatchSize;
             if (taskBatchIdx == computeBatchNum - 1) {
@@ -142,7 +134,6 @@ class KernelNpuRoiAlignRotatedGrad {
         if (fusedGradRead) {
             pipe.InitBuffer(gradRoiUb, pooledHeight * pooledWidth * alignChannelNum * sizeof(DTYPE_INPUT));
         }
-        pipe.InitBuffer(zeroUb, 8192 * sizeof(DTYPE_INPUT));
 
         pipe.InitBuffer(tmpChannelUb, alignChannelNum * sizeof(DTYPE_INPUT));
     }
@@ -185,8 +176,6 @@ class KernelNpuRoiAlignRotatedGrad {
         if (fusedGradRead) {
             gradRoiLocal = gradRoiUb.Get<DTYPE_INPUT>();
         }
-        zeroLocal = zeroUb.Get<DTYPE_INPUT>();
-        Duplicate(zeroLocal, (DTYPE_INPUT)0.0, 8192);
 
         tmpChannelLocal = tmpChannelUb.Get<DTYPE_INPUT>();
         Duplicate(tmpChannelLocal, (DTYPE_INPUT)0.0, alignChannelNum);
@@ -194,62 +183,51 @@ class KernelNpuRoiAlignRotatedGrad {
     }
 
   private:
-    __aicore__ inline void ClearBBox(uint32_t roisNum) {
-        PipeBarrier<PIPE_V>();
-        SetFlag<HardEvent::V_MTE3>(eventIdVToMte3);
-        WaitFlag<HardEvent::V_MTE3>(eventIdVToMte3);
-        for (uint32_t i = 0; i < roisNum; i++) {
-            int32_t bi = idxLocal.GetValue(i);
-            if (bi < 0) {
-                bi = 0;
-            }
-            if (bi >= static_cast<int32_t>(batchSize)) {
-                bi = static_cast<int32_t>(batchSize) - 1;
-            }
-            DTYPE_INPUT cy = yLocal.GetValue(i);
-            DTYPE_INPUT cx = xLocal.GetValue(i);
-            DTYPE_INPUT bh = hLocal.GetValue(i) * (DTYPE_INPUT)0.5 + (DTYPE_INPUT)1.0;
-            DTYPE_INPUT bw = wLocal.GetValue(i) * (DTYPE_INPUT)0.5 + (DTYPE_INPUT)1.0;
-            int32_t y0 = static_cast<int32_t>(cy - bh) - 1;
-            int32_t y1 = static_cast<int32_t>(cy + bh) + 1;
-            int32_t x0 = static_cast<int32_t>(cx - bw) - 1;
-            int32_t x1 = static_cast<int32_t>(cx + bw) + 1;
-            if (y0 < 0) {
-                y0 = 0;
-            }
-            if (y1 > static_cast<int32_t>(height) - 1) {
-                y1 = static_cast<int32_t>(height) - 1;
-            }
-            if (x0 < 0) {
-                x0 = 0;
-            }
-            if (x1 > static_cast<int32_t>(width) - 1) {
-                x1 = static_cast<int32_t>(width) - 1;
-            }
-            if (y0 > y1 || x0 > x1) {
-                continue;
-            }
-            uint32_t len = (x1 - x0 + 1) * channelNum;
-            for (int32_t yy2 = y0; yy2 <= y1; yy2++) {
-                uint64_t rowBase = (static_cast<uint64_t>(bi) * height + yy2) * width * channelNum +
-                    static_cast<uint64_t>(x0) * channelNum;
-                uint32_t off = 0;
-                while (off < len) {
-                    uint32_t blk = (len - off > 8192) ? 8192 : (len - off);
-                    DataCopy(gradInputGm[rowBase + off], zeroLocal, blk);
-                    off += blk;
-                }
-            }
+    // [fix] rois batch_idx 域外防御：散射写偏移由 batchIdx 计算地址，域外（<0 或 >= batchSize，
+    // 含 NaN/大值 cast 出的垃圾 int）会造成 GM 越界 AtomicAdd 写，踩坏同 stream 内存池中后续
+    // 算子的数据/workspace（表现为此后任意算子楔死，如 NonzeroV2 vector core timeout）。
+    // 钳到合法域，梯度累加至边界 batch（与原 ClearBBox pass 的钳制语义一致）。
+    // 前置：batchSize >= 1（host 侧已对 batchSize==0 && boxSize>0 的非法输入返回 GRAPH_FAILED）。
+    __aicore__ inline int32_t ClampBatchIdx(int32_t batchIdx) const {
+        if (batchIdx < 0) {
+            return 0;
         }
+        if (batchIdx >= static_cast<int32_t>(batchSize)) {
+            return static_cast<int32_t>(batchSize) - 1;
+        }
+        return batchIdx;
     }
 
     __aicore__ inline void CopyIn(uint64_t offset, uint32_t computeBatchSize) {
-        DataCopy(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0], computeBatchSize);
-        DataCopy(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1], computeBatchSize);
-        DataCopy(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2], computeBatchSize);
-        DataCopy(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3], computeBatchSize);
-        DataCopy(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4], computeBatchSize);
-        DataCopy(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5], computeBatchSize);
+        // [fix] 读数钳制：调用方传入的是 8 对齐补齐数（ceil8(cbs)），尾批可能越过 rois 列尾
+        // 造成 MTE2 读越界。钳到列内剩余元素数（offset < boxSize 恒成立，host 均分协议保证
+        // offset + cbs <= boxSize，故消费区 cbs 行完整覆盖）；钳后非 8 对齐时改走 DataCopyPad。
+        uint32_t remain = boxSize - static_cast<uint32_t>(offset);
+        if (computeBatchSize > remain) {
+            computeBatchSize = remain;
+        }
+        if (computeBatchSize % dataSize != 0) {
+            DataCopyPadExtParams<DTYPE_INPUT> padExt{false, 0, 0, static_cast<DTYPE_INPUT>(0)};
+            DataCopyPad(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+        } else {
+            DataCopy(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0], computeBatchSize);
+            DataCopy(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1], computeBatchSize);
+            DataCopy(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2], computeBatchSize);
+            DataCopy(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3], computeBatchSize);
+            DataCopy(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4], computeBatchSize);
+            DataCopy(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5], computeBatchSize);
+        }
 
         SetFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
         WaitFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
@@ -305,7 +283,7 @@ class KernelNpuRoiAlignRotatedGrad {
     __aicore__ inline void Compute(uint32_t taskIdx, uint64_t offset) {
         SetFlag<HardEvent::V_S>(0);
         WaitFlag<HardEvent::V_S>(0);
-        pIdx = idxLocal.GetValue(taskIdx);
+        pIdx = ClampBatchIdx(idxLocal.GetValue(taskIdx)); // [fix] batch_idx 域外钳制（散射写越界面）
         pX = xLocal.GetValue(taskIdx);
         pY = yLocal.GetValue(taskIdx);
         pCos = cosLocal.GetValue(taskIdx);
@@ -500,7 +478,6 @@ class KernelNpuRoiAlignRotatedGrad {
     TBuf<TPosition::VECCALC> tmpChannelUb;
     TBuf<TPosition::VECCALC> gradOutUb;
     TBuf<TPosition::VECCALC> gradRoiUb;
-    TBuf<TPosition::VECCALC> zeroUb;
 
     LocalTensor<int32_t> idxLocal;
     LocalTensor<DTYPE_INPUT> xLocal, yLocal, hLocal, wLocal, angleLocal;
@@ -518,7 +495,6 @@ class KernelNpuRoiAlignRotatedGrad {
     LocalTensor<DTYPE_INPUT> tmpChannelLocal;
     LocalTensor<DTYPE_INPUT> gradOutLocal;
     LocalTensor<DTYPE_INPUT> gradRoiLocal;
-    LocalTensor<DTYPE_INPUT> zeroLocal;
 
     uint32_t coreRoisNums;
     uint32_t coreRoisTail;
@@ -533,10 +509,10 @@ class KernelNpuRoiAlignRotatedGrad {
     bool clockwise;
     int32_t samplingRatio;
     float spatialScale;
+    bool fusedGradRead = false;
 
     uint32_t dataSize;
     uint32_t alignChannelNum;
-    bool fusedGradRead = false;
 
     uint32_t startOffset;
     uint64_t baseOffset, w1Offset, w2Offset, w3Offset, w4Offset;
@@ -791,13 +767,51 @@ class KernelNpuRoiAlignRotatedGrad {
     }
 
   private:
+    // [fix] rois batch_idx 域外防御（与 A5 类 ClampBatchIdx 同语义）：散射写偏移由 batchIdx
+    // 计算地址，域外（<0 或 >= batchSize，含 NaN/大值 cast 出的垃圾 int）会造成 GM 越界
+    // AtomicAdd 写。钳到合法域，梯度累加至边界 batch。前置：batchSize >= 1（host 侧已对
+    // batchSize==0 && boxSize>0 的非法输入返回 GRAPH_FAILED）。
+    __aicore__ inline int32_t ClampBatchIdx(int32_t batchIdx) const {
+        if (batchIdx < 0) {
+            return 0;
+        }
+        if (batchIdx >= static_cast<int32_t>(batchSize)) {
+            return static_cast<int32_t>(batchSize) - 1;
+        }
+        return batchIdx;
+    }
+
     __aicore__ inline void CopyIn(uint64_t offset, uint32_t computeBatchSize) {
-        DataCopy(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0], computeBatchSize);
-        DataCopy(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1], computeBatchSize);
-        DataCopy(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2], computeBatchSize);
-        DataCopy(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3], computeBatchSize);
-        DataCopy(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4], computeBatchSize);
-        DataCopy(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5], computeBatchSize);
+        // [fix] 读数钳制：调用方传入的是 8 对齐补齐数（ceil8(cbs)），尾批可能越过 rois 列尾
+        // 造成 MTE2 读越界。钳到列内剩余元素数（ROI/LARGE_ROI 模式 host 切分保证
+        // offset + cbs <= boxSize，消费区 cbs 行完整覆盖；POOLED_ROW 系模式不消费本函数）；
+        // 钳后非 8 对齐时改走 DataCopyPad。
+        uint32_t remain = boxSize - static_cast<uint32_t>(offset);
+        if (computeBatchSize > remain) {
+            computeBatchSize = remain;
+        }
+        if (computeBatchSize % dataSize != 0) {
+            DataCopyPadExtParams<DTYPE_INPUT> padExt{false, 0, 0, static_cast<DTYPE_INPUT>(0)};
+            DataCopyPad(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+            DataCopyPad(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5],
+                DataCopyExtParams{1, static_cast<uint32_t>(computeBatchSize * sizeof(DTYPE_INPUT)), 0, 0, 0}, padExt);
+        } else {
+            DataCopy(tmpLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 0], computeBatchSize);
+            DataCopy(xLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 1], computeBatchSize);
+            DataCopy(yLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 2], computeBatchSize);
+            DataCopy(wLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 3], computeBatchSize);
+            DataCopy(hLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 4], computeBatchSize);
+            DataCopy(angleLocal, roisGM[offset + static_cast<uint64_t>(boxSize) * 5], computeBatchSize);
+        }
 
         SetFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
         WaitFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
@@ -870,7 +884,7 @@ class KernelNpuRoiAlignRotatedGrad {
     }
 
     __aicore__ inline void LoadRoiScalar(uint32_t roiIdx) {
-        pIdx = static_cast<int32_t>(roisGM.GetValue(roiIdx + static_cast<uint64_t>(boxSize) * 0));
+        pIdx = ClampBatchIdx(static_cast<int32_t>(roisGM.GetValue(roiIdx + static_cast<uint64_t>(boxSize) * 0))); // [fix] batch_idx 域外钳制
         pX = roisGM.GetValue(roiIdx + static_cast<uint64_t>(boxSize) * 1) * (DTYPE_INPUT)spatialScale;
         pY = roisGM.GetValue(roiIdx + static_cast<uint64_t>(boxSize) * 2) * (DTYPE_INPUT)spatialScale;
         pBinSizeW = roisGM.GetValue(roiIdx + static_cast<uint64_t>(boxSize) * 3) * (DTYPE_INPUT)spatialScale;
@@ -1010,7 +1024,7 @@ class KernelNpuRoiAlignRotatedGrad {
     __aicore__ inline void Compute(uint32_t taskIdx, uint64_t offset) {
         SetFlag<HardEvent::V_S>(0);
         WaitFlag<HardEvent::V_S>(0);
-        pIdx = idxLocal.GetValue(taskIdx);
+        pIdx = ClampBatchIdx(idxLocal.GetValue(taskIdx)); // [fix] batch_idx 域外钳制（散射写越界面）
         pX = xLocal.GetValue(taskIdx);
         pY = yLocal.GetValue(taskIdx);
         pCos = cosLocal.GetValue(taskIdx);
@@ -1084,7 +1098,7 @@ class KernelNpuRoiAlignRotatedGrad {
     __aicore__ inline void ComputeLargeRP1Ratio2(uint32_t taskIdx, uint64_t offset) {
         SetFlag<HardEvent::V_S>(0);
         WaitFlag<HardEvent::V_S>(0);
-        pIdx = idxLocal.GetValue(taskIdx);
+        pIdx = ClampBatchIdx(idxLocal.GetValue(taskIdx)); // [fix] batch_idx 域外钳制（散射写越界面）
         pX = xLocal.GetValue(taskIdx);
         pY = yLocal.GetValue(taskIdx);
         pCos = cosLocal.GetValue(taskIdx);
@@ -1120,7 +1134,7 @@ class KernelNpuRoiAlignRotatedGrad {
     __aicore__ inline void ComputeLargeRRatio2(uint32_t taskIdx, uint64_t offset) {
         SetFlag<HardEvent::V_S>(0);
         WaitFlag<HardEvent::V_S>(0);
-        pIdx = idxLocal.GetValue(taskIdx);
+        pIdx = ClampBatchIdx(idxLocal.GetValue(taskIdx)); // [fix] batch_idx 域外钳制（散射写越界面）
         pX = xLocal.GetValue(taskIdx);
         pY = yLocal.GetValue(taskIdx);
         pCos = cosLocal.GetValue(taskIdx);
