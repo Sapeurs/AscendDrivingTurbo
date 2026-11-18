@@ -2,7 +2,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved.
 
-"""batched_nms golden 参考实现 + NPU 对拍测试（合并件，原 golden_batched_nms.py 并入）。
+"""batched_nms golden 参考实现 + NPU 对拍测试（合并件: golden_batched_nms.py /
+probe_u8_primitives.py / test_batched_nms_shapes.py 并入）。
 
 结构:
   1. batched_nms_golden: 纯 CPU 确定性参考实现（不导入被测算子 ad_driving 与
@@ -13,6 +14,8 @@
   5. TestBatchedNms: NPU 对拍 TestCase（仅 torch_npu 环境定义, 默认 run_tests）
   6. self_test: 判据故障注入反向核对（无 NPU 环境验证测试有效性）
   7. run_profile: 单 shape profiling + kernel 统计 + 纯算子时延（--profile, 需 NPU）
+  8. run_probe: u8 原语探测（--probe, offset=77 触发 kernel 探测模式, 需 NPU）
+  9. run_shapes: 现场逐 shape 性能对比 50 档（--shapes, profiling + bench, 需 NPU）
 
 golden 语义:
   - IoU(a,b) = w_ab*h_ab / (w_a*h_a + w_b*h_b - w_ab*h_ab)
@@ -30,7 +33,8 @@ golden 语义:
      期望值手推独立重算（SEMANTIC_EXPECTED, 与 golden 现算交叉核对）
   J5 全零/空输出检出: N>0 且 thr<1 → M>=1; N=0 → 空 keep + num_out=0
   J6 退化框 union<=0 → IoU 记 0（不抑制, 无 NaN/Inf）
-  J8 双路径卡点: N=10240（VECTOR 上界）/ N=10241（SCALAR 首档）
+  J8 卡点档: N=10240/10241（历史 VECTOR 上界/SCALAR 首档对; r8 起 VECTOR 上界
+     12000, 两档均走 VECTOR, 保留作对齐回归卡点）
   型 3 结构不变量（恒检）: keep 按 score 降序/无重复/值域 [0,N)/num_out==M/
      同组保留框两两 IoU<=thr
   型 2 tie 防御: 不主动生成 tie case（golden stable argsort 与 kernel 输入序
@@ -40,6 +44,7 @@ golden 语义:
 import argparse
 import csv
 import glob
+import json
 import os
 import time
 
@@ -192,6 +197,26 @@ def _gen_group_idxs(n, device, seed=0, min_rep=1, max_rep=6):
         torch.arange(len(reps), dtype=torch.int64),
         torch.tensor(reps, dtype=torch.int64))
     return idxs[:n].to(device=device)
+
+
+def _gen_grid_inputs(n):
+    """互不相交网格框（run_shapes 专用, M=N 恒成立, 确定性 seed=n）:
+    128 列网格 cell=8, 框半边长 <=2 且中心抖动 ±1.5 → 框必落在本 cell 内,
+    两两 IoU=0（无抑制）; idxs 每 512 行一组。"""
+    g = torch.Generator().manual_seed(n)
+    cols = 128
+    idx = torch.arange(n, dtype=torch.float32)
+    gx = idx % cols
+    gy = torch.div(idx, cols, rounding_mode="floor")
+    jx = (torch.rand(n, generator=g) * 2 - 1) * 1.5
+    jy = (torch.rand(n, generator=g) * 2 - 1) * 1.5
+    cx = gx * 8 + 4 + jx
+    cy = gy * 8 + 4 + jy
+    half = 1.0 + torch.rand(n, generator=g) * 1.0
+    boxes = torch.stack([cx - half, cy - half, cx + half, cy + half], dim=1).contiguous()
+    scores = torch.rand(n, generator=g)
+    idxs = torch.div(torch.arange(n), 512, rounding_mode="floor").long()
+    return boxes, scores, idxs
 
 
 def _make_case_inputs():
@@ -615,6 +640,7 @@ PROFILE_CASE = "n9058_profile"
 N_BOXES = 9058
 WAIT_STEPS, WARMUP_STEPS, ACTIVE_STEPS = 4, 2, 16   # profiling: wait + warmup + active
 BENCH_ITERS = 100                                    # 纯算子时延统计轮数
+BENCH_WARMUP = 10                                    # bench 前预热轮数（run_shapes 用）
 PROFILE_DIR = os.path.join(".", "profiling_batched_nms_ad_driving", f"{N_BOXES}_fp32")
 KERNEL_CSV = os.path.join(".", "kernel_stats_batched_nms_ad_driving.csv")
 PERF_CSV = os.path.join(".", "perf_batched_nms_ad_driving_fp32.csv")
@@ -623,6 +649,15 @@ PERF_CSV = os.path.join(".", "perf_batched_nms_ad_driving_fp32.csv")
 def _sorted_stats(per_name):
     return {k: per_name[k] for k in sorted(
         per_name, key=lambda n: -(per_name[n]["host_us"] + per_name[n]["device_us"]))}
+
+
+def _locate_prof_csv(prof_dir, fname):
+    """定位 profiling 产物 CSV: 优先 <prof_dir>/*/ASCEND_PROFILER_OUTPUT/<fname>,
+    无则目录内递归兜底; 多个匹配取字典序最新; 无匹配返回 None。"""
+    files = glob.glob(os.path.join(prof_dir, "*", "ASCEND_PROFILER_OUTPUT", fname))
+    if not files:
+        files = glob.glob(os.path.join(prof_dir, "**", fname), recursive=True)
+    return sorted(files)[-1] if files else None
 
 
 def kernel_stats(prof_dir):
@@ -639,13 +674,11 @@ def kernel_stats(prof_dir):
         ("operator_details.csv", "Device Self Duration(us)", "Host Total Duration(us)"),
     ]
     for fname, dev_col, host_col in specs:
-        files = glob.glob(os.path.join(prof_dir, "*", "ASCEND_PROFILER_OUTPUT", fname))
-        if not files:
-            files = glob.glob(os.path.join(prof_dir, "**", fname), recursive=True)
-        if not files:
+        csv_path = _locate_prof_csv(prof_dir, fname)
+        if csv_path is None:
             continue
         per_name = {}
-        with open(sorted(files)[-1]) as f:
+        with open(csv_path) as f:
             for row in csv.DictReader(f):
                 name = row.get("Name", "")
                 if not name:
@@ -767,6 +800,205 @@ def run_profile(device=0):
     print(f"[perf] summary saved to {PERF_CSV}")
 
 
+# ==========================================
+# u8 原语探测（--probe, 需 NPU; offset=77 魔数触发 kernel 探测模式）
+# ==========================================
+
+PROBE_N = 4096
+# 每探测槽位数（P12: 4+8 dump；P13: 4+16 dump；其余 4）
+PROBE_SLOTS = {"P12_cmp8_and1_dump": 12, "P13_cmp100_dump": 20}
+PROBE_NAMES = (
+    ["P0_ctrl_float_dup", "P1_ctrl_cmp_sel_f32@512"]
+    + [f"P2_u8cmp_gt@{c}" for c in (64, 256, 512, 1024, 2048, 4096)]
+    + [f"P3_u8cmp_eq@{c}" for c in (512, 4096)]
+    + [f"P4_u8and_inplace@{c}" for c in (512, 1024, 2048, 4096)]
+    + [f"P5_u8or_inplace@{c}" for c in (512, 1024, 2048, 4096)]
+    + [f"P6_u8_gm_roundtrip@{c}" for c in (256, 1024, 4096)]
+    + [f"P7_sel_u8mask_mte2_off@off{o}" for o in (0, 64, 256)]
+    + ["P8_ctrl_f32_max_off"]
+    + [f"P9_v1_chain_and@{c}" for c in (512, 1024)]
+    + ["P10_v1_store_path@1024"]
+    + [f"P11_u8_gm_rt@{c}" for c in (32, 128, 1152)]
+    + ["P12_cmp8_and1_dump", "P13_cmp100_dump"]
+)
+
+
+def run_probe(device=0):
+    """[u8-probe] 内嵌原语探测驱动: 逐原语定位 dav_3510 失效点。
+
+    offset=77 为探测魔数（正常 offset∈{0,1}）, 直调 ad_driving._C.batched_nms
+    绕过 Python 包装层; kernel 探测模式将结果按 4 值槽位（verdict/mismatch_idx/
+    got/expect, P12/P13 追加 dump 槽）写入 keep 输出, 此处逐槽解码打印。
+    """
+    torch.npu.set_device(device)
+    boxes = torch.zeros(PROBE_N, 4)
+    scores = torch.zeros(PROBE_N)
+    idxs = torch.zeros(PROBE_N, dtype=torch.long)
+    keep, num_out = ad_driving._C.batched_nms(boxes.npu(), scores.npu(), idxs.npu(), 0.5, 77)
+    torch.npu.synchronize()
+    vals = keep.cpu().tolist()
+
+    if vals[0] != 0xA5A5A5A5:
+        print(f"[FATAL] probe marker missing: keep[0]={vals[:4]!r} (kernel 未进入探测模式?)")
+        raise SystemExit(1)
+    print(f"probe marker OK, slots written={num_out.item()} (expect {1 + len(PROBE_NAMES) * 4})")
+    print(f"{'probe':<34} {'verdict':<6} {'mismatch_idx':<14} {'got':<12} {'expect':<12}")
+    n_fail = 0
+    base = 1  # 槽 0 为探测标记 0xA5A5A5A5
+    for name in PROBE_NAMES:
+        w = PROBE_SLOTS.get(name, 4)
+        v, midx, got, exp = vals[base], vals[base + 1], vals[base + 2], vals[base + 3]
+        ok = "PASS" if v == 1 else "FAIL"
+        if v != 1:
+            n_fail += 1
+        extra = ""
+        if name == "P12_cmp8_and1_dump":
+            extra = "bytes=" + str([hex(vals[base + 4 + k]) for k in range(8)])
+        elif name == "P13_cmp100_dump":
+            extra = "bytes=" + str([hex(vals[base + 4 + k]) for k in range(13)])
+        print(f"{name:<34} {ok:<6} {midx:<14} {got:<12} {exp:<12} {extra}")
+        base += w
+    print("----")
+    print(f"failures={n_fail} / {len(PROBE_NAMES)}")
+    if n_fail == 0:
+        print(">>> 全部原语通过：v1 精度问题不在这些 u8 原语本身，需扩大探测面（组合/时序/跨核）")
+    else:
+        print(">>> 失效原语已定位（见上表 FAIL 项）")
+
+
+# ==========================================
+# 现场逐 shape 性能对比（--shapes, 需 NPU; 产物 CSV 均可再生）
+# ==========================================
+
+# 50 个现场 shape（v2 现场 profiling 提取）: [N, 调用次数, kernel 平均时长 us]
+SHAPES = [[4708, 1, 91258.7], [4736, 1, 78812.7], [4754, 2, 86462.5], [4827, 1, 98419.1], [4845, 1, 98348.2], [4849, 1, 103504.0], [4873, 1, 110889.8], [4876, 2, 100300.2], [4877, 1, 93194.6], [4882, 1, 102287.1], [4887, 1, 105797.4], [4889, 1, 117875.6], [4891, 1, 97708.0], [4896, 1, 96214.6], [4907, 1, 106579.5], [4911, 1, 92327.3], [4916, 1, 99179.3], [4921, 1, 95732.8], [4922, 1, 99413.9], [4926, 1, 114772.8], [4927, 1, 116783.8], [4929, 1, 111485.1], [4931, 1, 107279.4], [4960, 1, 102274.6], [4992, 1, 99738.4], [4994, 1, 111394.9], [8000, 28, 280263.6], [8642, 1, 302835.4], [8666, 1, 276974.4], [8687, 1, 318717.5], [8826, 1, 336948.9], [8841, 1, 337104.0], [8872, 1, 321457.8], [8876, 1, 331015.0], [8888, 1, 356166.5], [8912, 1, 379621.6], [8914, 1, 335296.4], [8920, 1, 327513.6], [8929, 1, 405452.2], [8934, 1, 363780.3], [8951, 1, 351836.8], [8956, 1, 315285.7], [8967, 1, 359347.3], [8982, 1, 368625.7], [8986, 1, 378664.2], [8987, 1, 399224.5], [9002, 1, 394714.6], [9028, 1, 343203.9], [9094, 1, 378436.9], [9102, 1, 336301.6]]
+assert len(SHAPES) == 50
+
+# 外部 shape 清单覆盖: SHAPES_JSON=<json>（[[n, calls, mean_dur_us], ...]）,
+# SHAPES_TAG=<标签> 区分产物目录/文件名（如 v1 现场清单复跑）
+if os.environ.get("SHAPES_JSON"):
+    with open(os.environ["SHAPES_JSON"]) as _f:
+        SHAPES = [tuple(x) for x in json.load(_f)]
+SHAPES_TAG = os.environ.get("SHAPES_TAG", "v2")
+SHAPES_WAIT, SHAPES_WARMUP, SHAPES_ACTIVE = 2, 2, 8  # profiler: wait/warmup/active
+SHAPES_OUT_DIR = os.environ.get(
+    "SHAPES_OUT_DIR", os.path.join(os.getcwd(), "bn_shapes_out"))
+SHAPES_PROF_ROOT = os.path.join(SHAPES_OUT_DIR, f"profiling_{SHAPES_TAG}")
+SHAPES_RESULT_CSV = os.path.join(SHAPES_OUT_DIR, f"shape_perf_comparison_{SHAPES_TAG}.csv")
+# 3 个代表 shape（最小/中位/最大 N）额外做 CPU golden 位级对拍
+GOLDEN_SPOT = tuple(sorted({SHAPES[0][0], SHAPES[len(SHAPES) // 2][0], SHAPES[-1][0]}))
+
+
+def _nms_kernel_stats(prof_dir):
+    """提取 profiling 产物中 BatchedNms 的平均 Duration(us) 与 Block Num 集合。
+
+    无 kernel_details.csv 或无 BatchedNms 记录时返回 (None, None)。
+    """
+    csv_path = _locate_prof_csv(prof_dir, "kernel_details.csv")
+    if csv_path is None:
+        return None, None
+    durs, blocks = [], []
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            if "BatchedNms" not in row.get("Name", ""):
+                continue
+            try:
+                durs.append(float(row.get("Duration(us)") or 0))
+                blocks.append(row.get("Block Num", "?"))
+            except (TypeError, ValueError):
+                pass  # 跳过解析失败的杂行
+    if not durs:
+        return None, None
+    return sum(durs) / len(durs), sorted(set(blocks))
+
+
+def run_shapes(device=0):
+    """逐 shape 性能对比: v2 现场基线 vs 本版（50 档）。
+
+    输入 _gen_grid_inputs 互不相交网格框 → M=N（无抑制）, 与现场 v1/v2 共 158
+    次调用 keep ratio 全 1.0 的贪心模式逐位一致: 每行保留 → 每行一次全行扫描。
+    每 shape: num_out==N 校验 → warmup → bench → profiler 解析 BatchedNms 平均
+    时长与 Block Num; GOLDEN_SPOT 3 档额外 CPU golden 位级对拍。
+    输出: {SHAPES_OUT_DIR}/shape_perf_comparison_{SHAPES_TAG}.csv
+    """
+    torch.npu.set_device(device)
+    os.makedirs(SHAPES_PROF_ROOT, exist_ok=True)
+    results = []
+    t_all = time.perf_counter()
+    for si, (n, v2_calls, v2_dur_us) in enumerate(SHAPES):
+        boxes, scores, idxs = _gen_grid_inputs(n)
+        b, s, i = boxes.npu(), scores.npu(), idxs.npu()
+        keep, num_out = ad_driving.batched_nms(b, s, i, 0.5, 0)
+        torch.npu.synchronize()
+        m_ok = int(num_out.item()) == n
+        keep_c = keep.cpu()
+
+        golden_note = "skip"
+        if n in GOLDEN_SPOT:
+            kg, ng = batched_nms_golden(boxes, scores, idxs, 0.5, 0)
+            try:
+                check_bitwise(kg, ng, keep_c[:kg.numel()], num_out)
+                check_nms_invariant(boxes, idxs, keep_c[:kg.numel()], 0.5, 0)
+                golden_note = f"bitwise PASS (M={kg.numel()})"
+            except AssertionError as e:
+                golden_note = f"FAIL: {str(e)[:120]}"
+
+        for _ in range(BENCH_WARMUP):
+            ad_driving.batched_nms(b, s, i, 0.5, 0)
+        torch.npu.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(BENCH_ITERS):
+            ad_driving.batched_nms(b, s, i, 0.5, 0)
+        torch.npu.synchronize()
+        bench_ms = (time.perf_counter() - t0) / BENCH_ITERS * 1e3
+
+        prof_dir = os.path.join(SHAPES_PROF_ROOT, f"{n}_fp32")
+        with torch_npu.profiler.profile(
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                export_type=torch_npu.profiler.ExportType.Text,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1),
+            profile_memory=False, record_shapes=False,
+            schedule=torch_npu.profiler.schedule(
+                wait=SHAPES_WAIT,      # 跳过前几步
+                warmup=SHAPES_WARMUP,  # 预热（结果会被丢弃）
+                active=SHAPES_ACTIVE,  # 记录有效数据
+                repeat=1),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(prof_dir),
+        ) as prof:
+            for _ in range(SHAPES_WAIT + SHAPES_WARMUP + SHAPES_ACTIVE):
+                ad_driving.batched_nms(b, s, i, 0.5, 0)
+                torch.npu.synchronize()
+                prof.step()
+        kd, blocks = _nms_kernel_stats(prof_dir)
+
+        speedup = (v2_dur_us / kd) if kd else float("nan")
+        results.append({
+            "n": n, "v2_calls": v2_calls, "v2_dur_us": v2_dur_us,
+            "kernel_dur_us": round(kd, 1) if kd else "",
+            "block_num": "|".join(blocks) if blocks else "",
+            "bench_ms": round(bench_ms, 3),
+            "speedup_vs_v2": round(speedup, 1) if kd else "",
+            "num_out_eq_n": m_ok, "golden": golden_note,
+        })
+        print(f"[{si + 1:2d}/{len(SHAPES):2d}] N={n} v2={v2_dur_us:.0f}us "
+              f"ours={kd or -1:.1f}us speedup={speedup:.1f}x bench={bench_ms:.3f}ms "
+              f"{m_ok} {golden_note}", flush=True)
+        del b, s, i, keep, keep_c
+
+    with open(SHAPES_RESULT_CSV, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+        w.writeheader()
+        w.writerows(results)
+    tot_v2 = sum(r["v2_dur_us"] for r in results)
+    tot_ours = sum(float(r["kernel_dur_us"]) for r in results
+                   if r["kernel_dur_us"] != "")
+    print("==== SUMMARY ====")
+    print(f"shapes={len(results)}  v2_total={tot_v2 / 1e3:.1f}ms  "
+          f"ours_total={tot_ours / 1e3:.1f}ms  overall_speedup={tot_v2 / tot_ours:.1f}x  "
+          f"wall={time.perf_counter() - t_all:.0f}s")
+    print(f"csv: {SHAPES_RESULT_CSV}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="batched_nms golden + NPU 对拍测试"
@@ -775,15 +1007,28 @@ if __name__ == "__main__":
                         help="golden + 生成器 CPU 验证套件（无需 NPU）")
     parser.add_argument("--profile", action="store_true",
                         help="单 shape (N=9058, fp32) profiling + kernel 统计 + 纯算子时延（需 NPU）")
+    parser.add_argument("--probe", action="store_true",
+                        help="u8 原语探测（offset=77 触发 kernel 探测模式, 需 NPU）")
+    parser.add_argument("--shapes", action="store_true",
+                        help="现场逐 shape 性能对比 50 档（profiling + bench, 需 NPU）")
     parser.add_argument("--device", type=int, default=0, help="NPU 设备号")
     args = parser.parse_args()
+
+    def require_npu(mode):
+        if not _HAS_NPU:
+            raise SystemExit(f"{mode} 需要 torch_npu/NPU 环境（本机无 torch_npu）")
 
     if args.validate:
         validate_golden()
     elif args.profile:
-        if not _HAS_NPU:
-            raise SystemExit("--profile 需要 torch_npu/NPU 环境（本机无 torch_npu）")
+        require_npu("--profile")
         run_profile(args.device)
+    elif args.probe:
+        require_npu("--probe")
+        run_probe(args.device)
+    elif args.shapes:
+        require_npu("--shapes")
+        run_shapes(args.device)
     elif _HAS_NPU:
         run_tests()
     else:
