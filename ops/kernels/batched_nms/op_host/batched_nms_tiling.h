@@ -22,10 +22,10 @@ BEGIN_TILING_DATA_DEF(BatchedNmsTilingData)
     TILING_DATA_FIELD_DEF(float, offsetF)       // float(offset)，退化框几何补偿
     TILING_DATA_FIELD_DEF(uint32_t, mode)       // 1=SCALAR 兜底 / 2=VECTOR bitmask 两阶段
     TILING_DATA_FIELD_DEF(uint32_t, scalarCache)// SCALAR UB 常驻缓存档位（仅 mode==1 用）
-    TILING_DATA_FIELD_DEF(uint32_t, probeMode)  // [u8-probe] 1=原语探测模式（offset=77 触发）
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(BatchedNms, BatchedNmsTilingData)
 } // namespace optiling
 
 #endif // BATCHED_NMS_TILING_H
+
