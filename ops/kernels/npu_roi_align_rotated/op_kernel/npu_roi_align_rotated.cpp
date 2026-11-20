@@ -23,14 +23,6 @@
  *     Accumulate2Y: WaitFlag(MTE2_V) -> 累加 -> SetFlag(V_MTE2)
  *     事件经 TPipe::AllocEventID 分配（A5 QUE_MAX_EVENT=8，AIV 框架队列不占事件池）。
  *     inQueueInput 队列恢复 input_buffer_size*16，仅供非流水路径使用。
- * V5 数学优化（2026-11-18，与逐点语义严格/近似等价的精确项，A5 分支）：
- *   1) ROI/bin 级出界判退：采样点云外接矩形（half = (bin_size − step)/2，旋转后
- *      ext = |sin|·halfH + |cos|·halfW）与 [−1,W]×[−1,H] 完全不相交时整 ROI/整 bin 零贡献，
- *      直写零并跳过全部插值与 MTE2 搬运；充分条件保守判定 + 0.001 余量（grad kernel 同款）。
- *   2) sampling_ratio≠2 归一化：每 bin 256 宽向量 Div -> per-ROI 标量倒数 + Muls
- *      （grad 侧 pInvCount 同款；count 非 2 的幂时与除法差 ≤1ulp；ratio=2 的 0.25 路径不变）。
- *   3) Accumulate2Y 零权重项跳过：精确零加数不参与求和不改变舍入序，满 4 项时逐位一致。
- *   4) pw/ph 由每 bin 两次整除/取模改为整型递增计数（整型精确等价）。
  * 精度验证：10 shape CPU-golden 对拍（V4b 流水路径 FAIL，V4c 需复测）。
  * 本文件 A2/A3(ascend910b/ascend910_93) 与 A5(ascend950) 构建共用：
  * kernel 侧以 __CCE_AICORE__ == 310 区分 A5 代码（CANN 编译 ascend950 时自动定义），
@@ -38,6 +30,7 @@
  */
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
+#include "kernel_utils.h"
 #include "lib/matmul_intf.h"
 #include <cmath>
 
@@ -51,8 +44,6 @@ const int32_t rois_info_num = 6;
 constexpr int32_t MERGED_SPAN_LIMIT = 8;
 constexpr int32_t MERGED_GRID_W_LIMIT = 6;
 constexpr int32_t MERGED_ROWS_LIMIT = 4;
-// 出界判退保守余量：覆盖 bin 尺寸/中心浮点舍入（≈2ulp）造成的界外偏差（grad kernel 同款取值）
-constexpr float CULL_MARGIN = 0.001f;
 #endif
 
 class NpuRoiAlignRotated {
@@ -515,64 +506,33 @@ class NpuRoiAlignRotated {
             }
             const int32_t r0 = (p.yf[k] - p.y_start) * row_stride;
             const int32_t r1 = (p.yc[k] - p.y_start) * row_stride;
-            const float hy_k = p.hy[k];
-            const float ly_k = p.ly[k];
             for (int ix = 0; ix < p.grid_w_cnt; ix++) {
                 if (p.xf[ix] < 0) {
                     continue;
                 }
                 const int32_t o0 = (p.xf[ix] - p.min_f) * channels;
                 const int32_t o1 = (p.xc[ix] - p.min_f) * channels;
-                const float w00 = hy_k * p.hx[ix];
-                const float w01 = hy_k * p.lx[ix];
-                const float w10 = ly_k * p.hx[ix];
-                const float w11 = ly_k * p.lx[ix];
+                const float w1 = p.hy[k] * p.hx[ix];
+                const float w2 = p.hy[k] * p.lx[ix];
+                const float w3 = p.ly[k] * p.hx[ix];
+                const float w4 = p.ly[k] * p.lx[ix];
 
-                // V5-3 零权重项跳过：精确零加数不参与求和不改变舍入序（x+(−0)=x 且符号零差异
-                // 不会经 OutputValue 初值 +0 传播），满 4 项时与原实现逐位一致、Vop 数不变
-                int32_t stage = 0;
-                if (w00 != 0.0f) {
-                    Muls(ValueTensor, FeatureMap[r0 + o0], w00, channels);
-                    stage = 1;
-                }
-                if (w01 != 0.0f) {
-                    if (stage == 0) {
-                        Muls(ValueTensor, FeatureMap[r0 + o1], w01, channels);
-                    } else {
-                        Muls(TmpValueTensor, FeatureMap[r0 + o1], w01, channels);
-                        PipeBarrier<PIPE_V>();
-                        Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-                        PipeBarrier<PIPE_V>();
-                    }
-                    stage = 1;
-                }
-                if (w10 != 0.0f) {
-                    if (stage == 0) {
-                        Muls(ValueTensor, FeatureMap[r1 + o0], w10, channels);
-                    } else {
-                        Muls(TmpValueTensor, FeatureMap[r1 + o0], w10, channels);
-                        PipeBarrier<PIPE_V>();
-                        Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-                        PipeBarrier<PIPE_V>();
-                    }
-                    stage = 1;
-                }
-                if (w11 != 0.0f) {
-                    if (stage == 0) {
-                        Muls(ValueTensor, FeatureMap[r1 + o1], w11, channels);
-                    } else {
-                        Muls(TmpValueTensor, FeatureMap[r1 + o1], w11, channels);
-                        PipeBarrier<PIPE_V>();
-                        Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-                        PipeBarrier<PIPE_V>();
-                    }
-                    stage = 1;
-                }
-                if (stage != 0) {
-                    PipeBarrier<PIPE_V>();
-                    Add(OutputValue, OutputValue, ValueTensor, channels);
-                    PipeBarrier<PIPE_V>();
-                }
+                Muls(TmpValueTensor, FeatureMap[r0 + o0], w1, channels);
+                Muls(ValueTensor, FeatureMap[r0 + o1], w2, channels);
+                PipeBarrier<PIPE_V>();
+                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
+                PipeBarrier<PIPE_V>();
+                Muls(TmpValueTensor, FeatureMap[r1 + o0], w3, channels);
+                PipeBarrier<PIPE_V>();
+                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
+                PipeBarrier<PIPE_V>();
+                Muls(TmpValueTensor, FeatureMap[r1 + o1], w4, channels);
+                PipeBarrier<PIPE_V>();
+                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
+                PipeBarrier<PIPE_V>();
+
+                Add(OutputValue, OutputValue, ValueTensor, channels);
+                PipeBarrier<PIPE_V>();
             }
         }
         SetFlag<HardEvent::V_MTE2>(vEv[slot]);
@@ -621,52 +581,12 @@ class NpuRoiAlignRotated {
         float roi_start_w = RoiStartW.GetValue(roi_idx);
         float sin_theta = RoiSinTheta.GetValue(roi_idx);
         float cos_theta = RoiCosTheta.GetValue(roi_idx);
-#if __CCE_AICORE__ == 310
-        // 倒数折算：每 bin 一次 256 宽向量 Div -> per-ROI 标量倒数 + Muls（grad 侧 pInvCount 同款）
-        float inv_count = 1.0f;
-        if (sampling_ratio != 2) {
-            inv_count = 1.0f / CountTensor.GetValue(roi_idx);
-        }
-#else
         if (sampling_ratio != 2) {
             float count = CountTensor.GetValue(roi_idx);
             Duplicate(CountChannel, count, channels_aligned);
         }
-#endif
 
 #if __CCE_AICORE__ == 310
-        // ROI 级出界判退（V5-1）：ROI 全部采样点云的外接矩形与 [−1,W]×[−1,H] 完全不相交时，
-        // 每个采样点都命中逐点出界分支（贡献恒 0），整 ROI 直写零并跳过全部插值与 MTE2 搬运。
-        // half = (bin_size·pooled − step)/2 对采样点全局范围为实数域精确（count·step = bin），
-        // ext = |sin|·halfH + |cos|·halfW 为旋转包络，+CULL_MARGIN 覆盖浮点舍入 -> 保守充分条件。
-        const float abs_sin = sin_theta < 0 ? -sin_theta : sin_theta;
-        const float abs_cos = cos_theta < 0 ? -cos_theta : cos_theta;
-        const float roi_half_w = (bin_size_w * pooled_width - grid_w) * 0.5f + CULL_MARGIN;
-        const float roi_half_h = (bin_size_h * pooled_height - grid_h) * 0.5f + CULL_MARGIN;
-        const float roi_ext_x = abs_sin * roi_half_h + abs_cos * roi_half_w;
-        const float roi_ext_y = abs_cos * roi_half_h + abs_sin * roi_half_w;
-        if (roi_center_w + roi_ext_x < -1.0f || roi_center_w - roi_ext_x > (float)input_w ||
-            roi_center_h + roi_ext_y < -1.0f || roi_center_h - roi_ext_y > (float)input_h) {
-            for (int32_t bi = 0; bi < output_shape; bi++) {
-                Duplicate(OutputValue, (float)0., channels_aligned);
-                PipeBarrier<PIPE_V>();
-                if (channels != channels_aligned) {
-                    Mul(OutputValue, OutputValue, AtomicAddTensor, channels_aligned);
-                    PipeBarrier<PIPE_V>();
-                    OutputValueBuffer.EnQue<float>(OutputValue);
-                    PipeBarrier<PIPE_ALL>();
-                    SetAtomicAdd<float>();
-                    SingleRoiCopyOut(output_index + bi);
-                    SetAtomicNone();
-                } else {
-                    OutputValueBuffer.EnQue<float>(OutputValue);
-                    PipeBarrier<PIPE_ALL>();
-                    SingleRoiCopyOut(output_index + bi);
-                }
-            }
-            return;
-        }
-
         // A5：merged_path 命中且 grid_h==2 时走 2Y 软件流水（V4c），否则退回逐行/逐点路径
         bool merged_path =
             (sin_theta == 0.0f) && (channels == channels_aligned) && (roi_bin_grid_w <= MERGED_GRID_W_LIMIT);
@@ -711,7 +631,7 @@ class NpuRoiAlignRotated {
                 if (sampling_ratio == 2) {
                     Muls(OutputValue, OutputValue, static_cast<float>(0.25), channels);
                 } else {
-                    Muls(OutputValue, OutputValue, inv_count, channels);
+                    Div(OutputValue, OutputValue, CountChannel, channels);
                 }
                 PipeBarrier<PIPE_V>();
                 OutputValueBuffer.EnQue<float>(OutputValue);
@@ -720,69 +640,45 @@ class NpuRoiAlignRotated {
             }
         } else {
 #endif
-        int32_t pw = 0;
-        int32_t ph = 0;
         for (int32_t index = output_index; index < (output_index + pooled_height * pooled_width); index++) {
             Duplicate(OutputValue, (float)0., channels_aligned);
 
-            bool bin_culled = false;
+            int32_t pw = index / pooled_width;
+            int32_t ph = index / pooled_width / pooled_height;
+            pw = index - pw * pooled_width;
+            ph = (index / pooled_width) - ph * pooled_height;
+
 #if __CCE_AICORE__ == 310
-            // bin 级出界判退（V5-1）：bin 采样点外接矩形与 [−1,W]×[−1,H] 完全不相交时整 bin 零贡献，
-            // 跳过该 bin 全部采样点的插值与 MTE2（保守充分条件，与逐点出界语义严格等价）。
-            // merged 2Y 路径无需此判定：CalcBinParams2Y 的 empty/yok/xf<0 已是同等粒度。
+            if (merged_path) {
+                for (uint32_t iy = 0; iy < (uint32_t)roi_bin_grid_h; iy++) {
+                    MergedBinRowInterpolate(batch_idx, iy, ph, pw, roi_bin_grid_w, roi_start_h, roi_start_w,
+                        bin_size_h, bin_size_w, grid_h, grid_w, sin_theta, cos_theta, roi_center_h, roi_center_w,
+                        index);
+                }
+            } else
+#endif
             {
-                const float bin_half_w = (bin_size_w - grid_w) * 0.5f + CULL_MARGIN;
-                const float bin_half_h = (bin_size_h - grid_h) * 0.5f + CULL_MARGIN;
-                const float center_local_h = roi_start_h + ph * bin_size_h + bin_size_h * 0.5f;
-                const float center_local_w = roi_start_w + pw * bin_size_w + bin_size_w * 0.5f;
-                const float bin_cx = center_local_h * sin_theta + center_local_w * cos_theta + roi_center_w;
-                const float bin_cy = center_local_h * cos_theta - center_local_w * sin_theta + roi_center_h;
-                const float bin_ext_x = abs_sin * bin_half_h + abs_cos * bin_half_w;
-                const float bin_ext_y = abs_cos * bin_half_h + abs_sin * bin_half_w;
-                bin_culled = (bin_cx + bin_ext_x < -1.0f) || (bin_cx - bin_ext_x > (float)input_w) ||
-                    (bin_cy + bin_ext_y < -1.0f) || (bin_cy - bin_ext_y > (float)input_h);
-            }
-#endif
-            if (!bin_culled) {
-#if __CCE_AICORE__ == 310
-                if (merged_path) {
-                    for (uint32_t iy = 0; iy < (uint32_t)roi_bin_grid_h; iy++) {
-                        MergedBinRowInterpolate(batch_idx, iy, ph, pw, roi_bin_grid_w, roi_start_h, roi_start_w,
-                            bin_size_h, bin_size_w, grid_h, grid_w, sin_theta, cos_theta, roi_center_h, roi_center_w,
-                            index);
-                    }
-                } else
-#endif
-                {
-                    for (uint32_t iy = 0; iy < roi_bin_grid_h; iy++) {
-                        const float yy = roi_start_h + ph * bin_size_h + (iy + .5f) * grid_h;
-                        for (int ix = 0; ix < roi_bin_grid_w; ix++) {
-                            const float xx = roi_start_w + pw * bin_size_w + (ix + .5f) * grid_w;
+                for (uint32_t iy = 0; iy < roi_bin_grid_h; iy++) {
+                    const float yy = roi_start_h + ph * bin_size_h + (iy + .5f) * grid_h;
+                    for (int ix = 0; ix < roi_bin_grid_w; ix++) {
+                        const float xx = roi_start_w + pw * bin_size_w + (ix + .5f) * grid_w;
 
-                            float y = yy * cos_theta - xx * sin_theta + roi_center_h;
-                            float x = yy * sin_theta + xx * cos_theta + roi_center_w;
+                        float y = yy * cos_theta - xx * sin_theta + roi_center_h;
+                        float x = yy * sin_theta + xx * cos_theta + roi_center_w;
 
-                            bilinear_interpolate(batch_idx, x, y, index);
+                        bilinear_interpolate(batch_idx, x, y, index);
 
-                            Add(OutputValue, OutputValue, ValueTensor, channels);
-                            PipeBarrier<PIPE_V>();
-                        }
+                        Add(OutputValue, OutputValue, ValueTensor, channels);
+                        PipeBarrier<PIPE_V>();
                     }
                 }
             }
 
             if (sampling_ratio == 2) {
                 Muls(OutputValue, OutputValue, static_cast<float>(0.25), channels);
-            }
-#if __CCE_AICORE__ == 310
-            else {
-                Muls(OutputValue, OutputValue, inv_count, channels);
-            }
-#else
-            else {
+            } else {
                 Div(OutputValue, OutputValue, CountChannel, channels);
             }
-#endif
             PipeBarrier<PIPE_V>();
 
             if (channels != channels_aligned) {
@@ -799,10 +695,6 @@ class NpuRoiAlignRotated {
                 OutputValueBuffer.EnQue<float>(OutputValue);
                 PipeBarrier<PIPE_ALL>();
                 SingleRoiCopyOut(index);
-            }
-            if (++pw == pooled_width) {
-                pw = 0;
-                ph++;
             }
         }
 #if __CCE_AICORE__ == 310
@@ -925,7 +817,10 @@ class NpuRoiAlignRotated {
 #endif
 
     __aicore__ inline void bilinear_interpolate(int32_t batch_idx, float x, float y, int32_t index) {
-        if (y < (float)-1.0 or y > input_h or x < (float)-1.0 or x > input_w) {
+        // [fix] NaN 安全出界检查（与 grad kernel 同源缺陷，注释见 grad A5 类）：
+        // NaN 参与比较恒 false，原写法对 NaN 坐标不拦截，(int)NaN=0 会把
+        // (0,0) 附近特征值当作采样结果累入输出。
+        if (!(y >= (float)-1.0 && y <= (float)input_h && x >= (float)-1.0 && x <= (float)input_w)) {
             Duplicate(ValueTensor, (float)0., channels_aligned);
             PipeBarrier<PIPE_V>();
         } else {
@@ -1163,168 +1058,9 @@ class NpuRoiAlignRotated {
     uint64_t ub_total_size, blockIndex;
 };
 
-#if __CCE_AICORE__ == 310
-// [三阶段优化-SIMT] thread-per-roi：每线程独立完成其 roi 全部 bin 的插值与写出，
-// 直接 GM 读（4 角点，SIMT DCache 对相邻 bin 的角点复用友好）+ 标量 FMA + GM 写。
-// 寄存器预算：512 线程 → 64 reg/线程（SIMT 线程数-寄存器表），不溢出。
-// SIMT 依赖 Simt 命名空间的设备端 sin/cos（当前 host math 不可用于 __aicore__），
-// 精确名称核验后置 ROI_SIMT_ENABLED=1（同时 host 侧置 1 保持一致）
-#ifndef ROI_SIMT_ENABLED
-#define ROI_SIMT_ENABLED 0
-#endif
-#if ROI_SIMT_ENABLED
-constexpr uint32_t SIMT_THREAD_NUM = 512;
-constexpr int32_t SIMT_GRID = 2;
-
-__simt_vf__ inline void SimtForwardVF(__gm__ float *inGm, __gm__ float *roiGm, __gm__ float *outGm,
-    uint32_t totalRois, uint32_t cN, uint32_t hN, uint32_t wN, uint32_t phN, uint32_t pwN,
-    float scale, int32_t isAligned, int32_t isClockwise)
-{
-    uint32_t roi = threadIdx.x;
-    for (; roi < totalRois; roi += SIMT_THREAD_NUM) {
-        uint32_t tr = totalRois;
-        int32_t bi = static_cast<int32_t>(roiGm[roi]);
-        float cx = roiGm[tr + roi] * scale;
-        float cy = roiGm[tr * 2 + roi] * scale;
-        float rw = roiGm[tr * 3 + roi] * scale;
-        float rh = roiGm[tr * 4 + roi] * scale;
-        float theta = roiGm[tr * 5 + roi] * (isClockwise ? -1.0f : 1.0f);
-        if (isAligned) {
-            cx -= 0.5f;
-            cy -= 0.5f;
-        } else {
-            rw = rw > 1.0f ? rw : 1.0f;
-            rh = rh > 1.0f ? rh : 1.0f;
-        }
-        float sinT = sinf(theta);
-        float cosT = cosf(theta);
-        float startH = -0.5f * rh;
-        float startW = -0.5f * rw;
-        float binH = rh / phN;
-        float binW = rw / pwN;
-        uint32_t pre = cN * (static_cast<uint32_t>(bi) * hN * wN);
-        uint32_t outBase = roi * phN * pwN * cN;
-        float invCount = 1.0f / (SIMT_GRID * SIMT_GRID);
-        float yy, xF, yF;
-        float w[4], bx[4], by[4];
-        for (uint32_t bin = 0; bin < phN * pwN; bin++) {
-            uint32_t pRow = bin / pwN;
-            uint32_t pCol = bin - pRow * pwN;
-            // 4 采样点：有效性 + 下界 clamp（上界收敛在索引计算处统一处理）
-            int32_t ns = 0;
-            for (int32_t iy = 0; iy < SIMT_GRID; iy++) {
-                yy = startH + pRow * binH + (iy + 0.5f) * binH / SIMT_GRID;
-                for (int32_t ix = 0; ix < SIMT_GRID; ix++) {
-                    xF = startW + pCol * binW + (ix + 0.5f) * binW / SIMT_GRID;
-                    yF = yy * cosT - xF * sinT + cy;
-                    xF = yy * sinT + xF * cosT + cx;
-                    w[ns] = 0.0f;
-                    by[ns] = -2.0f;
-                    bx[ns] = -2.0f;
-                    if (yF >= -1.0f && yF <= hN && xF >= -1.0f && xF <= wN) {
-                        w[ns] = 1.0f;
-                        by[ns] = yF <= 0.0f ? 0.0f : yF;
-                        bx[ns] = xF <= 0.0f ? 0.0f : xF;
-                    }
-                    ns++;
-                }
-            }
-            // 4 采样点的行/列索引与权重（与 golden bilinear 逐点语义一致）
-            uint32_t idx[4][4];
-            float wgt[4][4];
-            ns = 0;
-            for (int32_t iy = 0; iy < SIMT_GRID; iy++) {
-                for (int32_t ix = 0; ix < SIMT_GRID; ix++) {
-                    float wv[4];
-                    uint32_t ylI = static_cast<uint32_t>(by[ns]);
-                    uint32_t xlI = static_cast<uint32_t>(bx[ns]);
-                    float ly = by[ns] - ylI;
-                    float lx = bx[ns] - xlI;
-                    uint32_t yhI = ylI + 1 < hN ? ylI + 1 : hN - 1;
-                    uint32_t xhI = xlI + 1 < wN ? xlI + 1 : wN - 1;
-                    if (ylI >= hN - 1) ylI = hN - 1;
-                    if (xlI >= wN - 1) xlI = wN - 1;
-                    ly = by[ns] >= hN - 1 ? 0.0f : ly;
-                    lx = bx[ns] >= wN - 1 ? 0.0f : lx;
-                    float hy = 1.0f - ly;
-                    float hx = 1.0f - lx;
-                    wv[0] = hy * hx;
-                    wv[1] = hy * lx;
-                    wv[2] = ly * hx;
-                    wv[3] = ly * lx;
-                    idx[ns][0] = (ylI * wN + xlI) * cN;
-                    idx[ns][1] = (ylI * wN + xhI) * cN;
-                    idx[ns][2] = (yhI * wN + xlI) * cN;
-                    idx[ns][3] = (yhI * wN + xhI) * cN;
-                    for (int32_t k = 0; k < 4; k++) {
-                        wgt[ns][k] = w[ns] * wv[k];
-                    }
-                    ns++;
-                }
-            }
-            __gm__ float *p0 = inGm + pre + idx[0][0];
-            __gm__ float *p1 = inGm + pre + idx[0][1];
-            __gm__ float *p2 = inGm + pre + idx[0][2];
-            __gm__ float *p3 = inGm + pre + idx[0][3];
-            __gm__ float *p4 = inGm + pre + idx[1][0];
-            __gm__ float *p5 = inGm + pre + idx[1][1];
-            __gm__ float *p6 = inGm + pre + idx[1][2];
-            __gm__ float *p7 = inGm + pre + idx[1][3];
-            __gm__ float *p8 = inGm + pre + idx[2][0];
-            __gm__ float *p9 = inGm + pre + idx[2][1];
-            __gm__ float *pa = inGm + pre + idx[2][2];
-            __gm__ float *pb = inGm + pre + idx[2][3];
-            __gm__ float *pc = inGm + pre + idx[3][0];
-            __gm__ float *pd = inGm + pre + idx[3][1];
-            __gm__ float *pe = inGm + pre + idx[3][2];
-            __gm__ float *pf = inGm + pre + idx[3][3];
-            __gm__ float *o = outGm + outBase + bin * cN;
-            for (uint32_t c = 0; c < cN; c++) {
-                float acc = wgt[0][0] * p0[c] + wgt[0][1] * p1[c] + wgt[0][2] * p2[c] +
-                    wgt[0][3] * p3[c] + wgt[1][0] * p4[c] + wgt[1][1] * p5[c] +
-                    wgt[1][2] * p6[c] + wgt[1][3] * p7[c] + wgt[2][0] * p8[c] +
-                    wgt[2][1] * p9[c] + wgt[2][2] * pa[c] + wgt[2][3] * pb[c] +
-                    wgt[3][0] * pc[c] + wgt[3][1] * pd[c] + wgt[3][2] * pe[c] +
-                    wgt[3][3] * pf[c];
-                o[c] = acc * invCount;
-                // 地址增量推进（BP 策略四：偏移递增替代重复乘加）
-                p0++; p1++; p2++; p3++; p4++; p5++; p6++; p7++;
-                p8++; p9++; pa++; pb++; pc++; pd++; pe++; pf++;
-            }
-        }
-    }
-}
-
-__aicore__ inline void SimtRoiAlignRotatedForward(
-    GM_ADDR input, GM_ADDR rois, GM_ADDR output, const NpuRoiAlignRotatedTilingData *tiling_data) {
-    __gm__ float *inGm = reinterpret_cast<__gm__ float *>(input);
-    __gm__ float *roiGm = reinterpret_cast<__gm__ float *>(rois);
-    __gm__ float *outGm = reinterpret_cast<__gm__ float *>(output);
-    asc_vf_call<SimtForwardVF>(cce::dim3(SIMT_THREAD_NUM), inGm, roiGm, outGm,
-        tiling_data->rois_num_aligned - tiling_data->tail_num, tiling_data->channels,
-        tiling_data->input_h, tiling_data->input_w,
-        static_cast<uint32_t>(tiling_data->pooled_height),
-        static_cast<uint32_t>(tiling_data->pooled_width), tiling_data->spatial_scale,
-        static_cast<int32_t>(tiling_data->aligned), static_cast<int32_t>(tiling_data->clockwise));
-}
-#endif
-
-#endif // ROI_SIMT_ENABLED
-
 extern "C" __global__ __aicore__ void npu_roi_align_rotated(
     GM_ADDR input, GM_ADDR rois, GM_ADDR output, GM_ADDR workspace, GM_ADDR tiling) {
     GET_TILING_DATA(tiling_data, tiling);
-#if __CCE_AICORE__ == 310
-    // [三阶段优化-SIMT] TILING_KEY 2：SIMT 路径（sampling_ratio==2，thread-per-roi，
-    // 512 线程/核 × 64 AIV，每线程串行完成其 roi 全部 49 bin 的插值与写出）。
-    // 无 UB 中转、无线程间同步；标量坐标计算被线程级并行摊薄（_scalar 瓶颈的结构性解法_）。
-#if ROI_SIMT_ENABLED
-    if (TILING_KEY_IS(2)) {
-        SimtRoiAlignRotatedForward(input, rois, output, &tiling_data);
-        return;
-    }
-#endif
-#endif
     NpuRoiAlignRotated op;
     op.Init(input, rois, output, &tiling_data);
     if (TILING_KEY_IS(1)) {
