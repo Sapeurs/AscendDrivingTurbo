@@ -42,3 +42,4 @@ from .attention_step2_with_rel_pos_value_v2 import attention_step2_with_rel_pos_
 from .furthestsampling import FurthestSampling, furthestsampling  # noqa: F401
 from .max_pool2d import npu_max_pool2d, npu_lmax, npu_lmin, npu_local_max_min  # noqa: F401
 from .npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated  # noqa: F401
+from .batched_nms import batched_nms, BatchedNmsModel  # noqa: F401

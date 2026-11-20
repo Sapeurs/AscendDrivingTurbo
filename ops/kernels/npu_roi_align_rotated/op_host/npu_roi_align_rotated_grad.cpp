@@ -105,11 +105,15 @@ static ge::graphStatus TilingFuncForNpuRoiAlignRotatedGrad(gert::TilingContext *
     uint32_t coreRoisNums;
     uint32_t coreRoisTail;
 #if __DRIVING_HOST_AICORE__ == 310
-    // A5(ascend950)：kernel 为整块读方案，按 boxSize 均分任务。
-    // [fix] blockDim 按 boxSize 缩减（对齐 A2/A3 分支写法）：rois 数常远小于 AIV 核数，
-    // 全量核启动产生大量空核，且尾核 CopyIn 8 对齐补齐段越过 rois 尾部（MTE2 读越界面）。
+    // A5(ascend950)：kernel 为 SIMT 空间块认领方案（grad_input 按 (b,h) 行块全局唯一
+    // 认领，写路径零原子，清零统一由桥接层 at::zeros 承担）。kernel 不依赖 roi 分片，
+    // 核数按 rois 规模自适应：极小 rois 档（1/2）实测 64 核全启动的调度/启动固定开销
+    // 主导 kernel Duration（~620μs vs 现场 9.7μs），每 roi 保 2 核并行度足够；
+    // 大 rois 满核。回退路径（ROI_GRAD_SIMT_ENABLED=0，MTE3 roi 分片）仅负载粒度变化，
+    // 正确性不受核数影响。
     parallelMode = PARALLEL_MODE_ROI;
-    usedCoreNum = (boxSize == 0) ? 1 : ((boxSize < coreNum) ? boxSize : coreNum);
+    const uint32_t coreNumByRois = boxSize * 2U;
+    usedCoreNum = coreNumByRois < coreNum ? (coreNumByRois > 0U ? coreNumByRois : 1U) : coreNum;
     context->SetBlockDim(usedCoreNum);
     coreRoisNums = boxSize / usedCoreNum;
     coreRoisTail = boxSize % usedCoreNum;

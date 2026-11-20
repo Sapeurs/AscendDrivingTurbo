@@ -75,6 +75,10 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
         // packed-bitmask 版：removed/maskRow 为 N_padBm 字节；W 回 1024。
         const uint64_t nPadBm = ((n + 7) / 8 + 31) / 32 * 32;
         const uint64_t suppBytesMax = ((n + 31) / 32) * 32;
+        // [A5-opt r9] 块级 y-range：yRangeBuf 256B + yMergeBuf 上界（blockDim 上界 × 槽宽上界，
+        // 槽宽上界 = 16 块 × 8B 上取整 32B = 128B；kernel 实际 = blockDim × ceil(nColBlocks*8/32)*32）
+        const uint64_t yMergeMax = std::min<uint64_t>(coreNum, (n + 63) / 64) * 128;
+        const uint64_t segOfUBytes = ((65 + n) * 2 + 31) / 32 * 32; // [A5-opt r13b] segU 全量（uint16×(65+n) 32B 上取整，与 kernel segAllB_ 一致）
         const uint64_t vecNeed = 6 * W_BLOCK * 4 * 2                 // iBufs + jBufs
                                  + 3 * W_BLOCK * 4                   // bcast + zero + off
                                  + 7 * W_BLOCK * 4                   // work
@@ -84,6 +88,8 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
                                  + suppBytesMax                      // suppBuf（u8）
                                  + 4096                              // flagBuf
                                  + 4096                              // keepStageBuf（r5: keep 批量暂存 512×8B）
+                                 + segOfUBytes                       // segOf 全量（[A5-opt r13]）
+                                 + 256 + yMergeMax                   // yRange + yMerge（[A5-opt r9]）
                                  + 2048 + 1024 + 512 + 6 * 64 * 4 + 64 + 32 + 64; // row/temp/numOut/keep64/so
         if (vecNeed <= ubTotal) {
             mode = 2;
@@ -117,8 +123,6 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     tiling.set_mode(mode);
     tiling.set_nChunks(nChunks);
     tiling.set_tailRows(tailRows);
-    // [u8-probe] offset=77 魔数触发原语探测模式（正常 offset∈{0,1} 恒为 0，UT 不受影响）
-    tiling.set_probeMode((offsetPtr != nullptr && *offsetPtr == 77) ? 1u : 0u);
 
     // SCALAR 兜底 UB 常驻缓存档位（仅 mode==1 时 kernel 消费）
     uint64_t ubTotal = 0;
@@ -142,13 +146,22 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     CHECK_NULLPTR(currentWorkspace);
     // [A5-opt r7] 用户区 = [SoA 6*N_sa*4] + [packed-bitmask 掩码矩阵 N*nPadBm] + [per-core 域门
-    // flags]（VECTOR 路径）；nPadBm = ceil(ceil(n/8)/32)*32（与 kernel Init 严格同式）。
+    // flags]
+    //（VECTOR 路径）；nPadBm = ceil(ceil(n/8)/32)*32（与 kernel Init 严格同式）。
+    // [A5-opt r9] 尾段追加 per-core per-block y-range 区：基址 = flag 区 256B 取整后（32B 对齐），
+    // 尺寸 = blockDim × 槽宽（槽宽 = ceil(nColBlocks*2*4/32)*32，与 kernel yCoreStride_ 严格同式）。
     // SCALAR 路径零 workspace 依赖，仅留最小段。
     const uint64_t nPadBmU = ((n + 7) / 8 + 31) / 32 * 32;
     const uint64_t flagBytes = ((static_cast<uint64_t>(blockDim) * 32 + 255) / 256) * 256;
+    const uint64_t yCoreStrideW =
+        ((static_cast<uint64_t>(nColBlocks) * 2 * 4) + 31) / 32 * 32;
     const uint64_t userBytes =
         (mode == 2) ? (6 * static_cast<uint64_t>(N_sa) * 4 +
-                       n * nPadBmU + flagBytes)
+                       n * nPadBmU + flagBytes +
+                       static_cast<uint64_t>(blockDim) * yCoreStrideW +
+                       static_cast<uint64_t>(blockDim) * 32 + // [A5-fix r10] per-core 坐标 max 槽区
+                       264 + // [A5-opt r13] 段表头区（segOn/segStart 槽位偏移，与 kernel segGm_ 基址一致）
+                       ((65 + n) * 2 + 31) / 32 * 32) // [A5-opt r13b] segU 全量（32B 上取整，MTE pad 兜底）
                     : 1024;
     currentWorkspace[0] = static_cast<size_t>(sysWorkspaceSize) + userBytes;
 
@@ -200,6 +213,16 @@ class BatchedNms : public OpDef {
         this->Input("idxs")
             .ParamType(REQUIRED)
             .DataType({ge::DT_INT64})
+            .Format({ge::FORMAT_ND})
+            .AutoContiguous()
+            .UnknownShapeFormat({ge::FORMAT_ND});
+        // [A5-opt r9-fit] 第 4 输入 score_order（int32, (N,)）：与 r13 csrc 的 4 输入 aclnn
+        // 契约对齐（EXEC_NPU_CMD 按位置传参：输入→attr→输出，缺位即 keepOut 槽错位 →
+        // EZ1001 keepOut != nullptr）。本实现 kernel 不消费（VECTOR 两阶段按 (idx asc,
+        // score desc) 输入序自算掩码；csrc N>MAX 分支亦传占位张量），仅占位对齐参数表。
+        this->Input("score_order")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT32})
             .Format({ge::FORMAT_ND})
             .AutoContiguous()
             .UnknownShapeFormat({ge::FORMAT_ND});
