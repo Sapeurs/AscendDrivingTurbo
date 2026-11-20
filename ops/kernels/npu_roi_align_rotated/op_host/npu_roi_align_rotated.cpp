@@ -163,21 +163,8 @@ static ge::graphStatus TilingForNpuRoiAlignRotated(gert::TilingContext *context)
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
 
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-    // [三阶段优化-SIMT] A5 且 sampling_ratio==2 时走 SIMT 路径（TILING_KEY 2）：
-    // thread-per-roi，全部 AIV 核参与，每核 512 线程；tiling 内分核字段不再使用
-#define ROI_SIMT_HOST_ENABLED 0
-#if __DRIVING_HOST_AICORE__ == 310 && ROI_SIMT_HOST_ENABLED
-    if (sampling_ratio == 2) {
-        context->SetBlockDim(platform_info.GetCoreNumAiv());
-        context->SetTilingKey(2);
-    } else {
-        context->SetBlockDim(BLOCK_DIM);
-        context->SetTilingKey(TILING_KEY);
-    }
-#else
     context->SetBlockDim(BLOCK_DIM);
     context->SetTilingKey(TILING_KEY);
-#endif
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     if (currentWorkspace == nullptr) {
         return ge::GRAPH_FAILED;

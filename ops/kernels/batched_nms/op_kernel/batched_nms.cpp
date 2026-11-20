@@ -4,7 +4,7 @@
 
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
-#include "adv_api/index/arithprogression.h"
+#include "kernel_utils.h"
 
 using namespace AscendC;
 
@@ -19,34 +19,8 @@ class KernelBatchedNms {
 public:
     __aicore__ inline KernelBatchedNms(TPipe *pipe) : pipe_(pipe) {}
 
-    // [A5-fix r10c] 单框 4 坐标平移：4 元素向量 Add（-O0 标量 FADD 有截断，向量链 IEEE；
-    // s 为 32B 偏移独立视图——向量指令要求 32B 对齐，in-place Add（dst=src0）合法。
-    __aicore__ inline void ShiftBox4(float &x1, float &y1, float &x2, float &y2, float shift) {
-        LocalTensor<float> t = scVecBuf_.Get<float>();
-        LocalTensor<float> s = scVecBuf_.Get<float>()[8];
-        t.SetValue(0, x1);
-        t.SetValue(1, y1);
-        t.SetValue(2, x2);
-        t.SetValue(3, y2);
-        s.SetValue(0, shift);
-        s.SetValue(1, shift);
-        s.SetValue(2, shift);
-        s.SetValue(3, shift);
-        SetFlag<HardEvent::S_V>(evSV_);
-        WaitFlag<HardEvent::S_V>(evSV_);
-        Add(t, t, s, 4);
-        SetFlag<HardEvent::V_S>(evVS_);
-        WaitFlag<HardEvent::V_S>(evVS_);
-        x1 = t.GetValue(0);
-        y1 = t.GetValue(1);
-        x2 = t.GetValue(2);
-        y2 = t.GetValue(3);
-    }
-
-    // [A5-opt r9-fit] scoreOrder 第 4 输入占位（csrc 4 输入契约对齐），本实现不消费。
-    __aicore__ inline void Init(GM_ADDR boxes, GM_ADDR scores, GM_ADDR idxs, GM_ADDR scoreOrder,
-                                GM_ADDR keep, GM_ADDR numOut, GM_ADDR workspace,
-                                const BatchedNmsTilingData *tiling)
+    __aicore__ inline void Init(GM_ADDR boxes, GM_ADDR scores, GM_ADDR idxs, GM_ADDR keep,
+                                GM_ADDR numOut, GM_ADDR workspace, const BatchedNmsTilingData *tiling)
     {
         N_ = tiling->N;
         N_pad_ = tiling->N_pad;
@@ -61,6 +35,8 @@ public:
         offsetF_ = tiling->offsetF;
         mode_ = tiling->mode;
         scalarCache_ = tiling->scalarCache;
+        probeMode_ = tiling->probeMode;
+        wsProbe_ = (__gm__ uint8_t *)workspace;
 
         boxesGm_.SetGlobalBuffer((__gm__ float *)boxes, static_cast<size_t>(N_) * 4);
         scoresGm_ = (__gm__ float *)scores; // 主流程不读 scores：输入已按 (idx asc, score desc) 排序
@@ -72,15 +48,8 @@ public:
         //  [0, 6*N_sa*4)                            SoA: x1,y1,x2,y2,area,codeF（每列 N_sa 个 fp32）
         //  [6*N_sa*4, +N*N_padBm)                   packed-bitmask 掩码矩阵（N 行 × N_padBm 字节/行；
         //                                            N_padBm = ceil(ceil(N/8)/32)*32，块存储 32B 对齐）
-        //  [.., ..+blockDim*32)                     per-core 域门 flags（每核 32B 槽位；byte0=域门
-        //                                            / byte16=零掩码判定 [A5-opt r8]）
-        //  [.., +blockDim*yCoreStride)             per-core per-block y-range（[A5-opt r9]，float×2/块，
-        //                                            槽宽 yCoreStride = ceil(nColBlocks*8/32)*32 32B 对齐）
+        //  [.., ..+blockDim*32)                     per-core 域门 flags（每核 32B 槽位）
         N_padBm_ = ((N_ + 7) / 8 + 31) / 32 * 32;
-        // [A5-opt r9] 块级 y-range：per-core 槽位宽（nColBlocks*2 float 上取整 32B）
-        yCoreStride_ = ((nColBlocks_ * 2 * 4) + 31) / 32 * 32;
-        // y 剪枝暂禁用：mmcv 平移后组间 y-range 被巨大 shift 撑爆，需按"块内同组"重构。
-        ySkipOn_ = false;
         __gm__ uint8_t *ws = (__gm__ uint8_t *)workspace;
         soaGm_.SetGlobalBuffer((__gm__ float *)(ws + 0), static_cast<size_t>(6) * N_sa_);
         maskGm_.SetGlobalBuffer((__gm__ uint8_t *)(ws + 6 * N_sa_ * 4),
@@ -88,30 +57,6 @@ public:
         flagGm_.SetGlobalBuffer((__gm__ uint8_t *)(ws + 6 * N_sa_ * 4 +
                                                    static_cast<size_t>(N_) * N_padBm_),
                                 static_cast<size_t>(blockDim_) * 32 + 1);
-        // [A5-opt r9] y-range 区基址 = flag 区 256B 取整后（32B 对齐）
-        const int64_t flagOff = ((blockDim_ * 32) + 255) / 256 * 256;
-        yRangeGm_.SetGlobalBuffer((__gm__ float *)(ws + 6 * N_sa_ * 4 +
-                                                   static_cast<size_t>(N_) * N_padBm_ + flagOff),
-                                  static_cast<size_t>(blockDim_) * (yCoreStride_ / 4));
-        // [A5-fix r10] per-core 坐标 max 槽区（mmcv 平移量的数据依赖，各核累计后合并）。
-        maxGm_.SetGlobalBuffer((__gm__ float *)(ws + 6 * N_sa_ * 4 +
-                                                static_cast<size_t>(N_) * N_padBm_ + flagOff +
-                                                static_cast<size_t>(blockDim_) * yCoreStride_),
-                               static_cast<size_t>(blockDim_) * 8);
-        // [A5-opt r13] 段表区：segStart[65]int32（260B，段数≤64）+ segOf[N]int8 上取整 32B。
-        // 批聚集布局 idx 升序 → 同组行连续成段；行 i 评估列块 cb 时若其段不在块覆盖的段范围
-        // → 整块对行 i 跨组 → 位全零（与 EQ 门控等价）→ 块级跳过。段数>64 时禁用（segOn=0）。
-        segAllB_ = static_cast<uint32_t>(((65 + N_) * 2 + 31) / 32 * 32); // [A5-opt r13b] 32B 上取整
-        segGm_.SetGlobalBuffer((__gm__ uint8_t *)(ws + 6 * N_sa_ * 4 +
-                                                  static_cast<size_t>(N_) * N_padBm_ + flagOff +
-                                                  static_cast<size_t>(blockDim_) * yCoreStride_ +
-                                                  static_cast<size_t>(blockDim_) * 32),
-                               segAllB_);
-        segOfGm16_.SetGlobalBuffer((__gm__ uint16_t *)(ws + 6 * N_sa_ * 4 +
-                                                       static_cast<size_t>(N_) * N_padBm_ + flagOff +
-                                                       static_cast<size_t>(blockDim_) * yCoreStride_ +
-                                                       static_cast<size_t>(blockDim_) * 32 + 264),
-                                  segAllB_ / 2);
 
         evMte2S_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_S>());
         evMte2V_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
@@ -123,7 +68,19 @@ public:
         evM3a_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
         evM3b_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
         evMte2V2_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>()); // [A5-opt r8] 预取奇缓冲
-        evSV_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::S_V>()); // [A5-fix r10c] ShiftBox4 S→V
+
+        // [u8-probe] 探测模式：仅分配探测缓冲，Process 中 core0 执行 RunProbe
+        if (probeMode_) {
+            pipe_->InitBuffer(pfaBuf_, 4096 * 4);
+            pipe_->InitBuffer(pfbBuf_, 4096 * 4);
+            pipe_->InitBuffer(pfcBuf_, 4096 * 4);
+            pipe_->InitBuffer(puaBuf_, 4096);
+            pipe_->InitBuffer(pubBuf_, 4096);
+            pipe_->InitBuffer(pucBuf_, 4096);
+            pipe_->InitBuffer(presBuf_, 4096);
+            pipe_->InitBuffer(numOutBuf_, static_cast<uint32_t>(MIN_BUF_BYTES));
+            return;
+        }
 
         if (N_ == 0) {
             pipe_->InitBuffer(numOutBuf_, static_cast<uint32_t>(MIN_BUF_BYTES));
@@ -132,7 +89,6 @@ public:
 
         const int64_t suppBytes = (N_ + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES;
         pipe_->InitBuffer(suppBuf_, static_cast<uint32_t>(suppBytes));
-        pipe_->InitBuffer(scVecBuf_, 64); // [A5-fix r10c] ShiftBox4 向量临时
         pipe_->InitBuffer(rowBuf_, 64);
         pipe_->InitBuffer(tempBuf_, 256);
         pipe_->InitBuffer(numOutBuf_, static_cast<uint32_t>(MIN_BUF_BYTES));
@@ -140,9 +96,11 @@ public:
 
         if (mode_ == 2) {
             const uint32_t wb = static_cast<uint32_t>(W_ * sizeof(float));
-            // [A5-opt r7] 掩码矩阵 packed-bitmask 存储：Compare 的 u8 输出 = 每 8 元素压
-            // 1 字节 LSB-first，And/Or<u8> 与打包语义等价（链自洽）。行宽 N_padBm =
-            // ceil(ceil(N/8)/32)*32，W=1024，贪心 u8 Or 累加 + 位提取判定。
+            // [A5-opt r7] 掩码矩阵改 packed-bitmask 存储（u8-probe 实锤：Compare 的 u8 输出
+            // = 每 8 元素压 1 字节 LSB-first 位掩码，And/Or<u8> 按字节 bitwise 与打包语义等价，
+            // Compare→And 链自洽）。掩码行宽 N_padBm = ceil(ceil(N/8)/32)*32 字节——存储量为
+            // v1 byte-mask 的 1/8、r6 float 的 1/32。W 回 1024，And/Or 计数改为 wb/8 字节。
+            // 贪心：u8 Or 累加（bitmask 域）+ 位提取判定。全部原语经 P2/P4/P5 探测实证。
             pipe_->InitBuffer(soaBuildAos_, CHUNK * 16);
             pipe_->InitBuffer(soaBuildIdx_, CHUNK * 8);
             pipe_->InitBuffer(colWr_, 6 * CHUNK * 4);
@@ -157,15 +115,9 @@ public:
             pipe_->InitBuffer(removedBuf_, static_cast<uint32_t>(N_padBm_));
             // 行载缓冲下限 256B：V 路径尾部 -1 填充复用本缓冲（NEG_CHUNK=32×8B）
             pipe_->InitBuffer(maskRowBuf_, static_cast<uint32_t>(N_padBm_) < 256 ? 256 : static_cast<uint32_t>(N_padBm_));
+            pipe_->InitBuffer(keepStageBuf_, 4096); // [A5-fix r5] keep 批量暂存（512×8B 整块落盘）
             pipe_->InitBuffer(accBuf_, MASK_BATCH * (W_ / 8));   // [A5-opt r8] 零掩码累加器
             pipe_->InitBuffer(prefetchBuf_, static_cast<uint32_t>(N_padBm_)); // [A5-opt r8] 预取缓冲
-            // [A5-opt r9] 块级 y-range：per-core 累计/落盘缓冲 + 合并读缓冲（对齐安全：标量判定，
-            // 无新 u8 原语；清零复用已实证的 Compare-LT 自零）
-            pipe_->InitBuffer(yRangeBuf_, 256);
-            pipe_->InitBuffer(yMergeBuf_, static_cast<uint32_t>(blockDim_ * yCoreStride_));
-            pipe_->InitBuffer(segOfBuf_, segAllB_); // [A5-opt r13b] segU 全量（32B 上取整，MTE pad 兜底）
-            // keepStageBuf_：keep 批量暂存（512×8B）；未分配时 Get 返回无效 UB → 271 崩。
-            pipe_->InitBuffer(keepStageBuf_, 4096);
             pipe_->InitBuffer(flagBuf_, 4096); // 域门 flags（blockDim*32B 槽位，支持最多 128 核）
             zeroAll_ = zeroBuf_.Get<float>();
             offAll_ = offBuf_.Get<float>();
@@ -188,6 +140,13 @@ public:
 
     __aicore__ inline void Process()
     {
+        // [u8-probe] 探测模式：单核执行，结果写 keep/num_out
+        if (probeMode_) {
+            if (GetBlockIdx() == 0) {
+                RunProbe();
+            }
+            return;
+        }
         if (N_ == 0) {
             WriteNumOut(0);
             return;
@@ -199,6 +158,356 @@ public:
         ScalarProcess();
     }
 
+    // [u8-probe] 原语定位探测：offset=77 触发，core0 执行，结果写 keep GM。
+    // 每个探测 4 槽：verdict(1=pass)/首个不一致下标/实得值/期望值。
+    // 位型经 GM 往返构建（S_MTE3/MTE3_V/MTE2_V/MTE2_S 均为本 kernel 已实证方向）。
+    __aicore__ inline void RunProbe()
+    {
+        LocalTensor<float> fa = pfaBuf_.Get<float>();
+        LocalTensor<float> fb = pfbBuf_.Get<float>();
+        LocalTensor<float> fc = pfcBuf_.Get<float>();
+        LocalTensor<uint8_t> ua = puaBuf_.Get<uint8_t>();
+        LocalTensor<uint8_t> ub = pubBuf_.Get<uint8_t>();
+        LocalTensor<uint8_t> uc = pucBuf_.Get<uint8_t>();
+        LocalTensor<int64_t> res = presBuf_.Get<int64_t>();
+        GlobalTensor<uint8_t> wsGm;
+        wsGm.SetGlobalBuffer(wsProbe_, 1 << 22);
+        GlobalTensor<float> wsGf;
+        wsGf.SetGlobalBuffer((__gm__ float *)wsProbe_, 1 << 20);
+
+        int64_t slot = 0;
+        res.SetValue(slot++, (int64_t)0xA5A5A5A5LL);
+
+        // 位型：fa[i]=(i%8)*0.25（GT 期望 i%8∈{4..7}）；ua[i]=(i%3==0)；ub[i]=(i%5==0)
+        for (int64_t i = 0; i < 4096; i++) {
+            fa.SetValue(i, (i % 8) * 0.25f);
+            ua.SetValue(i, (i % 3 == 0) ? 1 : 0);
+            ub.SetValue(i, (i % 5 == 0) ? 1 : 0);
+        }
+        SetFlag<HardEvent::S_MTE3>(evSMte3_);
+        WaitFlag<HardEvent::S_MTE3>(evSMte3_);
+        DataCopyPad(wsGm[0], ua, DataCopyExtParams{1, 4096, 0, 0, 0});
+        DataCopyPad(wsGm[8192], ub, DataCopyExtParams{1, 4096, 0, 0, 0});
+        DataCopyPad(wsGf[4096], fa, DataCopyExtParams{1, 16384, 0, 0, 0});
+        SetFlag<HardEvent::MTE3_V>(evMte3V_);
+        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+        DataCopyPad(ua, wsGm[0], DataCopyExtParams{1, 4096, 0, 0, 0},
+                    DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        DataCopyPad(ub, wsGm[8192], DataCopyExtParams{1, 4096, 0, 0, 0},
+                    DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        DataCopyPad(fa, wsGf[4096], DataCopyExtParams{1, 16384, 0, 0, 0},
+                    DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+        SetFlag<HardEvent::MTE2_V>(evMte2V_);
+        WaitFlag<HardEvent::MTE2_V>(evMte2V_);
+        SetFlag<HardEvent::MTE2_S>(evMte2S_);
+        WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+        Duplicate(fb, 0.75f, 4096);   // GT 常量
+        Duplicate(fc, 1.0f, 4096);    // EQ 常量（暂存，后面 Select 会覆盖 fc，用到时重建）
+
+        // P0 ctrl: float Duplicate -> 标量读回
+        {
+            Duplicate(fa, 1.5f, 512);
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            int64_t bad = -1;
+            for (int64_t i = 0; i < 512 && bad < 0; i++) {
+                if (fa.GetValue(i) != 1.5f) bad = i;
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, 0); res.SetValue(slot++, 0);
+        }
+        // 位型复现（P0 覆盖了 fa）——重新 GM 往返一次
+        for (int64_t i = 0; i < 4096; i++) {
+            fa.SetValue(i, (i % 8) * 0.25f);
+        }
+        SetFlag<HardEvent::S_MTE3>(evSMte3_);
+        WaitFlag<HardEvent::S_MTE3>(evSMte3_);
+        DataCopyPad(wsGf[4096], fa, DataCopyExtParams{1, 16384, 0, 0, 0});
+        SetFlag<HardEvent::MTE3_V>(evMte3V_);
+        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+        DataCopyPad(fa, wsGf[4096], DataCopyExtParams{1, 16384, 0, 0, 0},
+                    DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+        SetFlag<HardEvent::MTE2_V>(evMte2V_);
+        WaitFlag<HardEvent::MTE2_V>(evMte2V_);
+        SetFlag<HardEvent::MTE2_S>(evMte2S_);
+        WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+        Duplicate(fb, 0.75f, 4096);
+        Duplicate(fc, 1.0f, 4096);
+
+        // P1 ctrl: float Compare + Select（r6 链核心）@512
+        {
+            const int64_t cnt = 512;
+            Compare(uc, fa, fb, CMPMODE::GT, cnt);
+            Select<float, uint8_t>(fc, uc, fa, fb, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt);
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            int64_t bad = -1, got = 0, exp = 0;
+            for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                const float g = fc.GetValue(i);
+                const float e = (fa.GetValue(i) > 0.75f) ? fa.GetValue(i) : 0.75f;
+                if (g != e) { bad = i; got = *(int64_t *)&g; exp = *(int64_t *)&e; }
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+        }
+        // P2: u8 Compare GT @ {64,256,512,1024,2048,4096}
+        {
+            const int64_t cnts[6] = {64, 256, 512, 1024, 2048, 4096};
+            for (int64_t pi = 0; pi < 6; pi++) {
+                const int64_t cnt = cnts[pi];
+                Compare(uc, fa, fb, CMPMODE::GT, cnt);
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = uc.GetValue(i);
+                    const uint8_t e = (fa.GetValue(i) > 0.75f) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P3: u8 Compare EQ @ {512, 4096}（fa 值域 (i%8)*0.25，==1.0 当 i%8==4）
+        {
+            const int64_t cnts[2] = {512, 4096};
+            for (int64_t pi = 0; pi < 2; pi++) {
+                const int64_t cnt = cnts[pi];
+                Compare(uc, fa, fc, CMPMODE::EQ, cnt);
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = uc.GetValue(i);
+                    const uint8_t e = (fa.GetValue(i) == 1.0f) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P4: And<u8> 原地 @ {512,1024,2048,4096}（ua &= ub，期望 i%15==0；每次后重载 ua）
+        {
+            const int64_t cnts[4] = {512, 1024, 2048, 4096};
+            for (int64_t pi = 0; pi < 4; pi++) {
+                const int64_t cnt = cnts[pi];
+                And<uint8_t>(ua, ua, ub, static_cast<int32_t>(cnt));
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = ua.GetValue(i);
+                    const uint8_t e = ((i % 3 == 0) && (i % 5 == 0)) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+                DataCopyPad(ua, wsGm[0], DataCopyExtParams{1, 4096, 0, 0, 0},
+                            DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(evMte2S_);
+                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+            }
+        }
+        // P5: Or<u8> 原地 @ {512,1024,2048,4096}（ub |= ua，期望 i%3==0||i%5==0；每次后重载 ub）
+        {
+            const int64_t cnts[4] = {512, 1024, 2048, 4096};
+            for (int64_t pi = 0; pi < 4; pi++) {
+                const int64_t cnt = cnts[pi];
+                Or<uint8_t>(ub, ub, ua, static_cast<int32_t>(cnt));
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = ub.GetValue(i);
+                    const uint8_t e = ((i % 3 == 0) || (i % 5 == 0)) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+                DataCopyPad(ub, wsGm[8192], DataCopyExtParams{1, 4096, 0, 0, 0},
+                            DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(evMte2S_);
+                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+            }
+        }
+        // P6: u8 UB->GM->UB 往返 @ {256,1024,4096}（v1 storeBytes 取整式）
+        {
+            const int64_t cnts[3] = {256, 1024, 4096};
+            for (int64_t pi = 0; pi < 3; pi++) {
+                const int64_t cnt = cnts[pi];
+                const uint32_t sb = static_cast<uint32_t>((cnt + 255) / 256 * 256);
+                DataCopyPad(wsGm[32768], ua, DataCopyExtParams{1, sb, 0, 0, 0});
+                SetFlag<HardEvent::MTE3_V>(evMte3V_);
+                WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+                DataCopyPad(uc, wsGm[32768], DataCopyExtParams{1, sb, 0, 0, 0},
+                            DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(evMte2S_);
+                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = uc.GetValue(i);
+                    const uint8_t e = (i % 3 == 0) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P7: Select<float,u8> 掩码=MTE2 载入+偏移视图 @ cnt=64, off={0,64,256}
+        {
+            const int64_t offs[3] = {0, 64, 256};
+            const int64_t cnt = 64;
+            for (int64_t pi = 0; pi < 3; pi++) {
+                const int64_t off = offs[pi];
+                Select<float, uint8_t>(fc, ub[off], fa, fb, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt);
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const float g = fc.GetValue(i);
+                    const float e = (ub.GetValue(off + i) != 0) ? fa.GetValue(i) : 0.75f;
+                    if (g != e) { bad = i; got = *(int64_t *)&g; exp = *(int64_t *)&e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P8 ctrl: float Max 偏移视图（r6 贪心原语）
+        {
+            const int64_t cnt = 4096;
+            Duplicate(fc, 2.0f, 4096);
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            Max(fc[64], fc[64], fa, static_cast<int32_t>(cnt - 64));
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            int64_t bad = -1, got = 0, exp = 0;
+            for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                const float g = fc.GetValue(i);
+                const float e = (i >= 64) ? ((fa.GetValue(i) > 2.0f) ? fa.GetValue(i) : 2.0f) : 2.0f;
+                if (g != e) { bad = i; got = *(int64_t *)&g; exp = *(int64_t *)&e; }
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+        }
+        // P9: v1 式掩码链 Compare->And->And（原地）@ {512, 1024}
+        {
+            const int64_t cnts[2] = {512, 1024};
+            for (int64_t pi = 0; pi < 2; pi++) {
+                const int64_t cnt = cnts[pi];
+                Compare(uc, fa, fb, CMPMODE::GT, cnt);            // uc: i%8>=4
+                Compare(ub, fa, fb, CMPMODE::GT, cnt);            // ub: 第二条件位型（Compare dst 必须 u8，A5-fix r1）
+                And<uint8_t>(uc, uc, ub, static_cast<int32_t>(cnt));
+                SetFlag<HardEvent::V_S>(evVS_);
+                WaitFlag<HardEvent::V_S>(evVS_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = uc.GetValue(i);
+                    const uint8_t e = (fa.GetValue(i) > 0.75f) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P10: v1 式存储路径 Compare->staging->DataCopyPad(GM)->载回 @1024
+        {
+            const int64_t cnt = 1024;
+            Compare(uc, fa, fb, CMPMODE::GT, cnt);
+            SetFlag<HardEvent::V_MTE3>(evVMTE3_);
+            WaitFlag<HardEvent::V_MTE3>(evVMTE3_);
+            DataCopyPad(wsGm[65536], uc, DataCopyExtParams{1, 1024, 0, 0, 0});
+            SetFlag<HardEvent::MTE3_V>(evMte3V_);
+            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+            DataCopyPad(uc, wsGm[65536], DataCopyExtParams{1, 1024, 0, 0, 0},
+                        DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_S>(evMte2S_);
+            WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+            int64_t bad = -1, got = 0, exp = 0;
+            for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                const uint8_t g = uc.GetValue(i);
+                const uint8_t e = (fa.GetValue(i) > 0.75f) ? 1 : 0;
+                if (g != e) { bad = i; got = g; exp = e; }
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+        }
+
+        // P11: u8 UB->GM->UB 往返 @ {32,128,1152}（r7 实际尺寸；1152 = r7 贪心行载）
+        {
+            const int64_t cnts[3] = {32, 128, 1152};
+            for (int64_t pi = 0; pi < 3; pi++) {
+                const int64_t cnt = cnts[pi];
+                DataCopyPad(wsGm[32768], ua, DataCopyExtParams{1, static_cast<uint32_t>(cnt), 0, 0, 0});
+                SetFlag<HardEvent::MTE3_V>(evMte3V_);
+                WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+                DataCopyPad(uc, wsGm[32768], DataCopyExtParams{1, static_cast<uint32_t>(cnt), 0, 0, 0},
+                            DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(evMte2S_);
+                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+                int64_t bad = -1, got = 0, exp = 0;
+                for (int64_t i = 0; i < cnt && bad < 0; i++) {
+                    const uint8_t g = uc.GetValue(i);
+                    const uint8_t e = (i % 3 == 0) ? 1 : 0;
+                    if (g != e) { bad = i; got = g; exp = e; }
+                }
+                res.SetValue(slot++, bad < 0 ? 1 : 0);
+                res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            }
+        }
+        // P12: Compare@8 -> And@1（n8 精确链）+ 原始字节 dump（8 字节）
+        {
+            const int64_t cnt = 8;
+            Compare(uc, fa, fb, CMPMODE::GT, cnt);            // 期望 packed: 0xF0
+            Duplicate(fc, 2.0f, 4096);
+            Compare(ub, fc, fa, CMPMODE::GT, cnt);            // 2.0 > fa 全真 → 期望 packed: 0xFF
+            And<uint8_t>(uc, uc, ub, static_cast<int32_t>(cnt / 8));
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            int64_t bad = -1, got = 0, exp = 0;
+            for (int64_t i = 0; i < 1 && bad < 0; i++) {
+                const uint8_t g = uc.GetValue(i);
+                const uint8_t e = 0xF0;
+                if (g != e) { bad = i; got = g; exp = e; }
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            for (int64_t i = 0; i < 8; i++) {
+                res.SetValue(slot++, uc.GetValue(i));
+            }
+        }
+        // P13: Compare@100 -> And@13（wb%8≠0 末部分字节）+ 原始字节 dump（16 字节）
+        {
+            const int64_t cnt = 100;
+            Compare(uc, fa, fb, CMPMODE::GT, cnt);            // 期望 packed: 元素 i%8>=4
+            SetFlag<HardEvent::V_S>(evVS_);
+            WaitFlag<HardEvent::V_S>(evVS_);
+            int64_t bad = -1, got = 0, exp = 0;
+            for (int64_t i = 0; i < 13 && bad < 0; i++) {
+                uint8_t g = uc.GetValue(i);
+                uint8_t e = 0;
+                for (int64_t b = 0; b < 8; b++) {
+                    const int64_t elem = i * 8 + b;
+                    if (elem < cnt && (fa.GetValue(elem) > 0.75f)) e |= (1 << b);
+                }
+                if (i == 12) e = 0x0F; // 元素 96..99 → bits 0..3
+                if (g != e) { bad = i; got = g; exp = e; }
+            }
+            res.SetValue(slot++, bad < 0 ? 1 : 0);
+            res.SetValue(slot++, bad); res.SetValue(slot++, got); res.SetValue(slot++, exp);
+            for (int64_t i = 0; i < 16; i++) {
+                res.SetValue(slot++, uc.GetValue(i));
+            }
+        }
+
+        // 结果落盘：res -> keep GM
+        SetFlag<HardEvent::S_MTE3>(evSMte3_);
+        WaitFlag<HardEvent::S_MTE3>(evSMte3_);
+        DataCopyPad(keepGm_[0], res, DataCopyExtParams{1, static_cast<uint32_t>(slot * sizeof(int64_t)), 0, 0, 0});
+        SetFlag<HardEvent::MTE3_V>(evMte3V_);
+        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+        WriteNumOut(slot);
+    }
 
 private:
     // 阶段入口：SoA 构建（多核分片）→ SyncAll → 域门判定 → 掩码计算（多核）→ SyncAll
@@ -215,15 +524,13 @@ private:
             }
             return;
         }
-        if (core == 0) {
-            BuildSegTable(); // [A5-opt r13] core0 建段表（批聚集布局 idx 升序 → 同组行连续成段）
-        }
-        SyncAll(); // [A5-opt r13] 段表可见屏障
         MaskCompute(core);
         SyncAll();
         if (core == 0) {
-            // [A5-opt r8] 零掩码直通：掩码矩阵全零 ⟺ keep 恒等 [0..N)、num_out=N，
-            // 跳过整个 O(N) 串行贪心；有抑制时自动回退贪心。
+            // [A5-opt r8] 零掩码直通：三份真实现场（v1/v2/性能优化，共 237 次调用）keep ratio
+            // 全部 = 1.0（无抑制）→ 掩码矩阵全零 ⟺ keep 恒等于 [0..N)、num_out=N（输入已按
+            // score 降序的 kernel 契约）。跳过整个 O(N) 串行贪心。有抑制时自动回退贪心，
+            // 全场景精度不变。
             if (ZeroMaskFastCheck()) {
                 FastPathOut();
             } else {
@@ -232,82 +539,11 @@ private:
         }
     }
 
-        // [A5-opt r13b] 段表构建（core0 独占）：批聚集布局（csrc idx 升序）→ 同组行连续成段。
-    // 全部数据在 UB（segOfBuf_）中标量/向量构造，最后一次 DataCopyPad 整块写 GM——
-    // 消除 GlobalTensor::SetValue 标量 GM 写（其在 dav_3510 上触发 MTE2/MTE3 越界异常实锚）。
-    // 布局（uint16）：segU[0]=segOn / segU[1..65]=segStart[0..64] / segU[65..65+N)=segOf[r]。
-    // 段数 > 63 → segOn=0（哨兵与 segOf 区隔离约束），掩码计算退化为无剪枝。
-    __aicore__ inline void BuildSegTable()
-    {
-        if (N_ < 512) {
-            // [A5-opt r13b] 小 N 禁用段剪枝（dav_3510 实锚 N=8 段表路径崩溃，小 N 剪枝无收益）：
-            // 仅写 segOn=0（32B 对齐 DMA），掩码计算退化为 r12 行为。
-            LocalTensor<uint16_t> segU0 = segOfBuf_.Get<uint16_t>();
-            segU0.SetValue(0, static_cast<uint16_t>(0)); // segOn = 0
-            SetFlag<HardEvent::S_MTE3>(evSMte3_);
-            WaitFlag<HardEvent::S_MTE3>(evSMte3_);
-            DataCopyPad(segOfGm16_[0], segU0,
-                        DataCopyExtParams{1, static_cast<uint32_t>(MIN_BUF_BYTES), 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(evMte3V_);
-            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
-            return;
-        }
-        LocalTensor<int64_t> cf = soaBuildIdx_.Get<int64_t>(); // 512B（mode==2 已分配，BuildSoA 已用完）
-        LocalTensor<uint16_t> segU = segOfBuf_.Get<uint16_t>();
-        int32_t segCnt = 0;
-        int64_t prev = -1;
-        int64_t r = 0;
-        while (r < N_) {
-            const int64_t rows = (r + CHUNK <= N_) ? CHUNK : (N_ - r);
-            const uint32_t bytes = static_cast<uint32_t>(((rows * 8) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
-            DataCopyPad(cf, idxsGm_[r], DataCopyExtParams{1, bytes, 0, 0, 0},
-                        DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_S>(evMte2S_);
-            WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-            for (int64_t k = 0; k < rows; k++) {
-                const int64_t v = cf.GetValue(k);
-                if (r + k == 0) {
-                    segU.SetValue(1, static_cast<uint16_t>(0));
-                } else if (v != prev) {
-                    segCnt++;
-                    if (segCnt >= 63) { // 哨兵 segU[1+segCnt]≤segU[64]，与 segOf 区（segU[65+]）隔离，避免 segCnt=64 时哨兵/segOf 重叠竞态
-                        segU.SetValue(0, static_cast<uint16_t>(0)); // segOn = 0
-                        SetFlag<HardEvent::S_MTE3>(evSMte3_);
-                        WaitFlag<HardEvent::S_MTE3>(evSMte3_);
-                        DataCopyPad(segOfGm16_[0], segU,
-                                    DataCopyExtParams{1, static_cast<uint32_t>(MIN_BUF_BYTES), 0, 0, 0});
-                        SetFlag<HardEvent::MTE3_V>(evMte3V_);
-                        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
-                        return;
-                    }
-                    segU.SetValue(1 + segCnt, static_cast<uint16_t>(r + k));
-                }
-                prev = v;
-                r++;
-            }
-        }
-        segCnt++;
-        segU.SetValue(1 + segCnt, static_cast<uint16_t>(N_)); // 末段哨兵
-        segU.SetValue(0, static_cast<uint16_t>(1)); // segOn = 1
-        // [A5-fix r13b] 段号填充用标量 UB 写（SetValue 无对齐约束）：Duplicate<uint16_t> 的偏移 dst
-        // (segU_base + (65+s0)*2) 非 32B 对齐，dav_3510 实锚触发 340 VEC 异常（test_08 多段场景）。
-        // 总写次数 ≤ N ≤ 12000，标量 UB 写 ~2.5ns/次，开销可忽略。
-        for (int32_t g = 0; g < segCnt; g++) {
-            const int32_t s0 = static_cast<int32_t>(segU.GetValue(1 + g));
-            const int32_t s1 = static_cast<int32_t>(segU.GetValue(1 + g + 1));
-            for (int32_t r = s0; r < s1; r++) {
-                segU.SetValue(65 + r, static_cast<uint16_t>(g));
-            }
-        }
-        SetFlag<HardEvent::S_MTE3>(evSMte3_); // 标量 UB 写 → MTE3 读同步
-        WaitFlag<HardEvent::S_MTE3>(evSMte3_);
-        DataCopyPad(segOfGm16_[0], segU,
-                    DataCopyExtParams{1, static_cast<uint32_t>((65 + N_) * 2), 0, 0, 0});
-        SetFlag<HardEvent::MTE3_V>(evMte3V_);
-        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
-    }
-
-    // SoA 构建
+    // 阶段0：SoA 构建（写 x1/y1/x2/y2/area/codeF 六列）+ per-core 域门 flag
+    //（idx 是否落在 [0, 2^24) fp32 精确域内）。
+    // [A5-opt r6] 蛇形交错分核：round rd 覆盖 chunk [rd*B, min((rd+1)*B, nChunks))，偶数轮
+    // 正序 / 奇数轮逆序。chunk 权重 w(k)≈N-64k 随 k 递减，正逆配对使每核权重和恒定——
+    // 修正三角跳过下连续分核的严重负载倾斜（连续分核 core0/core62 ≈ 19:1 → 蛇形 ≈1.1:1）。
     __aicore__ inline void BuildSoA(uint32_t core)
     {
         const int64_t B = blockDim_;
@@ -320,21 +556,6 @@ private:
         LocalTensor<float> ac = colWr_.Get<float>()[4 * CHUNK];
         LocalTensor<float> cc = colWr_.Get<float>()[5 * CHUNK];
         bool localOk = true;
-        // [A5-opt r9] y 剪枝坐标门控：|y| < 2^23-1 时 y±offset 加法精确；超限经 flag
-        // byte1 汇总后全局禁用 y-skip。
-        bool yLocalOk = true;
-        // [A5-fix r10] 本核坐标 max 累计（4 列全元素 max，与 golden boxes.max() 同义）：
-        // mmcv 平移量 shift = (float)idx * (max_coordinate + 1) 的数据依赖，BuildSoA 各核
-        // 累计局部 max → SyncAll#1 后 MaskCompute 开头读全部槽合并出 maxOff。
-        float maxM = -1e38f;
-        // [A5-opt r9] per-block y-range 累计（本核分片行），SyncAll#1 后各核合并。
-        float yMinL[16], yMaxL[16];
-        if (ySkipOn_) {
-            for (int cb2 = 0; cb2 < 16; cb2++) {
-                yMinL[cb2] = 1e38f;
-                yMaxL[cb2] = -1e38f;
-            }
-        }
         for (int64_t rd = 0; rd * B < nChunks_; rd++) {
             const int64_t base = rd * B;
             const int64_t ck = (rd % 2 == 0) ? (base + core) : (base + (B - 1 - core));
@@ -345,8 +566,6 @@ private:
             const int64_t rows = (ck == nChunks_ - 1) ? tailRows_ : CHUNK;
             const uint32_t bytesAos = static_cast<uint32_t>(((rows * 16) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
             const uint32_t bytesIdx = static_cast<uint32_t>(((rows * 8) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
-            // [A5-opt r11] BuildSoA 标量版保留：strided DataCopyPad 的 4B 小块列提取在 dav_3510
-            // 上数据错位（UT 全面回归实锚，语义待 probe），回退标量实现待验证后重做。
             DataCopyPad(aos, boxesGm_[c * 4], DataCopyExtParams{1, bytesAos, 0, 0, 0},
                         DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
             DataCopyPad(idxC, idxsGm_[c], DataCopyExtParams{1, bytesIdx, 0, 0, 0},
@@ -358,39 +577,20 @@ private:
                 const float y1v = aos.GetValue(r * 4 + 1);
                 const float x2v = aos.GetValue(r * 4 + 2);
                 const float y2v = aos.GetValue(r * 4 + 3);
+                float wv = x2v - x1v + offsetF_;
+                wv = wv > 0.0f ? wv : 0.0f;
+                float hv = y2v - y1v + offsetF_;
+                hv = hv > 0.0f ? hv : 0.0f;
+                const float av = wv * hv;
                 const int64_t idv = idxC.GetValue(r);
                 if (idv < 0 || idv >= IDX_DOMAIN) {
                     localOk = false;
-                }
-                // [A5-fix r10] 本核坐标 max 累计（4 列全元素，golden boxes.max() 同义）
-                {
-                    float m4 = x1v;
-                    if (y1v > m4) m4 = y1v;
-                    if (x2v > m4) m4 = x2v;
-                    if (y2v > m4) m4 = y2v;
-                    if (m4 > maxM) maxM = m4;
-                }
-                // [A5-opt r9] 块级 y-range 累计（全局行号 g = c + r → 块 cb = g / W_）
-                if (ySkipOn_) {
-                    const int64_t g = c + r;
-                    const int cb2 = static_cast<int>(g / W_);
-                    if (cb2 < 16) {
-                        if (y1v < yMinL[cb2]) {
-                            yMinL[cb2] = y1v;
-                        }
-                        if (y2v > yMaxL[cb2]) {
-                            yMaxL[cb2] = y2v;
-                        }
-                    }
-                    if (y1v > 8388607.0f || y1v < -8388607.0f ||
-                        y2v > 8388607.0f || y2v < -8388607.0f) {
-                        yLocalOk = false;
-                    }
                 }
                 x1c.SetValue(r, x1v);
                 y1c.SetValue(r, y1v);
                 x2c.SetValue(r, x2v);
                 y2c.SetValue(r, y2v);
+                ac.SetValue(r, av);
                 cc.SetValue(r, static_cast<float>(idv));
             }
             const uint32_t bytesCol = static_cast<uint32_t>(((rows * 4) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
@@ -401,38 +601,13 @@ private:
             DataCopyPad(soaGm_[1 * N_sa_ + c], y1c, DataCopyExtParams{1, bytesCol, 0, 0, 0});
             DataCopyPad(soaGm_[2 * N_sa_ + c], x2c, DataCopyExtParams{1, bytesCol, 0, 0, 0});
             DataCopyPad(soaGm_[3 * N_sa_ + c], y2c, DataCopyExtParams{1, bytesCol, 0, 0, 0});
+            DataCopyPad(soaGm_[4 * N_sa_ + c], ac, DataCopyExtParams{1, bytesCol, 0, 0, 0});
             DataCopyPad(soaGm_[5 * N_sa_ + c], cc, DataCopyExtParams{1, bytesCol, 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(evMte3V_);
-            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
-        }
-        // [A5-opt r9] y-range 写出：per-core 独立槽位（槽宽 yCoreStride_ 32B 对齐，
-        // GM dst = 区基址 + core*槽宽，MTE3 目标 32B 对齐）
-        if (ySkipOn_) {
-            LocalTensor<float> yr = yRangeBuf_.Get<float>();
-            for (int cb2 = 0; cb2 < nColBlocks_; cb2++) {
-                yr.SetValue(cb2 * 2, yMinL[cb2]);
-                yr.SetValue(cb2 * 2 + 1, yMaxL[cb2]);
-            }
-            SetFlag<HardEvent::S_MTE3>(evSMte3_);
-            WaitFlag<HardEvent::S_MTE3>(evSMte3_);
-            DataCopyPad(yRangeGm_[core * (yCoreStride_ / 4)], yr,
-                        DataCopyExtParams{1, static_cast<uint32_t>(nColBlocks_ * 2 * 4), 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(evMte3V_);
-            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
-        }
-        // [A5-fix r10] 本核坐标 max 落盘（per-core 32B 槽位，float0=局部 max；mode==2 必需）
-        {
-            LocalTensor<float> mx = yRangeBuf_.Get<float>();
-            mx.SetValue(0, maxM);
-            SetFlag<HardEvent::S_MTE3>(evSMte3_);
-            WaitFlag<HardEvent::S_MTE3>(evSMte3_);
-            DataCopyPad(maxGm_[GetBlockIdx() * 8], mx, DataCopyExtParams{1, 32, 0, 0, 0});
             SetFlag<HardEvent::MTE3_V>(evMte3V_);
             WaitFlag<HardEvent::MTE3_V>(evMte3V_);
         }
         LocalTensor<uint8_t> flag = flagBuf_.Get<uint8_t>();
         flag.SetValue(0, localOk ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0));
-        flag.SetValue(1, yLocalOk ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0)); // [A5-opt r9]
         SetFlag<HardEvent::S_MTE3>(evSMte3_);
         WaitFlag<HardEvent::S_MTE3>(evSMte3_);
         // per-core 独立 32B 槽位：保证 MTE3 目标 32B 对齐（UB -> GM 3 参形式）
@@ -441,8 +616,7 @@ private:
         WaitFlag<HardEvent::MTE3_V>(evMte3V_);
     }
 
-    // 域门判定：SyncAll 后所有核读全部 per-core flag，任一失败 → 回退 SCALAR。
-    // [A5-opt r9] byte1 = y 坐标门控（|y| < 2^23-1），任一核超限 → yCoordsOk_=false。
+    // 域门判定：SyncAll 后所有核读全部 per-core flag，任一失败 → 回退 SCALAR
     __aicore__ inline bool CheckDomainFlags()
     {
         LocalTensor<uint8_t> flag = flagBuf_.Get<uint8_t>();
@@ -451,13 +625,9 @@ private:
                     DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_S>(evMte2S_);
         WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-        yCoordsOk_ = true;
         for (uint32_t i = 0; i < blockDim_; i++) {
             if (flag.GetValue(i * 32) == 0) {
                 return false;
-            }
-            if (flag.GetValue(i * 32 + 1) == 0) {
-                yCoordsOk_ = false;
             }
         }
         return true;
@@ -495,64 +665,6 @@ private:
         LocalTensor<uint8_t> maskTmp = maskTmp_.Get<uint8_t>();
         LocalTensor<uint8_t> acc = accBuf_.Get<uint8_t>(); // [A5-opt r8] 零掩码累加器
 
-        // [A5-fix r10] mmcv 平移量合并：读全部 max 槽 → maxOff = max_coordinate + 1。
-        {
-            LocalTensor<float> ym = yMergeBuf_.Get<float>();
-            const uint32_t mBytes = static_cast<uint32_t>(blockDim_ * 32);
-            DataCopyPad(ym, maxGm_[0], DataCopyExtParams{1, mBytes, 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-            SetFlag<HardEvent::MTE2_S>(evMte2S_);
-            WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-            float mc = -1e38f;
-            for (uint32_t cc2 = 0; cc2 < blockDim_; cc2++) {
-                const float v = ym.GetValue(cc2 * 8);
-                if (v > mc) mc = v;
-            }
-            maxOff_ = mc + 1.0f;
-        }
-        // [A5-opt r13] 段表读取：segOn 标志 + segOf 全量载入（int8 段号，SyncAll#1b 后 core0 已写毕）。
-        // 段剪枝：批聚集布局 idx 升序 → 同组行连续成段；行 i 评估列块 cb 时若其段不在块覆盖的
-        // 段范围 [sMin, sMax] → 整块对行 i 全跨组 → 位全零（与 EQ 门控等价）→ 块级跳过（清零槽落盘）。
-        // 跨组位的位级等价性：mmcv 平移语义下跨组 IoU 恒 0（golden 同），跳过与计算逐位一致。
-        segOn_ = false;
-        {
-            // [A5-opt r13b] segOfBuf_ 全量载入（uint16：segOn/segStart/segOf），GM→UB 单次 DMA
-            LocalTensor<uint16_t> segU = segOfBuf_.Get<uint16_t>();
-            const uint32_t segAllBytes = static_cast<uint32_t>((65 + N_) * 2);
-            DataCopyPad(segU, segOfGm16_[0], DataCopyExtParams{1, segAllBytes, 0, 0, 0},
-                        DataCopyPadExtParams<uint16_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_S>(evMte2S_);
-            WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-            if (segU.GetValue(0) != 0) {
-                segOn_ = true;
-            }
-        }
-        // [A5-opt r9] 块级 y-range 合并（行级剪枝依据）；坐标门控收敛后全局禁用。
-        if (ySkipOn_ && !yCoordsOk_) {
-            ySkipOn_ = false;
-        }
-        if (ySkipOn_) {
-            LocalTensor<float> ym = yMergeBuf_.Get<float>();
-            const uint32_t yBytes = static_cast<uint32_t>(blockDim_ * yCoreStride_);
-            DataCopyPad(ym, yRangeGm_[0], DataCopyExtParams{1, yBytes, 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-            SetFlag<HardEvent::MTE2_S>(evMte2S_);
-            WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-            for (int cb2 = 0; cb2 < nColBlocks_; cb2++) {
-                float mn = 1e38f;
-                float mx = -1e38f;
-                for (uint32_t cc2 = 0; cc2 < blockDim_; cc2++) {
-                    const int32_t off = static_cast<int32_t>(cc2 * (yCoreStride_ / 4)) + cb2 * 2;
-                    const float v1 = ym.GetValue(off);
-                    const float v2 = ym.GetValue(off + 1);
-                    mn = v1 < mn ? v1 : mn;
-                    mx = v2 > mx ? v2 : mx;
-                }
-                yMinArr_[cb2] = mn;
-                yMaxArr_[cb2] = mx;
-            }
-        }
-
         int64_t batchIdx = 0;
         // [A5-opt r6] 蛇形交错 chunk 循环：每 chunk ≤ CHUNK=64 行 ≤ W，单轮 i 侧载入即可
         //（原 rowsPerCore 连续分片 + rs 子块循环废除）
@@ -564,10 +676,7 @@ private:
             }
             const int64_t r0 = ck * CHUNK;
             const int64_t rsb = (ck == nChunks_ - 1) ? tailRows_ : CHUNK;
-            for (int col = 0; col < 6; col++) {  // [A5-opt r12] area 列（col=4）不载入（iA/jA 由向量重算覆盖）
-                if (col == 4) {
-                    continue;
-                }
+            for (int col = 0; col < 6; col++) {
                 const uint32_t bytes = static_cast<uint32_t>(((rsb * 4) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
                 DataCopyPad(iBufs_.Get<float>()[col * W_], soaGm_[col * N_sa_ + r0],
                             DataCopyExtParams{1, bytes, 0, 0, 0},
@@ -575,20 +684,6 @@ private:
             }
             SetFlag<HardEvent::MTE2_S>(evMte2S_);
             WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-            // [A5-fix r10b] i 侧平移 + 面积全部向量化（-O0 标量 FADD 有截断，向量链 IEEE
-            // 实证）：shift=codeF*maxOff、四列坐标 += shift、area = 平移后坐标差。
-            // codeF 保持原始 idx。pad 区 codeF=0 → shift=0 无害。thrUnion 为 shift 向量。
-            Duplicate(bcast, maxOff_, CHUNK);
-            Mul(thrUnion, iCode, bcast, CHUNK);
-            Add(iX1, iX1, thrUnion, CHUNK);
-            Add(iY1, iY1, thrUnion, CHUNK);
-            Add(iX2, iX2, thrUnion, CHUNK);
-            Add(iY2, iY2, thrUnion, CHUNK);
-            Sub(t0, iX2, iX1, CHUNK);
-            Add(t0, t0, offAll, CHUNK);
-            Sub(t1, iY2, iY1, CHUNK);
-            Add(t1, t1, offAll, CHUNK);
-            Mul(iA, t0, t1, CHUNK);
 
             for (int64_t cb = 0; cb < nColBlocks_; cb++) {
                 const int64_t c0 = cb * W_;
@@ -596,10 +691,7 @@ private:
                 // 上一列块/上一子块 V 对 jBufs 读毕 -> 本轮 MTE2 可重写 jBufs（恒做，首次为空同步）
                 SetFlag<HardEvent::V_MTE2>(evVMte2_);
                 WaitFlag<HardEvent::V_MTE2>(evVMte2_);
-                for (int col = 0; col < 6; col++) {  // [A5-opt r12] area 列（col=4）不载入（iA/jA 由向量重算覆盖）
-                    if (col == 4) {
-                        continue;
-                    }
+                for (int col = 0; col < 6; col++) {
                     const uint32_t bytes = static_cast<uint32_t>(((wb * 4) + MIN_BUF_BYTES - 1) / MIN_BUF_BYTES * MIN_BUF_BYTES);
                     DataCopyPad(jBufs_.Get<float>()[col * W_], soaGm_[col * N_sa_ + c0],
                                 DataCopyExtParams{1, bytes, 0, 0, 0},
@@ -608,32 +700,10 @@ private:
                 SetFlag<HardEvent::MTE2_V>(evMte2V_);
                 WaitFlag<HardEvent::MTE2_V>(evMte2V_);
 
-                // [A5-fix r10] mmcv 平移下沉（j 侧）：四列 += jCode*maxOff，jA 平移后重算。
-                Duplicate(bcast, maxOff_, wb);
-                Mul(t0, jCode, bcast, wb);
-                Add(jX1, jX1, t0, wb);
-                Add(jY1, jY1, t0, wb);
-                Add(jX2, jX2, t0, wb);
-                Add(jY2, jY2, t0, wb);
-                Sub(t1, jX2, jX1, wb);
-                Add(t1, t1, offAll, wb);
-                Sub(iw, jY2, jY1, wb);
-                Add(iw, iw, offAll, wb);
-                Mul(jA, t1, iw, wb);
-
                 // [A5-opt r7] bitmask 字节数 = ceil(wb/8)（wb%8≠0 时末部分字节必须全部参与
                 // And 门控与落盘——wb/8 下取整会导致末字节未门控/未存储，元素级错抑制）
                 const int64_t maskBytes = (wb + 7) / 8;
                 const uint32_t storeBytes = static_cast<uint32_t>((maskBytes + 31) / 32 * 32);
-                // [A5-opt r13] 列块覆盖的段范围（批聚集布局段号单调 → 块首尾行的段即范围）。
-                // 行 i 的段不在此范围 → 整块对行 i 全跨组 → 位全零 → 清零槽跳算跳存。
-                int32_t sMin = -1;
-                int32_t sMax = -1;
-                if (segOn_) {
-                    LocalTensor<uint16_t> segU = segOfBuf_.Get<uint16_t>();
-                    sMin = static_cast<int32_t>(segU.GetValue(65 + c0));
-                    sMax = static_cast<int32_t>(segU.GetValue(65 + c0 + wb - 1));
-                }
                 for (int64_t k = 0; k < rsb; k += MASK_BATCH) {
                     const int64_t bk = (k + MASK_BATCH < rsb) ? MASK_BATCH : (rsb - k);
                     // [ping-pong] 复用本批 buffer 前，等其 2 批前的 MTE3 存储完成
@@ -645,87 +715,59 @@ private:
                         }
                     }
                     const int64_t par = batchIdx & 1;
-                    // [A5-opt r13] 单行掩码计算宏（do-while(0)：break 替代 continue 的提前退出）
-#define BNMS_ROW_COMPUTE(BI) \
-    do { \
-                            const int64_t iBI = r0 + k + (BI); \
-                            if (c0 + wb <= iBI + 1) { \
-                                break; \
-                            } \
-                            if (segOn_) { \
-                                const int32_t segI = static_cast<int32_t>(segOfBuf_.Get<uint16_t>().GetValue(65 + iBI)); \
-                                if (segI < sMin || segI > sMax) { \
-                                    LocalTensor<uint8_t> mZ = maskOut[par * MASK_BATCH * (W_ / 8) + (BI) * (W_ / 8)]; \
-                                    Compare(mZ, zeroAll_, zeroAll_, CMPMODE::LT, \
-                                            static_cast<int32_t>(storeBytes * 8)); \
-                                    break; \
-                                } \
-                            } \
-                            if (ySkipOn_) { \
-                                const float y1v = iY1.GetValue(k + (BI)); \
-                                const float y2v = iY2.GetValue(k + (BI)); \
-                                if (y2v + offsetF_ <= yMinArr_[cb] || y1v >= yMaxArr_[cb] + offsetF_) { \
-                                    LocalTensor<uint8_t> mZ = maskOut[par * MASK_BATCH * (W_ / 8) + (BI) * (W_ / 8)]; \
-                                    Compare(mZ, zeroAll_, zeroAll_, CMPMODE::LT, \
-                                            static_cast<int32_t>(storeBytes * 8)); \
-                                    break; \
-                                } \
-                            } \
-                            const float gi = iCode.GetValue(k + (BI)); \
-                            const float x1i = iX1.GetValue(k + (BI)); \
-                            const float y1i = iY1.GetValue(k + (BI)); \
-                            const float x2i = iX2.GetValue(k + (BI)); \
-                            const float y2i = iY2.GetValue(k + (BI)); \
-                            const float ai = iA.GetValue(k + (BI)); \
-                            LocalTensor<uint8_t> mA = maskOut[par * MASK_BATCH * (W_ / 8) + (BI) * (W_ / 8)]; \
-                            if (storeBytes > static_cast<uint32_t>(maskBytes)) { \
-                                Compare(mA, zeroAll_, zeroAll_, CMPMODE::LT, \
-                                        static_cast<int32_t>(storeBytes * 8)); \
-                            } \
-                            Duplicate(bcast, x1i, wb); \
-                            Max(t0, bcast, jX1, wb); \
-                            Duplicate(bcast, x2i, wb); \
-                            Min(t1, bcast, jX2, wb); \
-                            Sub(iw, t1, t0, wb); \
-                            Add(iw, iw, offAll, wb); \
-                            Max(iw, iw, zeroAll, wb); \
-                            Duplicate(bcast, y1i, wb); \
-                            Max(t0, bcast, jY1, wb); \
-                            Duplicate(bcast, y2i, wb); \
-                            Min(t1, bcast, jY2, wb); \
-                            Sub(ih, t1, t0, wb); \
-                            Add(ih, ih, offAll, wb); \
-                            Max(ih, ih, zeroAll, wb); \
-                            Mul(inter, iw, ih, wb); \
-                            Duplicate(bcast, ai, wb); \
-                            Add(unionT, bcast, jA, wb); \
-                            Sub(unionT, unionT, inter, wb); \
-                            Duplicate(bcast, thr_, wb); \
-                            Div(iw, inter, unionT, wb); \
-                            Compare(maskTmp, iw, bcast, CMPMODE::GT, wb); \
-                            Compare(mA, unionT, zeroAll, CMPMODE::GT, wb); \
-                            And<uint8_t>(mA, mA, maskTmp, static_cast<int32_t>(maskBytes)); \
-                            Duplicate(bcast, gi, wb); \
-                            Compare(maskTmp, jCode, bcast, CMPMODE::EQ, wb); \
-                            And<uint8_t>(mA, mA, maskTmp, static_cast<int32_t>(maskBytes)); \
-                            Or<uint8_t>(acc, acc, mA, static_cast<int32_t>(maskBytes)); \
-    } while (0)
-                    // [A5-opt r13] 主批 8 行手动展开：消除软件循环栅栏（CMP/BR 每轮末尾设栅栏，
-                    // 跨行乱序失效 → 依赖链空档无法被后续行填充 → vec 利用率低；展开后 8 行的
-                    // 向量链直线化，跨行乱序恢复。membase 指令操作 UB 不占寄存器，展开无寄存器压力。
-                    if (bk == MASK_BATCH) {
-                        BNMS_ROW_COMPUTE(0);
-                        BNMS_ROW_COMPUTE(1);
-                        BNMS_ROW_COMPUTE(2);
-                        BNMS_ROW_COMPUTE(3);
-                        BNMS_ROW_COMPUTE(4);
-                        BNMS_ROW_COMPUTE(5);
-                        BNMS_ROW_COMPUTE(6);
-                        BNMS_ROW_COMPUTE(7);
-                    } else {
-                        for (int64_t b = 0; b < bk; b++) {
-                            BNMS_ROW_COMPUTE(b);
+                    for (int64_t b = 0; b < bk; b++) {
+                        const int64_t i = r0 + k + b;
+                        if (c0 + wb <= i + 1) {
+                            continue; // [A5-fix r5] 对角线左侧整块：贪心只消费 j > i，跳算跳存
                         }
+                        const float x1i = iX1.GetValue(k + b);
+                        const float y1i = iY1.GetValue(k + b);
+                        const float x2i = iX2.GetValue(k + b);
+                        const float y2i = iY2.GetValue(k + b);
+                        const float ai = iA.GetValue(k + b);
+                        const float gi = iCode.GetValue(k + b);
+                        LocalTensor<uint8_t> mA = maskOut[par * MASK_BATCH * (W_ / 8) + b * (W_ / 8)];
+                        if (storeBytes > static_cast<uint32_t>(maskBytes)) {
+                            // [A5-opt r7] 末块（wb%256≠0）整槽清零：Compare 只写 floor(wb/8) 字节
+                            //（P13 实锤末部分字节不写），storeBytes 32B 取整尾段的 staging 陈旧
+                            // 数据落盘会被贪心 Or 进 removed → 伪抑制。清零用 Compare-LT 自零
+                            //（0<0 恒假 → 全 0x00，P2/P3 已实证的 u8 输出原语；Duplicate<u8>
+                            // count=128 未实证，勿用）。
+                            Compare(mA, zeroAll_, zeroAll_, CMPMODE::LT,
+                                    static_cast<int32_t>(storeBytes * 8));
+                        }
+                        Duplicate(bcast, x1i, wb);
+                        Max(t0, bcast, jX1, wb);
+                        Duplicate(bcast, x2i, wb);
+                        Min(t1, bcast, jX2, wb);
+                        Sub(iw, t1, t0, wb);
+                        Add(iw, iw, offAll, wb);
+                        Max(iw, iw, zeroAll, wb);
+                        Duplicate(bcast, y1i, wb);
+                        Max(t0, bcast, jY1, wb);
+                        Duplicate(bcast, y2i, wb);
+                        Min(t1, bcast, jY2, wb);
+                        Sub(ih, t1, t0, wb);
+                        Add(ih, ih, offAll, wb);
+                        Max(ih, ih, zeroAll, wb);
+                        Mul(inter, iw, ih, wb);
+                        Duplicate(bcast, ai, wb);
+                        Add(unionT, bcast, jA, wb);
+                        Sub(unionT, unionT, inter, wb);
+                        Duplicate(bcast, thr_, wb);
+                        Mul(thrUnion, bcast, unionT, wb);
+                        // [A5-opt r7] 三条件在 packed-bitmask 域合并（u8-probe 实锤语义自洽）：
+                        // Compare 输出 wb/8 字节位掩码，And<u8> 按字节 bitwise = 元素级 AND；
+                        // 主判据直接 Compare（与 golden 逐位同式），union<=0 或跨组 → 位清零。
+                        Compare(maskTmp, inter, thrUnion, CMPMODE::GT, wb);
+                        Compare(mA, unionT, zeroAll, CMPMODE::GT, wb);
+                        And<uint8_t>(mA, mA, maskTmp, static_cast<int32_t>(maskBytes));
+                        Duplicate(bcast, gi, wb);
+                        Compare(maskTmp, jCode, bcast, CMPMODE::EQ, wb);
+                        And<uint8_t>(mA, mA, maskTmp, static_cast<int32_t>(maskBytes));
+                        // [A5-opt r8] 零掩码累加：仅已计算行精确 Or 进 acc[0..maskBytes)
+                        //（按 batch Or 整个 parity 区会被跳过行/未满批次的陈旧槽位污染 → 直通永不触发）
+                        Or<uint8_t>(acc, acc, mA, static_cast<int32_t>(maskBytes));
                     }
                     // 本批 V 写毕 -> MTE3 可读
                     SetFlag<HardEvent::V_MTE3>(evVMTE3_);
@@ -776,7 +818,7 @@ private:
         WaitFlag<HardEvent::MTE3_V>(evMte3V_);
     }
 
-    // [A5-opt r8] 零掩码汇总判定（core0）：读全部 flag 槽 byte16，全 1 → 掩码全零。
+    // [A5-opt r8] 零掩码汇总判定（core0）：读全部 per-core flag 槽 byte16，全 1 → 掩码全零
     __aicore__ inline bool ZeroMaskFastCheck()
     {
         LocalTensor<uint8_t> flag = flagBuf_.Get<uint8_t>();
@@ -793,18 +835,19 @@ private:
         return true;
     }
 
-    // [A5-opt r8] 零掩码直通输出：keep[i]=i、num_out=N（与完整贪心逐位一致）。
-    // [A5-opt r11] 序列生成 Arange<int64_t> 向量化（A5 支持，1 条向量指令替代 512 次 SetValue）；
-    // Arange 为 V 管道写，MTE3 读取改 V_MTE3 同步。
+    // [A5-opt r8] 零掩码直通输出：keep[i]=i（输入已按 score 降序的 kernel 契约下与完整贪心
+    // 逐位一致），num_out=N。512×8B 分块 SetValue + 单次 DMA。
     __aicore__ inline void FastPathOut()
     {
         LocalTensor<int64_t> seq = keepStageBuf_.Get<int64_t>();
         constexpr int64_t FP_BATCH = 512;
         for (int64_t base = 0; base < N_; base += FP_BATCH) {
             const int64_t cnt = (base + FP_BATCH <= N_) ? FP_BATCH : (N_ - base);
-            Arange<int64_t>(seq, base, static_cast<int64_t>(1), static_cast<int32_t>(cnt));
-            SetFlag<HardEvent::V_MTE3>(evVMTE3_);
-            WaitFlag<HardEvent::V_MTE3>(evVMTE3_);
+            for (int64_t j = 0; j < cnt; j++) {
+                seq.SetValue(j, base + j);
+            }
+            SetFlag<HardEvent::S_MTE3>(evSMte3_);
+            WaitFlag<HardEvent::S_MTE3>(evSMte3_);
             DataCopyPad(keepGm_[base], seq,
                         DataCopyExtParams{1, static_cast<uint32_t>(cnt * sizeof(int64_t)), 0, 0, 0});
             SetFlag<HardEvent::MTE3_V>(evMte3V_);
@@ -813,8 +856,10 @@ private:
         WriteNumOut(N_);
     }
 
-    // 阶段B：贪心 keep（core0）。removed 为 packed-bitmask（u8）：Or<u8> 累加 + 位提取判定；
-    // keep 批量暂存（512×8B 整块 MTE3，同步对数降为每 512 行 1 对）。
+    // 阶段B：贪心 keep（core0）。[A5-opt r7] removed 为 packed-bitmask（u8，N_padBm 字节）：
+    // 每保留行载其掩码行位掩码（N_padBm 字节，v1 byte 语义的 1/8 流量），Or<u8> 累加
+    //（bitwise 与元素级 OR 等价，P5 探测实证）；判定改位提取 removed[i>>3]>>（i&7）&1。
+    // [A5-fix r5] keep 批量暂存（512×8B 整块 MTE3）：keep 写同步对数由每行 2 对降为每 512 行 1 对。
     __aicore__ inline void GreedyPhaseB()
     {
         LocalTensor<uint8_t> removed = removedBuf_.Get<uint8_t>();
@@ -823,17 +868,16 @@ private:
         LocalTensor<int64_t> keepStg = keepStageBuf_.Get<int64_t>();
         LocalTensor<int64_t> keepL = keep64Buf_.Get<int64_t>(); // 尾部 -1 残差暂存
         constexpr int64_t KEEP_BATCH = 512;
-        // removed 清零：Duplicate<u8>（勿用大 count Compare 清零——zeroAll_ 仅 W_ 元素）
-        // [A5-fix SoC 兼容] dav_c220（910b/910_93）的 Duplicate<u8> static_assert 不支持 u8
-        //（仅 half/bf16/i16/u16/i32/u32/f32）；改 u16 视图清零——N_padBm 恒 32 倍数 → /2 恒
-        // 16 倍数，u16 视图精确覆盖整个 removed 缓冲，语义与 u8 清零逐字节等价。
-        Duplicate<uint16_t>(removedBuf_.Get<uint16_t>(), static_cast<uint16_t>(0),
-                            static_cast<int32_t>(N_padBm_ / 2));
+        // [A5-opt r7] removed 清零：Duplicate<u8>（v1 同式，build-1 本机已实证；勿用大 count
+        // Compare 清零——zeroAll_ 仅 W_ 元素，count 超限即 UB 越界读 → vector core exception）
+        Duplicate<uint8_t>(removed, static_cast<uint8_t>(0), static_cast<int32_t>(N_padBm_));
         SetFlag<HardEvent::V_S>(evVS_);
         WaitFlag<HardEvent::V_S>(evVS_);
         int64_t keepCnt = 0;
         int64_t stgCnt = 0;
-        // [A5-opt r8] 1 深预取双缓冲（rowMask=偶行 / prefBuf=奇行），事件按缓冲配对。
+        // [A5-opt r8] 1 深预取：双缓冲交替（rowMask=偶行 / prefBuf=奇行），行 i 的载入在
+        // 行 i-1 处理期间完成，MTE2 载入延迟退出关键路径。removed 行的投机载入作废（无消费）。
+        // 事件按缓冲配对（evMte2V_=偶 / evMte2V2_=奇），Wait 恒执行（跳过会使事件计数失配）。
         DataCopyPad(rowMask, maskGm_[0], DataCopyExtParams{1, static_cast<uint32_t>(N_padBm_), 0, 0, 0},
                     DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_V>(evMte2V_);
@@ -844,7 +888,7 @@ private:
                             DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
                 SetFlag<HardEvent::MTE2_V>((i + 1) & 1 ? evMte2V2_ : evMte2V_);
             }
-            // 位提取判定：元素 i 的抑制位 = removed[i/8] 的 bit(i%8)
+            // [A5-opt r7] 位提取判定：元素 i 的抑制位 = removed[i/8] 的 bit(i%8)
             WaitFlag<HardEvent::MTE2_V>((i & 1) ? evMte2V2_ : evMte2V_);
             if ((removed.GetValue(static_cast<int32_t>(i >> 3)) >> (i & 7)) & 1) {
                 continue;
@@ -865,7 +909,7 @@ private:
             SetFlag<HardEvent::V_S>(evVS_);
             WaitFlag<HardEvent::V_S>(evVS_);
         }
-        // 尾批 flush
+        // 尾批 flush（残段 8~4088B，均在实证可用 MTE3 段）
         if (stgCnt > 0) {
             SetFlag<HardEvent::S_MTE3>(evSMte3_);
             WaitFlag<HardEvent::S_MTE3>(evSMte3_);
@@ -915,7 +959,7 @@ private:
         DataCopyPad(numOutGm_, numOutLocal, ext);
     }
 
-    // SCALAR 兜底：O(N^2) 全标量贪心（UB 常驻缓存档位，域门失败时关闭缓存）。
+    // SCALAR 兜底：O(N^2) 全标量贪心，保持旧版语义（含 UB 常驻缓存档位，域门失败时关闭缓存）
     __aicore__ inline void ScalarProcess()
     {
         LocalTensor<uint8_t> suppBUbf = suppBuf_.Get<uint8_t>();
@@ -977,34 +1021,6 @@ private:
             SetFlag<HardEvent::MTE2_S>(evMte2S_);
             WaitFlag<HardEvent::MTE2_S>(evMte2S_);
         }
-        // [A5-fix r10] SCALAR 平移量：分块扫 boxes 求 max_coordinate，maxOff = max + 1。
-        float maxOffS = 1.0f;
-        {
-            float maxS = -1e38f;
-            LocalTensor<float> blk = tempBuf_.Get<float>();
-            for (int64_t c = 0; c < nChunks_; c++) {
-                const int64_t rows = (c == nChunks_ - 1) ? tailRows_ : CHUNK;
-                uint32_t bytes = static_cast<uint32_t>(rows * 16);
-                if (bytes < MIN_BUF_BYTES) {
-                    bytes = MIN_BUF_BYTES;
-                }
-                DataCopyPad(blk, boxesGm_[c * CHUNK * 4], DataCopyExtParams{1, bytes, 0, 0, 0},
-                            DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-                SetFlag<HardEvent::MTE2_S>(evMte2S_);
-                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-                for (int64_t r = 0; r < rows; r++) {
-                    float m4 = blk.GetValue(r * 4 + 0);
-                    const float v1 = blk.GetValue(r * 4 + 1);
-                    const float v2 = blk.GetValue(r * 4 + 2);
-                    const float v3 = blk.GetValue(r * 4 + 3);
-                    if (v1 > m4) m4 = v1;
-                    if (v2 > m4) m4 = v2;
-                    if (v3 > m4) m4 = v3;
-                    if (m4 > maxS) maxS = m4;
-                }
-            }
-            maxOffS = maxS + 1.0f;
-        }
         DataCopyExtParams extRow{1, 2 * 4 * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
         DataCopyExtParams extIdx{1, 4 * static_cast<uint32_t>(sizeof(int64_t)), 0, 0, 0};
         DataCopyExtParams extKeep1{1, static_cast<uint32_t>(sizeof(int64_t)), 0, 0, 0};
@@ -1020,18 +1036,6 @@ private:
             SetFlag<HardEvent::MTE3_V>(evMte3V_);
             WaitFlag<HardEvent::MTE3_V>(evMte3V_);
             keepCnt++;
-            int64_t idxI;
-            if (idxCached) {
-                idxI = static_cast<int64_t>(idxI32Ubf.GetValue(i));
-            } else {
-                DataCopyPad(idx64Local, idxsGm_[i], extIdx, DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_S>(evMte2S_);
-                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
-                idxI = idx64Local.GetValue(0);
-            }
-            // [A5-fix r10/r10c] mmcv 平移下沉（i 侧）：shiftI=(float)idxI*maxOffS，平移加法
-            // 走 ShiftBox4（-O0 标量 FADD 截断规避）。
-            const float shiftI = static_cast<float>(idxI) * maxOffS;
             float x1i, y1i, x2i, y2i;
             if (boxesCached) {
                 x1i = boxesUbf.GetValue(i * 4 + 0);
@@ -1047,8 +1051,20 @@ private:
                 x2i = rowLocal.GetValue(2);
                 y2i = rowLocal.GetValue(3);
             }
-            ShiftBox4(x1i, y1i, x2i, y2i, shiftI);
-            const float ai = (x2i - x1i + offsetF_) * (y2i - y1i + offsetF_);
+            int64_t idxI;
+            if (idxCached) {
+                idxI = static_cast<int64_t>(idxI32Ubf.GetValue(i));
+            } else {
+                DataCopyPad(idx64Local, idxsGm_[i], extIdx, DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(evMte2S_);
+                WaitFlag<HardEvent::MTE2_S>(evMte2S_);
+                idxI = idx64Local.GetValue(0);
+            }
+            float iwI = x2i - x1i + offsetF_;
+            iwI = iwI > 0.0f ? iwI : 0.0f;
+            float ihI = y2i - y1i + offsetF_;
+            ihI = ihI > 0.0f ? ihI : 0.0f;
+            const float ai = iwI * ihI;
             for (int64_t j = i + 1; j < n; j++) {
                 if (suppBUbf.GetValue(j) != 0) {
                     continue;
@@ -1069,7 +1085,6 @@ private:
                     continue;
                 }
                 float x1j, y1j, x2j, y2j;
-                // [A5-fix r10/r10c] j 侧平移：同组复用 shiftI，加法走 ShiftBox4。
                 if (boxesCached) {
                     x1j = boxesUbf.GetValue(j * 4 + 0);
                     y1j = boxesUbf.GetValue(j * 4 + 1);
@@ -1084,7 +1099,6 @@ private:
                     x2j = rowLocal.GetValue(2);
                     y2j = rowLocal.GetValue(3);
                 }
-                ShiftBox4(x1j, y1j, x2j, y2j, shiftI);
                 float ixMin = x1i > x1j ? x1i : x1j;
                 float ixMax = x2i < x2j ? x2i : x2j;
                 float iyMin = y1i > y1j ? y1i : y1j;
@@ -1094,20 +1108,20 @@ private:
                 float ih = iyMax - iyMin + offsetF_;
                 ih = ih > 0.0f ? ih : 0.0f;
                 const float inter = iw * ih;
-                // [A5-fix r10] 候选面积无 clamp（golden 的 areas = (x2'-x1'+off)*(y2'-y1'+off)
-                // 同式，负面积保留）。
                 float iwJ = x2j - x1j + offsetF_;
+                iwJ = iwJ > 0.0f ? iwJ : 0.0f;
                 float ihJ = y2j - y1j + offsetF_;
+                ihJ = ihJ > 0.0f ? ihJ : 0.0f;
                 const float unionT = ai + iwJ * ihJ - inter;
-                // [A5-fix r10] golden 同式判定（除法）：iou = union>0 ? inter/union : 0，
-                // iou > thr 严格大于（fp32 CPU 除法与 torch CPU 位级一致）。
-                const float iouS = unionT > 0.0f ? (inter / unionT) : 0.0f;
-                if (iouS > thr_) {
+                if (unionT > 0.0f && inter > thr_ * unionT) {
                     suppBUbf.SetValue(j, static_cast<uint8_t>(1));
                 }
             }
         }
-        // [P1] keep[M..N) 填 -1（csrc keep 预置 0，残留 0 会被 \keep >= 0\ 误判）。
+        // [P1 契约恢复（自 v2 精度优化版移植）] keep[M..N) 填 -1：csrc keep 张量全长 N
+        // 为 at::zeros 预置 0，尾部残留 0 会被 `keep >= 0` 掩码误判为有效索引 0。
+        // keep64Buf_ 64B = 8 × int64 作 -1 常量段整块 DMA 写出（块间内容不变无需逐块
+        // 同步，尾块按剩余字节数收窄；残差 8~56B 与 8B/256B 段均在实证可用面）。
         const int64_t tail = n - keepCnt;
         if (tail > 0) {
             constexpr int64_t NEG_CHUNK = 8;
@@ -1137,12 +1151,6 @@ private:
     int64_t N_pad_ = 0;
     int64_t N_sa_ = 0;
     int64_t N_padBm_ = 0; // [A5-opt r7] 掩码行宽（packed-bitmask 字节）= ceil(ceil(N/8)/32)*32
-    int64_t yCoreStride_ = 0;   // [A5-opt r9] per-core y-range 槽位宽（32B 对齐）
-    bool ySkipOn_ = false;      // [A5-opt r9] 块级 y 剪枝总开关（r10 平移下沉后暂禁用）
-    bool yCoordsOk_ = true;     // [A5-opt r9] 全核 |y| < 2^23-1 门控（flag byte1 汇总）
-    float maxOff_ = 1.0f;       // [A5-fix r10] mmcv 平移量基数 = max_coordinate + 1
-    float yMinArr_[16] = {0.0f}; // [A5-opt r9] 合并后块 y-range（本核副本）
-    float yMaxArr_[16] = {0.0f};
     int64_t nColBlocks_ = 0;
     int64_t W_ = 0;
     int64_t blockDim_ = 0;
@@ -1153,8 +1161,7 @@ private:
     float offsetF_ = 0.0f;
     uint32_t mode_ = 0;
     uint32_t scalarCache_ = 0;
-    TBuf<TPosition::VECCALC> scVecBuf_; // [A5-fix r10c] ShiftBox4 向量临时
-    bool segOn_ = false;                // [A5-opt r13] 段剪枝开关（段数 ≤64 时启用）
+    uint32_t probeMode_ = 0; // [u8-probe]
     bool idxNonDec_ = true;
 
     GlobalTensor<float> boxesGm_;
@@ -1165,12 +1172,6 @@ private:
     GlobalTensor<float> soaGm_;
     GlobalTensor<uint8_t> maskGm_;
     GlobalTensor<uint8_t> flagGm_;
-    GlobalTensor<float> yRangeGm_; // [A5-opt r9] per-core per-block y-range 区
-    GlobalTensor<float> maxGm_;    // [A5-fix r10] per-core 坐标 max 槽区（mmcv 平移数据依赖）
-    GlobalTensor<uint8_t> segGm_;  // [A5-opt r13b] 段表区（uint16 布局：segU[0]=segOn / [1..65]=segStart / [65..]=segOf）
-    GlobalTensor<uint16_t> segOfGm16_; // [A5-opt r13b] segU 的 uint16 DMA 视图（与 segGm_ 同区域偏移 264，元素数 segAllB_/2）
-    uint32_t segAllB_ = 0; // [A5-opt r13b] 段表区字节数 = ceil((65+N)*2 / 32) * 32（MTE pad 兜底）
-    TBuf<TPosition::VECCALC> segOfBuf_; // [A5-opt r13] segOf 全量载入（int16 视图）
 
     LocalTensor<float> zeroAll_;
     LocalTensor<float> offAll_;
@@ -1191,8 +1192,6 @@ private:
     TBuf<TPosition::VECCALC> maskRowBuf_;
     TBuf<TPosition::VECCALC> accBuf_;      // [A5-opt r8] 零掩码累加器
     TBuf<TPosition::VECCALC> prefetchBuf_; // [A5-opt r8] 贪心预取奇缓冲
-    TBuf<TPosition::VECCALC> yRangeBuf_;   // [A5-opt r9] per-core per-block y-range 累计/落盘
-    TBuf<TPosition::VECCALC> yMergeBuf_;   // [A5-opt r9] y-range 合并读缓冲
     TBuf<TPosition::VECCALC> keepStageBuf_;
     TBuf<TPosition::VECCALC> flagBuf_;
 
@@ -1206,6 +1205,15 @@ private:
     TBuf<TPosition::VECCALC> idxI32Buf_;
     TBuf<TPosition::VECCALC> scanBuf_;
 
+    // [u8-probe] 探测缓冲
+    TBuf<TPosition::VECCALC> pfaBuf_;
+    TBuf<TPosition::VECCALC> pfbBuf_;
+    TBuf<TPosition::VECCALC> pfcBuf_;
+    TBuf<TPosition::VECCALC> puaBuf_;
+    TBuf<TPosition::VECCALC> pubBuf_;
+    TBuf<TPosition::VECCALC> pucBuf_;
+    TBuf<TPosition::VECCALC> presBuf_;
+    __gm__ uint8_t *wsProbe_ = nullptr;
 
     event_t evMte2S_ = static_cast<event_t>(0);
     event_t evMte2V_ = static_cast<event_t>(0);
@@ -1217,12 +1225,11 @@ private:
     event_t evM3a_ = static_cast<event_t>(0);
     event_t evM3b_ = static_cast<event_t>(0);
     event_t evMte2V2_ = static_cast<event_t>(0); // [A5-opt r8] 预取奇缓冲 MTE2_V
-    event_t evSV_ = static_cast<event_t>(0);     // [A5-fix r10c] ShiftBox4 S→V
 };
 
 extern "C" __global__ __aicore__ void batched_nms(GM_ADDR boxes, GM_ADDR scores, GM_ADDR idxs,
-                                                  GM_ADDR scoreOrder, GM_ADDR keep, GM_ADDR num_out,
-                                                  GM_ADDR workspace, GM_ADDR tiling)
+                                                  GM_ADDR keep, GM_ADDR num_out, GM_ADDR workspace,
+                                                  GM_ADDR tiling)
 {
     GET_TILING_DATA(tilingData, tiling);
 #if __CCE_AICORE__ == 310
@@ -1230,6 +1237,6 @@ extern "C" __global__ __aicore__ void batched_nms(GM_ADDR boxes, GM_ADDR scores,
 #endif
     TPipe pipe;
     KernelBatchedNms op(&pipe);
-    op.Init(boxes, scores, idxs, scoreOrder, keep, num_out, workspace, &tilingData);
+    op.Init(boxes, scores, idxs, keep, num_out, workspace, &tilingData);
     op.Process();
 }
