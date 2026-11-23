@@ -90,6 +90,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const a
 at::Tensor npu_collision_segment(const at::Tensor &ego_traj, const at::Tensor &seg_pack, const at::Tensor &mask,
     double zero_compat_m, double default_value, bool latch_after_zero);
 at::Tensor npu_l2_distance(const at::Tensor& x1, const at::Tensor& x2);
+
+at::Tensor npu_delta2bbox(const at::Tensor &rois, const at::Tensor &deltas,
+                         std::vector<double> means, std::vector<double> stds,
+                         double wh_ratio_clip, int64_t max_h, int64_t max_w,
+                         bool clip_border, bool add_ctr_clamp, double ctr_clamp);
+
+std::tuple<at::Tensor, at::Tensor> npu_delta2bbox_backward(const at::Tensor &grad_output,
+    const at::Tensor &rois, const at::Tensor &deltas, std::vector<double> means,
+    std::vector<double> stds, double wh_ratio_clip, int64_t max_h, int64_t max_w,
+    bool clip_border, bool add_ctr_clamp, double ctr_clamp);
 at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10::optional<at::Tensor> &xyz,
     const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
 

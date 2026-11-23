@@ -37,7 +37,8 @@ __all__ = [
     "npu_fake_tensor_quant_inplace",
     "npu_fake_tensor_quant_with_axis",
 	"interpolation",
-    "npu_roi_align_rotated"
+    "npu_roi_align_rotated",
+    "delta2bbox"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -88,6 +89,7 @@ from .ops.kinectics import kinectics
 from .ops.interpolation import Interpolation, interpolation
 from .ops.npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated
 from ._C import unique_voxel
+from .ops.delta2bbox import delta2bbox
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))
