@@ -71,6 +71,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_collision_segment", &npu_collision_segment, "collision_segment NPU version");
     // npu_l2_distance
     m.def("npu_l2_distance", &npu_l2_distance);
+    // npu_delta2bbox
+    m.def("npu_delta2bbox", &npu_delta2bbox,
+          py::arg("rois"), py::arg("deltas"),
+          py::arg("means") = std::vector<double>{0, 0, 0, 0},
+          py::arg("stds") = std::vector<double>{1, 1, 1, 1},
+          py::arg("wh_ratio_clip") = 0.016,
+          py::arg("max_h") = 0, py::arg("max_w") = 0,
+          py::arg("clip_border") = true, py::arg("add_ctr_clamp") = false,
+          py::arg("ctr_clamp") = 32.0);
+    // npu_delta2bbox_backward（fwd/bwd 成对）
+    m.def("npu_delta2bbox_backward", &npu_delta2bbox_backward,
+          py::arg("grad_output"), py::arg("rois"), py::arg("deltas"),
+          py::arg("means") = std::vector<double>{0, 0, 0, 0},
+          py::arg("stds") = std::vector<double>{1, 1, 1, 1},
+          py::arg("wh_ratio_clip") = 0.016,
+          py::arg("max_h") = 0, py::arg("max_w") = 0,
+          py::arg("clip_border") = true, py::arg("add_ctr_clamp") = false,
+          py::arg("ctr_clamp") = 32.0);
     // npu_grouping
     m.def("npu_grouping", &npu_grouping, "npu_grouping NPU version");
     // nms_rotated_dist
