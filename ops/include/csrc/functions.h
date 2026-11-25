@@ -100,6 +100,10 @@ std::tuple<at::Tensor, at::Tensor> npu_delta2bbox_backward(const at::Tensor &gra
     const at::Tensor &rois, const at::Tensor &deltas, std::vector<double> means,
     std::vector<double> stds, double wh_ratio_clip, int64_t max_h, int64_t max_w,
     bool clip_border, bool add_ctr_clamp, double ctr_clamp);
+
+at::Tensor npu_bbox2delta(const at::Tensor& proposals, const at::Tensor& gt,
+                          std::vector<double> means, std::vector<double> stds);
+
 at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10::optional<at::Tensor> &xyz,
     const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
 

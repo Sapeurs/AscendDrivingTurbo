@@ -81,6 +81,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("clip_border") = true, py::arg("add_ctr_clamp") = false,
           py::arg("ctr_clamp") = 32.0);
     // npu_delta2bbox_backward（fwd/bwd 成对）
+    // npu_bbox2delta
+    m.def("npu_bbox2delta", &npu_bbox2delta,
+          py::arg("proposals"), py::arg("gt"),
+          py::arg("means") = std::vector<double>{0, 0, 0, 0},
+          py::arg("stds") = std::vector<double>{1, 1, 1, 1});
     m.def("npu_delta2bbox_backward", &npu_delta2bbox_backward,
           py::arg("grad_output"), py::arg("rois"), py::arg("deltas"),
           py::arg("means") = std::vector<double>{0, 0, 0, 0},
