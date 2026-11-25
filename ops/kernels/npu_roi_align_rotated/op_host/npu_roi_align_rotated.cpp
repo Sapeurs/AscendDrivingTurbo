@@ -104,37 +104,41 @@ static ge::graphStatus TilingForNpuRoiAlignRotated(gert::TilingContext *context)
     }
 
     uint32_t tail_num = rois_num_aligned - rois_num; // 获取计算完成后需要丢弃的rois数目
-#if __DRIVING_HOST_AICORE__ == 310
-    // A5(ascend950)：无条件按均分对齐计算，per_Score/per_Lcore 为 0 时缩减 BLOCK_DIM
-    uint32_t rois_num_per_Score = (rois_num_aligned / BLOCK_DIM / ALIGN_VALUE) * ALIGN_VALUE;
-    uint32_t rois_num_per_Lcore = rois_num_per_Score + ALIGN_VALUE;
-    uint32_t Score_num = (BLOCK_DIM * (ALIGN_VALUE + rois_num_per_Score) - rois_num_aligned) / ALIGN_VALUE;
-    uint32_t Lcore_num = BLOCK_DIM - Score_num;
-
-    if (rois_num_per_Score == 0) {
-        BLOCK_DIM = BLOCK_DIM - Score_num;
-    }
-    if (rois_num_per_Lcore == 0) {
-        BLOCK_DIM = BLOCK_DIM - Lcore_num;
-    }
-#else
+    // 运行时按 soc 版本分发：同一份 host 库同时编入 A2/A3 与 A5 两套切分逻辑。
+    // 注意：本文件中 PlatformAscendC 对象名为 platform_info（ascendplatformInfo 是
+    // op_host/npu_roi_align_rotated_grad.cpp 中的命名，两文件不可混用）。
     uint32_t rois_num_per_Score;
     uint32_t rois_num_per_Lcore;
     uint32_t Score_num;
     uint32_t Lcore_num;
-    if (rois_num < BLOCK_DIM * ALIGN_VALUE) {
-        BLOCK_DIM = std::min(BLOCK_DIM, rois_num);
-        rois_num_per_Score = rois_num / BLOCK_DIM;
-        Lcore_num = rois_num % BLOCK_DIM;
-        rois_num_per_Lcore = rois_num_per_Score + 1;
-        Score_num = BLOCK_DIM - Lcore_num;
-    } else {
+    const bool isA5 = (platform_info.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950);
+    if (isA5) {
+        // A5(ascend950)：无条件按均分对齐计算，per_Score/per_Lcore 为 0 时缩减 BLOCK_DIM
         rois_num_per_Score = (rois_num_aligned / BLOCK_DIM / ALIGN_VALUE) * ALIGN_VALUE;
         rois_num_per_Lcore = rois_num_per_Score + ALIGN_VALUE;
         Score_num = (BLOCK_DIM * (ALIGN_VALUE + rois_num_per_Score) - rois_num_aligned) / ALIGN_VALUE;
         Lcore_num = BLOCK_DIM - Score_num;
+
+        if (rois_num_per_Score == 0) {
+            BLOCK_DIM = BLOCK_DIM - Score_num;
+        }
+        if (rois_num_per_Lcore == 0) {
+            BLOCK_DIM = BLOCK_DIM - Lcore_num;
+        }
+    } else {
+        if (rois_num < BLOCK_DIM * ALIGN_VALUE) {
+            BLOCK_DIM = std::min(BLOCK_DIM, rois_num);
+            rois_num_per_Score = rois_num / BLOCK_DIM;
+            Lcore_num = rois_num % BLOCK_DIM;
+            rois_num_per_Lcore = rois_num_per_Score + 1;
+            Score_num = BLOCK_DIM - Lcore_num;
+        } else {
+            rois_num_per_Score = (rois_num_aligned / BLOCK_DIM / ALIGN_VALUE) * ALIGN_VALUE;
+            rois_num_per_Lcore = rois_num_per_Score + ALIGN_VALUE;
+            Score_num = (BLOCK_DIM * (ALIGN_VALUE + rois_num_per_Score) - rois_num_aligned) / ALIGN_VALUE;
+            Lcore_num = BLOCK_DIM - Score_num;
+        }
     }
-#endif
 
     float input_size = float(channels_aligned) / ALIGN_VALUE;
     uint32_t input_buffer_size = ceil(input_size) * ALIGN_VALUE * sizeof(float);
