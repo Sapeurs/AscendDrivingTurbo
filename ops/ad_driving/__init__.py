@@ -90,6 +90,7 @@ from .ops.interpolation import Interpolation, interpolation
 from .ops.npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated
 from ._C import unique_voxel
 from .ops.delta2bbox import delta2bbox
+from .ops.bbox2delta import bbox2delta
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))
