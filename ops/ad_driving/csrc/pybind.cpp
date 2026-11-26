@@ -57,6 +57,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gru_forward", &gru_forward);
     m.def("gru_backward", &gru_backward);
     m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
+    m.def("batch_norm_elemt_backward", &batch_norm_elemt_backward, "batch_norm_elemt_backward NPU version");
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
     m.def("npu_sine_positional_encoding", &npu_sine_positional_encoding);
     m.def("npu_farthest_point_sampling", &npu_farthest_point_sampling, "npu_farthest_point_sampling NPU version");

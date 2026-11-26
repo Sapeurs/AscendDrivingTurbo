@@ -68,6 +68,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
 
+at::Tensor batch_norm_elemt_backward(
+    const at::Tensor& grad_out, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& invstd, const c10::optional<at::Tensor>& weight,
+    const at::Tensor& sum_dy, const at::Tensor& sum_dy_xmu, const at::Tensor& count);
+
 at::Tensor npu_farthest_point_sampling(const at::Tensor& xyz, const at::Tensor& offset, const at::Tensor& new_offset);
 
 std::tuple<at::Tensor, at::Tensor> npu_knn_query(const at::Tensor& xyz, const at::Tensor& new_xyz,

@@ -38,7 +38,8 @@ __all__ = [
     "npu_fake_tensor_quant_with_axis",
 	"interpolation",
     "npu_roi_align_rotated",
-    "delta2bbox"
+    "delta2bbox",
+    "batch_norm_elemt_backward"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -91,6 +92,7 @@ from .ops.npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align
 from ._C import unique_voxel
 from .ops.delta2bbox import delta2bbox
 from .ops.bbox2delta import bbox2delta
+from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))
