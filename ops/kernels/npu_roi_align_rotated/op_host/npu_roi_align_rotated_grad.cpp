@@ -30,12 +30,12 @@ const uint32_t OUTPUT_GRAD_INPUT = 0;
 
 const uint32_t WORKSAPCE_16MBYTE_SIZE = 16 * 1024 * 1024;
 const uint32_t PARALLEL_MODE_ROI = 0;
-#if !(__DRIVING_HOST_AICORE__ == 310) // A2/A3：parallelMode 任务切分专用常量（A5 kernel 为简单均分方案，不使用）
+// A2/A3 分支专用的 parallelMode 任务切分常量；A5 分支不使用。
+// 芯片判定改为运行期按平台信息判断（见 TilingFunc），这些常量需始终可见。
 const uint32_t LARGE_ROI_OUTER_ATOMIC_THRESHOLD = 1024;
 const uint32_t PARALLEL_MODE_POOLED_ROW = 1;
 const uint32_t PARALLEL_MODE_LARGE_ROI = 2;
 const uint32_t PARALLEL_MODE_POOLED_ROW_GROUP = 4;
-#endif
 } // namespace
 
 namespace optiling {
@@ -104,48 +104,54 @@ static ge::graphStatus TilingFuncForNpuRoiAlignRotatedGrad(gert::TilingContext *
     uint32_t parallelMode;
     uint32_t coreRoisNums;
     uint32_t coreRoisTail;
-#if __DRIVING_HOST_AICORE__ == 310
-    // A5(ascend950)：kernel 为整块读方案，按 boxSize 均分任务。
-    // [fix] blockDim 按 boxSize 缩减（对齐 A2/A3 分支写法）：rois 数常远小于 AIV 核数，
-    // 全量核启动产生大量空核，且尾核 CopyIn 8 对齐补齐段越过 rois 尾部（MTE2 读越界面）。
-    parallelMode = PARALLEL_MODE_ROI;
-    usedCoreNum = (boxSize == 0) ? 1 : ((boxSize < coreNum) ? boxSize : coreNum);
-    context->SetBlockDim(usedCoreNum);
-    coreRoisNums = boxSize / usedCoreNum;
-    coreRoisTail = boxSize % usedCoreNum;
-#else
-    parallelMode = PARALLEL_MODE_ROI;
-    uint64_t pooledArea = static_cast<uint64_t>(pooledHeight) * static_cast<uint64_t>(pooledWidth);
-    bool enableRowSplit = samplingRatio >= 3 && pooledArea > 8;
-    enableRowSplit = enableRowSplit || (samplingRatio == 2 && pooledArea > 25);
-    enableRowSplit = enableRowSplit || (samplingRatio == 1 && pooledArea >= 50);
-    bool enableAdaptiveRowSplit = samplingRatio == 0 && pooledArea >= 49 && boxSize > 1 && boxSize <= 16;
-    bool enableSmallRoiRowSplit = samplingRatio == 2 && pooledArea >= 49 && boxSize > 1 && boxSize <= 64;
-    if (boxSize >= LARGE_ROI_OUTER_ATOMIC_THRESHOLD) {
-        parallelMode = PARALLEL_MODE_LARGE_ROI;
-    } else if (samplingRatio > 0 && pooledArea == 1) {
-        parallelMode = PARALLEL_MODE_POOLED_ROW_GROUP;
-    } else if (enableAdaptiveRowSplit || enableSmallRoiRowSplit ||
-        (boxSize > 1 && boxSize <= 16 && enableRowSplit && (boxSize < coreNum || pooledHeight < 8))) {
-        parallelMode = PARALLEL_MODE_POOLED_ROW;
+
+    // 运行期按真实 SOC 判定 A5(ascend950) / A2/A3(910B/910_93)。
+    // 不再依赖构建期宏 __DRIVING_HOST_AICORE__：A5 上若该宏未定义，host 会误走 A2/A3 tiling，
+    // 而 A5 kernel 把 coreRoisNums/coreRoisTail 当 ROI 数解释，POOLED_ROW 下会越界读写。
+    const bool isA5 = (ascendplatformInfo.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950);
+    if (isA5) {
+        // A5(ascend950)：kernel 为整块读方案，按 boxSize 均分任务。
+        // [fix] blockDim 按 boxSize 缩减（对齐 A2/A3 分支写法）：rois 数常远小于 AIV 核数，
+        // 全量核启动产生大量空核，且尾核 CopyIn 8 对齐补齐段越过 rois 尾部（MTE2 读越界面）。
+        parallelMode = PARALLEL_MODE_ROI;
+        usedCoreNum = (boxSize == 0) ? 1 : ((boxSize < coreNum) ? boxSize : coreNum);
+        context->SetBlockDim(usedCoreNum);
+        coreRoisNums = boxSize / usedCoreNum;
+        coreRoisTail = boxSize % usedCoreNum;
+    } else {
+        // A2/A3(910B/910_93)：parallelMode 任务切分。
+        parallelMode = PARALLEL_MODE_ROI;
+        uint64_t pooledArea = static_cast<uint64_t>(pooledHeight) * static_cast<uint64_t>(pooledWidth);
+        bool enableRowSplit = samplingRatio >= 3 && pooledArea > 8;
+        enableRowSplit = enableRowSplit || (samplingRatio == 2 && pooledArea > 25);
+        enableRowSplit = enableRowSplit || (samplingRatio == 1 && pooledArea >= 50);
+        bool enableAdaptiveRowSplit = samplingRatio == 0 && pooledArea >= 49 && boxSize > 1 && boxSize <= 16;
+        bool enableSmallRoiRowSplit = samplingRatio == 2 && pooledArea >= 49 && boxSize > 1 && boxSize <= 64;
+        if (boxSize >= LARGE_ROI_OUTER_ATOMIC_THRESHOLD) {
+            parallelMode = PARALLEL_MODE_LARGE_ROI;
+        } else if (samplingRatio > 0 && pooledArea == 1) {
+            parallelMode = PARALLEL_MODE_POOLED_ROW_GROUP;
+        } else if (enableAdaptiveRowSplit || enableSmallRoiRowSplit ||
+            (boxSize > 1 && boxSize <= 16 && enableRowSplit && (boxSize < coreNum || pooledHeight < 8))) {
+            parallelMode = PARALLEL_MODE_POOLED_ROW;
+        }
+        uint32_t rowGroupSize = 2;
+        uint64_t totalTaskNum = boxSize;
+        if (parallelMode == PARALLEL_MODE_POOLED_ROW) {
+            totalTaskNum = static_cast<uint64_t>(boxSize) * static_cast<uint64_t>(pooledHeight);
+        } else if (parallelMode == PARALLEL_MODE_POOLED_ROW_GROUP) {
+            uint32_t rowGroupNum = static_cast<uint32_t>((pooledHeight + rowGroupSize - 1) / rowGroupSize);
+            totalTaskNum = static_cast<uint64_t>(boxSize) * static_cast<uint64_t>(rowGroupNum);
+        }
+        if (totalTaskNum > UINT32_MAX) {
+            return ge::GRAPH_FAILED;
+        }
+        uint32_t totalTaskNumU32 = static_cast<uint32_t>(totalTaskNum);
+        usedCoreNum = totalTaskNumU32 == 0 ? 1 : (totalTaskNumU32 < coreNum ? totalTaskNumU32 : coreNum);
+        context->SetBlockDim(usedCoreNum);
+        coreRoisNums = totalTaskNumU32 / usedCoreNum;
+        coreRoisTail = totalTaskNumU32 % usedCoreNum;
     }
-    uint32_t rowGroupSize = 2;
-    uint64_t totalTaskNum = boxSize;
-    if (parallelMode == PARALLEL_MODE_POOLED_ROW) {
-        totalTaskNum = static_cast<uint64_t>(boxSize) * static_cast<uint64_t>(pooledHeight);
-    } else if (parallelMode == PARALLEL_MODE_POOLED_ROW_GROUP) {
-        uint32_t rowGroupNum = static_cast<uint32_t>((pooledHeight + rowGroupSize - 1) / rowGroupSize);
-        totalTaskNum = static_cast<uint64_t>(boxSize) * static_cast<uint64_t>(rowGroupNum);
-    }
-    if (totalTaskNum > UINT32_MAX) {
-        return ge::GRAPH_FAILED;
-    }
-    uint32_t totalTaskNumU32 = static_cast<uint32_t>(totalTaskNum);
-    usedCoreNum = totalTaskNumU32 == 0 ? 1 : (totalTaskNumU32 < coreNum ? totalTaskNumU32 : coreNum);
-    context->SetBlockDim(usedCoreNum);
-    coreRoisNums = totalTaskNumU32 / usedCoreNum;
-    coreRoisTail = totalTaskNumU32 % usedCoreNum;
-#endif
 
     tiling.set_coreRoisNums(coreRoisNums);
     tiling.set_coreRoisTail(coreRoisTail);
@@ -169,11 +175,17 @@ static ge::graphStatus TilingFuncForNpuRoiAlignRotatedGrad(gert::TilingContext *
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
+    // [fix][A5] kernel 侧只有 SetSysWorkspace(workspace)，没有 GetUserWorkspace，
+    // 因此声明的 workspace 必须严格等于平台真实的库 API 预留值。
+    // 原写法沿用 DrivingSDK 的硬编码 16MB（910B 上 GetLibApiWorkSpaceSize() 恰为 16MB，
+    // 故一直未暴露）；ascend950 上该等价关系不成立，会导致 aclnn 两段式 workspace
+    // 校验不一致（第二段报 EZ1010：传入值 < 所需值）。
+    size_t sysWorkspaceSize = ascendplatformInfo.GetLibApiWorkSpaceSize();
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     if (currentWorkspace == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    currentWorkspace[0] = WORKSAPCE_16MBYTE_SIZE;
+    currentWorkspace[0] = sysWorkspaceSize;
     return ge::GRAPH_SUCCESS;
 }
 }
