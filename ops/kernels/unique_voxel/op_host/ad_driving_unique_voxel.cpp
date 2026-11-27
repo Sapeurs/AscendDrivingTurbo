@@ -11,7 +11,7 @@
  
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
-#include "unique_voxel_tiling.h"
+#include "ad_driving_unique_voxel_tiling.h"
  
 namespace {
 constexpr size_t POINT_IDX = 0;
@@ -36,7 +36,7 @@ int32_t AlignUp(int32_t a, int32_t b)
     return (a + b - 1) / b * b;
 }
  
-ge::graphStatus TaskSchedule(gert::TilingContext* context, optiling::UniqueVoxelTilingData& tilingData)
+ge::graphStatus TaskSchedule(gert::TilingContext* context, optiling::AdDrivingUniqueVoxelTilingData& tilingData)
 {
     auto platformInfo = context->GetPlatformInfo();
     if (!platformInfo) {
@@ -82,7 +82,7 @@ ge::graphStatus TaskSchedule(gert::TilingContext* context, optiling::UniqueVoxel
     return ge::GRAPH_SUCCESS;
 }
  
-ge::graphStatus AddWorkspace(gert::TilingContext* context, optiling::UniqueVoxelTilingData& tilingData)
+ge::graphStatus AddWorkspace(gert::TilingContext* context, optiling::AdDrivingUniqueVoxelTilingData& tilingData)
 {
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
@@ -99,13 +99,13 @@ ge::graphStatus AddWorkspace(gert::TilingContext* context, optiling::UniqueVoxel
  
  
 namespace optiling {
-static ge::graphStatus TilingForUniqueVoxel(gert::TilingContext* context)
+static ge::graphStatus TilingForAdDrivingUniqueVoxel(gert::TilingContext* context)
 {
     if (!context) {
         return ge::GRAPH_FAILED;
     }
  
-    UniqueVoxelTilingData tilingData;
+    AdDrivingUniqueVoxelTilingData tilingData;
  
     if (TaskSchedule(context, tilingData) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
@@ -127,7 +127,7 @@ static ge::graphStatus TilingForUniqueVoxel(gert::TilingContext* context)
  
  
 namespace ge {
-static ge::graphStatus InferShapeForUniqueVoxel(gert::InferShapeContext* context)
+static ge::graphStatus InferShapeForAdDrivingUniqueVoxel(gert::InferShapeContext* context)
 {
     const gert::Shape* pointShape = context->GetInputShape(POINT_IDX);
     gert::Shape* uniVoxShape = context->GetOutputShape(0);
@@ -147,7 +147,7 @@ static ge::graphStatus InferShapeForUniqueVoxel(gert::InferShapeContext* context
     return GRAPH_SUCCESS;
 }
  
-static ge::graphStatus InferDataTypeForUniqueVoxel(gert::InferDataTypeContext* context)
+static ge::graphStatus InferDataTypeForAdDrivingUniqueVoxel(gert::InferDataTypeContext* context)
 {
     context->SetOutputDataType(0, ge::DT_INT32);
     context->SetOutputDataType(1, ge::DT_INT32);
@@ -158,9 +158,9 @@ static ge::graphStatus InferDataTypeForUniqueVoxel(gert::InferDataTypeContext* c
 } // namespace ge
  
 namespace ops {
-class UniqueVoxel : public OpDef {
+class AdDrivingUniqueVoxel : public OpDef {
 public:
-    explicit UniqueVoxel(const char* name) : OpDef(name)
+    explicit AdDrivingUniqueVoxel(const char* name) : OpDef(name)
     {
         this->Input("voxels")
             .ParamType(REQUIRED)
@@ -211,8 +211,8 @@ public:
             .UnknownShapeFormat({ge::FORMAT_ND})
             .AutoContiguous();
  
-        this->SetInferShape(ge::InferShapeForUniqueVoxel).SetInferDataType(ge::InferDataTypeForUniqueVoxel);
-        this->AICore().SetTiling(optiling::TilingForUniqueVoxel);
+        this->SetInferShape(ge::InferShapeForAdDrivingUniqueVoxel).SetInferDataType(ge::InferDataTypeForAdDrivingUniqueVoxel);
+        this->AICore().SetTiling(optiling::TilingForAdDrivingUniqueVoxel);
          this->AICore().AddConfig("ascend910b");
          this->AICore().AddConfig("ascend910_93");
 #if __DRIVING_HOST_AICORE__ == 310
@@ -221,5 +221,5 @@ public:
      }
  };
  
- OP_ADD(UniqueVoxel);
+ OP_ADD(AdDrivingUniqueVoxel);
 } // namespace ops

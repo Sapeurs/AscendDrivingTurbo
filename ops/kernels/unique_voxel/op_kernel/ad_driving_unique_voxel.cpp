@@ -10,12 +10,12 @@ constexpr int32_t BUFFER_NUM = 2;
 constexpr int32_t MOVE_BYTE = 160 * 1024;
 constexpr int32_t MOVE_NUM = MOVE_BYTE / B32_BYTE_SIZE;
  
-class UniqueVoxelKernel {
+class AdDrivingUniqueVoxelKernel {
 public:
-    __aicore__ inline UniqueVoxelKernel() = delete;
-    __aicore__ inline ~UniqueVoxelKernel() = default;
-    __aicore__ inline UniqueVoxelKernel(GM_ADDR voxels, GM_ADDR idxs, GM_ADDR argsortIdxs, GM_ADDR uniVoxs,
-        GM_ADDR uniIdxs, GM_ADDR uniArgsortIdxs, GM_ADDR voxNum, GM_ADDR workspace, const UniqueVoxelTilingData& tiling)
+    __aicore__ inline AdDrivingUniqueVoxelKernel() = delete;
+    __aicore__ inline ~AdDrivingUniqueVoxelKernel() = default;
+    __aicore__ inline AdDrivingUniqueVoxelKernel(GM_ADDR voxels, GM_ADDR idxs, GM_ADDR argsortIdxs, GM_ADDR uniVoxs,
+        GM_ADDR uniIdxs, GM_ADDR uniArgsortIdxs, GM_ADDR voxNum, GM_ADDR workspace, const AdDrivingUniqueVoxelTilingData& tiling)
         : blkIdx_(GetBlockIdx()), usedBlkNum_(tiling.usedBlkNum), avgTasks_(tiling.avgTasks),
           tailTasks_(tiling.tailTasks), totalTasks_(tiling.totalTasks), avgPts_(tiling.avgPts), tailPts_(tiling.tailPts)
     {
@@ -110,7 +110,7 @@ private:
     __aicore__ inline void CompactOutput();
 };
  
-__aicore__ inline void UniqueVoxelKernel::Process()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::Process()
 {
     int32_t i = 0;
     if (IsFirstTask()) {
@@ -147,7 +147,7 @@ __aicore__ inline void UniqueVoxelKernel::Process()
 }
  
 template<bool is_head, bool is_tail>
-__aicore__ inline void UniqueVoxelKernel::DoProcess()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::DoProcess()
 {
     CopyIn<is_tail>();
     Compute<is_head, is_tail>();
@@ -155,7 +155,7 @@ __aicore__ inline void UniqueVoxelKernel::DoProcess()
 }
  
 template<bool is_tail>
-__aicore__ inline void UniqueVoxelKernel::CopyIn()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::CopyIn()
 {
     // we need to pad -1 for tail
     LocalTensor<int32_t> inT = inQue_.AllocTensor<int32_t>();
@@ -182,7 +182,7 @@ __aicore__ inline void UniqueVoxelKernel::CopyIn()
 }
  
 template<bool is_head, bool is_tail>
-__aicore__ inline void UniqueVoxelKernel::Compute()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::Compute()
 {
     LocalTensor<int32_t> voxT = inQue_.DeQue<int32_t>();
     LocalTensor<int32_t> voxA = voxT[0];
@@ -228,7 +228,7 @@ __aicore__ inline void UniqueVoxelKernel::Compute()
 }
  
 template<bool is_head>
-__aicore__ inline void UniqueVoxelKernel::CopyOut()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::CopyOut()
 {
     LocalTensor<int32_t> uniT = uniQue_.DeQue<int32_t>();
     LocalTensor<int32_t> uniVoxT = uniT[0];
@@ -266,7 +266,7 @@ __aicore__ inline void UniqueVoxelKernel::CopyOut()
     uniQue_.FreeTensor(uniT);
 }
  
-__aicore__ inline void UniqueVoxelKernel::CopyVoxel()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::CopyVoxel()
 {
     // copy voxel count to workspace
     LocalTensor<int32_t> cntT = uniQue_.AllocTensor<int32_t>();
@@ -276,7 +276,7 @@ __aicore__ inline void UniqueVoxelKernel::CopyVoxel()
     uniQue_.FreeTensor(cntT);
 }
  
-__aicore__ inline void UniqueVoxelKernel::CompactOutput()
+__aicore__ inline void AdDrivingUniqueVoxelKernel::CompactOutput()
 {
     if (blkIdx_ == 0) {
         TPipe pipe;
@@ -327,10 +327,10 @@ __aicore__ inline void UniqueVoxelKernel::CompactOutput()
     }
 }
  
-extern "C" __global__ __aicore__ void unique_voxel(GM_ADDR voxels, GM_ADDR idxs, GM_ADDR argsortIdxs, GM_ADDR uniVoxs,
+extern "C" __global__ __aicore__ void ad_driving_unique_voxel(GM_ADDR voxels, GM_ADDR idxs, GM_ADDR argsortIdxs, GM_ADDR uniVoxs,
     GM_ADDR uniIdxs, GM_ADDR uniArgsortIdxs, GM_ADDR voxNum, GM_ADDR workspace, GM_ADDR tiling)
 {
     GET_TILING_DATA(tilingData, tiling);
-    UniqueVoxelKernel op(voxels, idxs, argsortIdxs, uniVoxs, uniIdxs, uniArgsortIdxs, voxNum, workspace, tilingData);
+    AdDrivingUniqueVoxelKernel op(voxels, idxs, argsortIdxs, uniVoxs, uniIdxs, uniArgsortIdxs, voxNum, workspace, tilingData);
     op.Process();
 }

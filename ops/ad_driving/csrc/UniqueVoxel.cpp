@@ -39,7 +39,7 @@ std::tuple<int32_t, at::Tensor, at::Tensor, at::Tensor, at::Tensor> unique_voxel
     at::Tensor uni_indices = at::empty({num_points + 1}, voxels.options().dtype(at::kInt));
     at::Tensor uni_argsort_indices = at::empty({num_points + 1}, voxels.options().dtype(at::kInt));
     at::Tensor num_voxels = at::empty({1}, voxels.options().dtype(at::kInt));
-    EXEC_NPU_CMD_SYNC(aclnnUniqueVoxel, sorted_voxels, indices, argsort_indices, uni_voxels, uni_indices,
+    EXEC_NPU_CMD_SYNC(aclnnAdDrivingUniqueVoxel, sorted_voxels, indices, argsort_indices, uni_voxels, uni_indices,
         uni_argsort_indices, num_voxels);
  
     int32_t num_voxels_ = num_voxels.item().toInt();
