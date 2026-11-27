@@ -13,6 +13,7 @@ __all__ = [
     "solve_triangular",
     "farthest_point_sampling",
     "npu_sine_positional_encoding",
+    "npu_pos2posemb2d",
     "knn_query",
     "grouping",
     "kinectics",
@@ -72,6 +73,7 @@ from .ops.gru import npu_gru_forward
 from .ops.cloud_solve_inv import cloud_solve_inv
 from .ops.solve_triangular import solve_triangular
 from .ops.npu_sine_positional_encoding import npu_sine_positional_encoding
+from .ops.npu_pos2posemb2d import npu_pos2posemb2d
 from .ops.knn_query import knn_query
 from .ops.grouping import grouping
 from .ops.collision_segment import collision_segment, collision_segment_lane, collision_segment_occ

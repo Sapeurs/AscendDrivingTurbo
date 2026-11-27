@@ -60,6 +60,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("batch_norm_elemt_backward", &batch_norm_elemt_backward, "batch_norm_elemt_backward NPU version");
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
     m.def("npu_sine_positional_encoding", &npu_sine_positional_encoding);
+    // npu_pos2posemb2d（MV2D pos2posemb2d；num_pos_feats/temperature 默认值与参考实现一致）
+    m.def("npu_pos2posemb2d", &npu_pos2posemb2d, "npu_pos2posemb2d NPU version",
+        py::arg("pos"), py::arg("num_pos_feats") = 128, py::arg("temperature") = 20.0);
     m.def("npu_farthest_point_sampling", &npu_farthest_point_sampling, "npu_farthest_point_sampling NPU version");
     m.def("npu_kinectics", &npu_kinectics);
     // npu_knn_query: pad_start defaults to false for v1 backward compatibility (v2 padding = batch start index, queryandgroup D4)
