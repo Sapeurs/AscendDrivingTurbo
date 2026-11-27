@@ -116,6 +116,8 @@ at::Tensor npu_bbox2delta(const at::Tensor& proposals, const at::Tensor& gt,
 at::Tensor npu_grouping(const at::Tensor &idx, const at::Tensor &feat, const c10::optional<at::Tensor> &xyz,
     const c10::optional<at::Tensor> &new_xyz, bool with_xyz);
 
+std::tuple<at::Tensor, at::Tensor> nms_rotated(const at::Tensor &boxes, double threshold);
+
 std::tuple<at::Tensor, at::Tensor> nms_rotated_dist(const at::Tensor &boxes, double threshold);
 
 std::tuple<at::Tensor, at::Tensor> batched_nms(const at::Tensor &boxes, const at::Tensor &scores,

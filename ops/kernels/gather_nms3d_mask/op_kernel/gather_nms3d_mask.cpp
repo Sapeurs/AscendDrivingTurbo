@@ -1,11 +1,9 @@
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2023-2024. All rights reserved.
- *
- * This sample is a very basic sample that implements vector add on Ascend plaform.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  */
 #include "kernel_operator.h"
 using namespace AscendC;
-constexpr int32_t BUFFER_NUM = 2;
+constexpr int32_t BUFFER_NUM = 1;
 constexpr int32_t BUF_SIZE_UNIT = 32;
 constexpr int32_t NUM_SIZE = 1;
 
@@ -31,8 +29,6 @@ class KernelGatherNms3dMask {
     }
     __aicore__ inline void Process() {
         InitCmp();
-        PipeBarrier<PIPE_ALL>();
-
         for (int32_t i = 0; i < box_num; ++i) {
             if (maskTemp.GetValue(i) == 1) {
                 SaveKeep(i);
@@ -40,8 +36,6 @@ class KernelGatherNms3dMask {
                 Compute(i);
             }
         }
-
-        PipeBarrier<PIPE_ALL>();
         EndCmp();
     }
 
@@ -50,31 +44,24 @@ class KernelGatherNms3dMask {
         maskTemp = maskBuf.Get<int16_t>();
         keepTemp = keepBuf.Get<int16_t>();
         Duplicate(maskTemp, static_cast<int16_t>(1), mask_size);
-        Duplicate(keepTemp, static_cast<int16_t>(0), mask_size);
+        Duplicate(keepTemp, static_cast<int16_t>(-1), mask_size);
+        pipe_barrier(PIPE_ALL);
         DataCopyParams copyParams{1, static_cast<uint16_t>(box_num * sizeof(int16_t)), 0, 0};
         DataCopyPadParams padParams{false, 0, 2, 0};
-
-        SetFlag<HardEvent::V_MTE2>(0);
-        WaitFlag<HardEvent::V_MTE2>(0);
-
         DataCopyPad(maskTemp, maskGm, copyParams, padParams);
+        pipe_barrier(PIPE_ALL);
     }
     __aicore__ inline void CopyIn(int32_t idx) {
         LocalTensor<int16_t> maskLocal = inQueueMask.AllocTensor<int16_t>();
-        Duplicate(maskLocal, static_cast<int16_t>(1), mask_size);
         DataCopyParams copyParams{1, static_cast<uint16_t>(box_num * sizeof(int16_t)), 0, 0};
         DataCopyPadParams padParams{false, 0, 0, 2};
-
-        SetFlag<HardEvent::V_MTE2>(0);
-        WaitFlag<HardEvent::V_MTE2>(0);
-
         DataCopyPad(maskLocal, maskGm[idx * mask_num], copyParams, padParams);
         inQueueMask.EnQue(maskLocal);
     }
     __aicore__ inline void Compute(int32_t idx) {
         LocalTensor<int16_t> maskLocal = inQueueMask.DeQue<int16_t>();
-        maskTemp = maskLocal & maskTemp;
-        PipeBarrier<PIPE_ALL>();
+        And(maskTemp, maskLocal, maskTemp, mask_size);
+        pipe_barrier(PIPE_ALL);
         inQueueMask.FreeTensor(maskLocal);
     }
     __aicore__ inline void SaveKeep(int32_t idx) {
@@ -82,15 +69,13 @@ class KernelGatherNms3dMask {
         keep_num = keep_num + 1;
     }
     __aicore__ inline void EndCmp() {
+        pipe_barrier(PIPE_ALL);
         DataCopyParams copyMaskParams{1, static_cast<uint16_t>(box_num * sizeof(int16_t)), 0, 0};
         DataCopyPad(keepGm, keepTemp, copyMaskParams);
         LocalTensor<int16_t> numOutLocal = numOutBuf.Get<int16_t>();
         numOutLocal.SetValue(0, keep_num);
+        pipe_barrier(PIPE_ALL);
         DataCopyParams copyNumParams{1, static_cast<uint16_t>(NUM_SIZE * sizeof(int16_t)), 0, 0};
-
-        SetFlag<HardEvent::S_MTE3>(0);
-        WaitFlag<HardEvent::S_MTE3>(0);
-
         DataCopyPad(numOutGm, numOutLocal, copyNumParams);
     }
 

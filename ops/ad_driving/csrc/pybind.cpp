@@ -100,6 +100,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("ctr_clamp") = 32.0);
     // npu_grouping
     m.def("npu_grouping", &npu_grouping, "npu_grouping NPU version");
+    // nms_rotated (optimized: vectorized boxes_overlap_bev_v1 + gather_nms3d_mask)
+    m.def("nms_rotated", &nms_rotated);
     // nms_rotated_dist
     m.def("nms_rotated_dist", &nms_rotated_dist);
     m.def("batched_nms", &batched_nms);
