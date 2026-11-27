@@ -45,3 +45,4 @@ from .furthestsampling import FurthestSampling, furthestsampling  # noqa: F401
 from .max_pool2d import npu_max_pool2d, npu_lmax, npu_lmin, npu_local_max_min  # noqa: F401
 from .npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated  # noqa: F401
 from .batch_norm_elemt_backward import batch_norm_elemt_backward  # noqa: F401
+from .nms_rotated import nms_rotated  # noqa: F401
