@@ -86,6 +86,10 @@ at::Tensor solve_triangular(const at::Tensor &A, const at::Tensor &B, bool upper
 at::Tensor npu_sine_positional_encoding(const at::Tensor& mask, int num_feats,
      double temperature, double scale, double offset, double eps, bool normalize);
 
+// pos2posemb2d（MV2D MixedCrossAttention.pos2posemb2d 同构）：
+// pos [..., 2] fp32（最后一维 x/y），输出 [..., 2*num_pos_feats] fp32，行内 = concat(emb_y, emb_x)
+at::Tensor npu_pos2posemb2d(const at::Tensor& pos, int num_pos_feats, double temperature);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_kinectics(const at::Tensor& x,
     const at::Tensor& y, const at::Tensor& theta,
     const at::Tensor& v_r, const at::Tensor& a_steer,

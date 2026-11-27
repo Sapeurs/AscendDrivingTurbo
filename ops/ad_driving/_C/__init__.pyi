@@ -108,6 +108,9 @@ def npu_sine_positional_encoding(
     mask: torch.Tensor, num_feats: int, temperature: double, scale: double,
     offset: double, eps: double, normalize: bool
 ) -> torch.Tensor: ...
+def npu_pos2posemb2d(
+    pos: torch.Tensor, num_pos_feats: int = ..., temperature: double = ...
+) -> torch.Tensor: ...
 def npu_farthest_point_sampling(xyz: torch.Tensor, offset: torch.Tensor, new_offset: torch.Tensor) -> torch.Tensor: ...
 def npu_knn_query(
     xyz: torch.Tensor,
@@ -354,6 +357,7 @@ __all__ = [
     "npu_cloud_solve_inv",
     "solve_triangular",
     "npu_sine_positional_encoding",
+    "npu_pos2posemb2d",
     "npu_farthest_point_sampling",
     "npu_knn_query",
     "npu_kinectics",
