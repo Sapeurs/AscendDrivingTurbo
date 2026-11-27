@@ -517,21 +517,14 @@ class NpuRoiAlignRotated {
                 const float w3 = p.ly[k] * p.hx[ix];
                 const float w4 = p.ly[k] * p.lx[ix];
 
-                Muls(TmpValueTensor, FeatureMap[r0 + o0], w1, channels);
-                Muls(ValueTensor, FeatureMap[r0 + o1], w2, channels);
+                // V5 Axpy: fuse Muls+Add into Axpy (cannbot vec-03-fused-instr)
+                Axpy(OutputValue, FeatureMap[r0 + o0], w1, channels);
                 PipeBarrier<PIPE_V>();
-                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
+                Axpy(OutputValue, FeatureMap[r0 + o1], w2, channels);
                 PipeBarrier<PIPE_V>();
-                Muls(TmpValueTensor, FeatureMap[r1 + o0], w3, channels);
+                Axpy(OutputValue, FeatureMap[r1 + o0], w3, channels);
                 PipeBarrier<PIPE_V>();
-                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-                PipeBarrier<PIPE_V>();
-                Muls(TmpValueTensor, FeatureMap[r1 + o1], w4, channels);
-                PipeBarrier<PIPE_V>();
-                Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-                PipeBarrier<PIPE_V>();
-
-                Add(OutputValue, OutputValue, ValueTensor, channels);
+                Axpy(OutputValue, FeatureMap[r1 + o1], w4, channels);
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -795,21 +788,14 @@ class NpuRoiAlignRotated {
             const float w3 = ly * hx_arr[ix];
             const float w4 = ly * lx_arr[ix];
 
-            Muls(TmpValueTensor, FeatureMap[o0], w1, channels);
-            Muls(ValueTensor, FeatureMap[o1], w2, channels);
+            // V5 Axpy: fuse Muls+Add into Axpy (cannbot vec-03-fused-instr)
+            Axpy(OutputValue, FeatureMap[o0], w1, channels);
             PipeBarrier<PIPE_V>();
-            Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
+            Axpy(OutputValue, FeatureMap[o1], w2, channels);
             PipeBarrier<PIPE_V>();
-            Muls(TmpValueTensor, FeatureMap[row1 + o0], w3, channels);
+            Axpy(OutputValue, FeatureMap[row1 + o0], w3, channels);
             PipeBarrier<PIPE_V>();
-            Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-            PipeBarrier<PIPE_V>();
-            Muls(TmpValueTensor, FeatureMap[row1 + o1], w4, channels);
-            PipeBarrier<PIPE_V>();
-            Add(ValueTensor, ValueTensor, TmpValueTensor, channels);
-            PipeBarrier<PIPE_V>();
-
-            Add(OutputValue, OutputValue, ValueTensor, channels);
+            Axpy(OutputValue, FeatureMap[row1 + o1], w4, channels);
             PipeBarrier<PIPE_V>();
         }
         inQueueInput.FreeTensor<float>(FeatureMap);
