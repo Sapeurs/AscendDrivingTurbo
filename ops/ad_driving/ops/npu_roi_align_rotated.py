@@ -53,7 +53,7 @@ class NpuRoIAlignRotatedFunction(Function):
             ctx.aligned,
             ctx.clockwise,
         )
-        output = output.transpose(2, 3).transpose(1, 2).contiguous()
+        output = output.transpose(2, 3).transpose(1, 2)
         return output
 
     @staticmethod
@@ -75,7 +75,7 @@ class NpuRoIAlignRotatedFunction(Function):
             ctx.aligned,
             ctx.clockwise,
         )
-        grad_feature_map = grad_feature_map.permute(0, 3, 1, 2).contiguous()
+        grad_feature_map = grad_feature_map.permute(0, 3, 1, 2)
 
         return grad_feature_map, None, None, None, None, None, None, None
 
