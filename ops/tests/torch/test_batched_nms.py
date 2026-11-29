@@ -31,6 +31,9 @@ golden 语义:
      与 golden 逐元素 int64 精确一致（atol=rtol=0, NPU 张量先 .cpu() 再比对）
   J2 同组抑制/跨组保留 | J3 严格大于 | J4 offset 语义 | J7 idxs 域外:
      期望值手推独立重算（SEMANTIC_EXPECTED, 与 golden 现算交叉核对）
+  J7b idxs 域外 + fp32 碰撞（2^24 / 2^24+1 同值 ⇒ 布局交错, 域门必回退 SCALAR）
+  J10 全局无抑制档: 供 AD_NMS_PRECHECK=1 的直通路径与「误判直通」反向保护覆盖
+      （预检默认关闭; 该两条路径用例在 env 未置 1 时 skip）
   J5 全零/空输出检出: N>0 且 thr<1 → M>=1; N=0 → 空 keep + num_out=0
   J6 退化框 union<=0 → IoU 记 0（不抑制, 无 NaN/Inf）
   J8 卡点档: N=10240/10241（历史 VECTOR 上界/SCALAR 首档对; r8 起 VECTOR 上界
@@ -47,6 +50,7 @@ import glob
 import json
 import os
 import time
+import unittest
 
 import torch
 
@@ -299,6 +303,29 @@ def _make_case_inputs():
                           big, big, big], dtype=torch.int64, device=device)
     cases["j7_domain_out"] = (boxes7, scores7, idxs7, {"iou_threshold": 0.5, "offset": 0})
 
+    # J7b 域外 + fp32 碰撞：组号 2^24 与 2^24+1 在 fp32 下同值（该量级 ulp=2），csrc 的
+    # fp32 stable argsort 会把两组按分数交错；kernel 域门（idx ∉ [0,2^24)）整体回退 SCALAR，
+    # 结果仍须与 golden（int64 精确分组）逐位一致。J7 的 2^24/2^25 均为 2 的幂（精确可表示），
+    # 走不到这条「碰撞 + 交错布局」分支，故单列一档。
+    nb = 1 << 24
+    boxes7b = torch.tensor([[0, 0, 10, 10]] * 8, dtype=torch.float32, device=device)
+    scores7b = torch.tensor([0.99, 0.95, 0.9, 0.97, 0.93, 0.88, 0.5, 0.4],
+                            dtype=torch.float32, device=device)
+    idxs7b = torch.tensor([nb, nb, nb, nb + 1, nb + 1, nb + 1, 0, 0],
+                          dtype=torch.int64, device=device)
+    cases["j7b_idx_fp32_collide"] = (boxes7b, scores7b, idxs7b,
+                                     {"iou_threshold": 0.5, "offset": 0})
+
+    # J10 全局无抑制（AD_NMS_PRECHECK=1 的直通路径覆盖档）：AABB 两两分离 → 无 IoU → 全保留
+    n10 = 6
+    boxes10 = torch.tensor([[2 * k, 2 * k, 2 * k + 1, 2 * k + 1] for k in range(n10)],
+                           dtype=torch.float32, device=device)
+    scores10 = torch.tensor([0.9 - 0.1 * k for k in range(n10)],
+                            dtype=torch.float32, device=device)
+    idxs10 = torch.zeros(n10, dtype=torch.int64, device=device)
+    cases["j10_no_overlap"] = (boxes10, scores10, idxs10,
+                               {"iou_threshold": 0.5, "offset": 0})
+
     # J6 数值稳定：大坐标 1e4 + 退化框（x2 < x1 负宽度）+ 零面积
     n5 = 64
     idxs5 = _gen_group_idxs(n5, device, seed=23)
@@ -383,6 +410,9 @@ def check_nms_invariant(boxes, idxs, keep, iou_threshold, offset):
 #       offset=1 IoU=100/121≈0.8264>0.82 -> [0]
 #   j7_domain_out: 4 组（-1/0/2^25/2^24）各 3 框全重叠, 组内 IoU=1 各留最高分,
 #       组间永不比较 -> [0,3,6,9]
+#   j7b_idx_fp32_collide: 组 2^24 与 2^24+1 在 fp32 下同值（ulp=2）→ 布局按分数交错;
+#       域门必然回退 SCALAR, 若兜底丢失即跨组误抑制。每组只留最高分 -> [0,3,6]
+#   j10_no_overlap: 6 个 AABB 两两分离 → 无抑制 → 全保留 -> [0,1,2,3,4,5]
 SEMANTIC_EXPECTED = {
     "j2_cross_group_keep": [0, 2],
     "j2_same_group_overlap": [0],
@@ -391,6 +421,8 @@ SEMANTIC_EXPECTED = {
     "j4_offset0_keep": [0, 1],
     "j4_offset1_suppress": [0],
     "j7_domain_out": [0, 3, 6, 9],
+    "j7b_idx_fp32_collide": [0, 3, 6],
+    "j10_no_overlap": [0, 1, 2, 3, 4, 5],
 }
 
 
@@ -561,6 +593,28 @@ if _HAS_NPU:
         def test_07_j6_degenerate(self):
             """J6 数值稳定: 大坐标 1e4 + 退化框（x2<x1）/零面积。"""
             self._run_case("j6_degenerate_large_coord")
+
+        def test_09_j7b_idx_fp32_collide(self):
+            """J7b 域外 + fp32 碰撞组（2^24 / 2^24+1）: 域门回退 SCALAR 后仍须位级一致。"""
+            _, _, keep_n, _ = self._run_case("j7b_idx_fp32_collide", thr=None)
+            assert keep_n.tolist() == SEMANTIC_EXPECTED["j7b_idx_fp32_collide"], \
+                f"fp32 碰撞组手推期望 [0,3,6], NPU 实得 {keep_n.tolist()}"
+
+        @unittest.skipUnless(os.environ.get("AD_NMS_PRECHECK") == "1",
+                             "precheck 默认关闭: export AD_NMS_PRECHECK=1 后再跑本用例")
+        def test_10_precheck_paths(self):
+            """AD_NMS_PRECHECK=1 的两条路径: 无相交→直通全保留; 有相交→不得误判直通。
+
+            直通正确性由 j10 覆盖（早返回 keep=order，即分数降序原始索引——本用例输入
+            恰已按分数降序，order==arange，与 kernel FastPathOut 路径结果一致）; 误判
+            （把有抑制的负载判成全局无相交）会让下面几个 dense/重叠档的位级对拍立刻
+            失败, 是「预检早返回 + 去走私」的反向保护。"""
+            _, _, keep_n, _ = self._run_case("j10_no_overlap", thr=None)
+            assert keep_n.tolist() == SEMANTIC_EXPECTED["j10_no_overlap"], \
+                f"预检直通应全保留, NPU 实得 {keep_n.tolist()}"
+            for name in ("dense_groups_n100", "j2_same_group_overlap",
+                         "j6_degenerate_large_coord"):
+                self._run_case(name, thr=None)
 
 
 # ==========================================

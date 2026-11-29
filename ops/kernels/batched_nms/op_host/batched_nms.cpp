@@ -22,6 +22,8 @@ constexpr uint64_t W_BLOCK = 1024;       // 向量化列块宽（r7: bitmask 域
 constexpr uint64_t MASK_BATCH = 8;       // 掩码批处理行数（kernel 双批 ping-pong）
 constexpr uint64_t MASK_ALIGN = 256;     // 掩码行宽对齐（MTE3 小块存储规避面）
 constexpr uint64_t SOA_ALIGN = 8;        // SoA 列 32B 对齐（元素数粒度 8）
+constexpr uint64_t MAX_GROUP_CAP = 12000; // [V2] mode=4 per-group budget (mirror of kernel)
+constexpr uint64_t MODE4_N_MAX = 1 << 20; // [V2] mode=4 global N cap (1M)
 } // namespace
 
 namespace optiling {
@@ -46,7 +48,7 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     if (N < 0) {
         return ge::GRAPH_FAILED;
     }
-    if (static_cast<uint64_t>(N) > N_SCALAR_MAX) {
+    if (static_cast<uint64_t>(N) > MODE4_N_MAX) { // [V2] mode=4 extends range to 1M
         return ge::GRAPH_FAILED;
     }
 
@@ -75,13 +77,15 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
         // packed-bitmask 版：removed/maskRow 为 N_padBm 字节；W 回 1024。
         const uint64_t nPadBm = ((n + 7) / 8 + 31) / 32 * 32;
         const uint64_t suppBytesMax = ((n + 31) / 32) * 32;
-        const uint64_t vecNeed = 6 * W_BLOCK * 4 * 2                 // iBufs + jBufs
-                                 + 3 * W_BLOCK * 4                   // bcast + zero + off
+        const uint64_t vecNeed = 6 * CHUNK_ROWS * 4                  // iBufs（[opt-ub] 每 chunk 仅 64 行，按 CHUNK 分配）
+                                 + 6 * W_BLOCK * 4                   // jBufs
+                                 + 1 * W_BLOCK * 4                   // zeroAll（[opt-scalar-fuse] 移除 bcast/offAll）
                                  + 7 * W_BLOCK * 4                   // work
                                  + 2 * MASK_BATCH * (W_BLOCK / 8)    // maskOut ping-pong（bitmask 行）
                                  + ((W_BLOCK / 8) < 256 ? 256 : (W_BLOCK / 8)) // maskTmp（u8）
-                                 + 2 * nPadBm                        // removed + maskRow（u8）
-                                 + suppBytesMax                      // suppBuf（u8）
+                                 + 3 * nPadBm                        // removed + maskRow + prefetch（u8）
+                                 + MASK_BATCH * (W_BLOCK / 8)        // accBuf（[opt-acczero] 零掩码累加器）
+                                 + suppBytesMax                      // suppBuf（u8；mode=2 域门回退 ScalarProcess 仍需）
                                  + 4096                              // flagBuf
                                  + 4096                              // keepStageBuf（r5: keep 批量暂存 512×8B）
                                  + 2048 + 1024 + 512 + 6 * 64 * 4 + 64 + 32 + 64; // row/temp/numOut/keep64/so
@@ -102,6 +106,18 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
             N_sa = static_cast<uint32_t>((n + SOA_ALIGN - 1) / SOA_ALIGN * SOA_ALIGN);
             N_pad = static_cast<uint32_t>((n + MASK_ALIGN - 1) / MASK_ALIGN * MASK_ALIGN);
         }
+    }
+
+    // [V2] mode=4: N>N_VEC_MAX -> group-parallel vector path (SCALAR>12000 was broken)
+    if (n > N_VEC_MAX) {
+        mode = 4;
+        W = static_cast<uint32_t>(W_BLOCK);
+        nColBlocks = static_cast<uint32_t>((MAX_GROUP_CAP + W_BLOCK - 1) / W_BLOCK);
+        N_sa = static_cast<uint32_t>((MAX_GROUP_CAP + SOA_ALIGN - 1) / SOA_ALIGN * SOA_ALIGN);
+        N_pad = static_cast<uint32_t>((MAX_GROUP_CAP + MASK_ALIGN - 1) / MASK_ALIGN * MASK_ALIGN);
+        const uint64_t tv = std::min<uint64_t>(coreNum, std::max<uint64_t>(1, (n + CHUNK_ROWS - 1) / CHUNK_ROWS));
+        blockDim = static_cast<uint32_t>(tv);
+        rowsPerCore = static_cast<uint32_t>((n + tv - 1) / tv);
     }
 
     BatchedNmsTilingData tiling;
@@ -146,9 +162,13 @@ static ge::graphStatus TilingForBatchedNms(gert::TilingContext *context) {
     // SCALAR 路径零 workspace 依赖，仅留最小段。
     const uint64_t nPadBmU = ((n + 7) / 8 + 31) / 32 * 32;
     const uint64_t flagBytes = ((static_cast<uint64_t>(blockDim) * 32 + 255) / 256) * 256;
+    const uint64_t grpSA = (MAX_GROUP_CAP + SOA_ALIGN - 1) / SOA_ALIGN * SOA_ALIGN;
+    const uint64_t grpPadBm = ((MAX_GROUP_CAP + 7) / 8 + 31) / 32 * 32;
+    const uint64_t slot4 = 6 * grpSA * 4 + MAX_GROUP_CAP * grpPadBm; // [V2] per-core soa+mask
     const uint64_t userBytes =
-        (mode == 2) ? (6 * static_cast<uint64_t>(N_sa) * 4 +
-                       n * nPadBmU + flagBytes)
+        (mode == 2) ? (6 * static_cast<uint64_t>(N_sa) * 4 + n * nPadBmU + flagBytes)
+        : (mode == 4) ? (static_cast<uint64_t>(blockDim) * slot4 +
+                         static_cast<uint64_t>(blockDim) * (64 + 8) + 4096)
                     : 1024;
     currentWorkspace[0] = static_cast<size_t>(sysWorkspaceSize) + userBytes;
 
