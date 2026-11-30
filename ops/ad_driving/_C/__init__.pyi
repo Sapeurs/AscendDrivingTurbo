@@ -360,6 +360,14 @@ def npu_batchnorm_relu(
     is_training: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
+def npu_diff_giou_rotation(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mode: int,
+    eps: float,
+    gt_swap_xy: int,
+) -> torch.Tensor: ...
+
 __all__ = [
     "dvr",
     "dvr_render",
@@ -411,4 +419,5 @@ __all__ = [
     "npu_roi_align_rotated_grad",
     "npu_batchnorm_addrelu",
     "npu_batchnorm_relu",
+    "npu_diff_giou_rotation",
 ]

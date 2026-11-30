@@ -229,4 +229,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batch
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batchnorm_relu(
     const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias, const at::Tensor& running_mean,
     const at::Tensor& running_var, double epsilon, double momentum, bool is_training);
+
+// AdDrivingDiffGiouRotation：旋转框 GIoU 回归损失（mmcv diff_iou_rotated 链融合；仅前向-only，反向走 eager 双轨）
+// pred [..,7] / target [..,7] FP32 -> giou [..]；attr: mode(0=3D/1=BEV) / eps(>0) / gt_swap_xy(0/1)
+at::Tensor npu_diff_giou_rotation(const at::Tensor& pred, const at::Tensor& target, int64_t mode, double eps,
+    int64_t gt_swap_xy);
 #endif // CSRC_FUNCTIONS_H_

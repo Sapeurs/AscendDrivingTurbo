@@ -43,7 +43,8 @@ __all__ = [
     "delta2bbox",
     "batch_norm_elemt_backward",
     "batchnorm_addrelu",
-    "batchnorm_relu"
+    "batchnorm_relu",
+    "diff_giou_rotation"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -101,6 +102,7 @@ from .ops.bbox2delta import bbox2delta
 from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
 from .ops.batchnorm_addrelu import batchnorm_addrelu
 from .ops.batchnorm_relu import batchnorm_relu
+from .ops.diff_giou_rotation import diff_giou_rotation, rotated_iou_loss
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

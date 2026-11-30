@@ -157,4 +157,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     // npu_batchnorm_relu
     m.def("npu_batchnorm_relu", &npu_batchnorm_relu, "npu_batchnorm_relu NPU version");
+
+    // npu_diff_giou_rotation
+    m.def("npu_diff_giou_rotation", &npu_diff_giou_rotation, "npu_diff_giou_rotation NPU version");
 }
