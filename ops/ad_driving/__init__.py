@@ -47,7 +47,12 @@ __all__ = [
     "diff_giou_rotation",
     "get_valid_ratio",
     "_get_valid_ratio",
-    "get_valid_ratio_ref"
+    "get_valid_ratio_ref",
+    "loss_by_feat",
+    "loss_by_feat_targets",
+    "build_targets_for_loss",
+    "is_supported",
+    "LossByFeatOpConfig"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -107,6 +112,16 @@ from .ops.batchnorm_addrelu import batchnorm_addrelu
 from .ops.batchnorm_relu import batchnorm_relu
 from .ops.diff_giou_rotation import diff_giou_rotation, rotated_iou_loss
 from .ops.get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
+from .ops.loss_by_feat import (  # noqa: F401
+    LossByFeatOpConfig,
+    build_targets_for_loss,
+    is_supported,
+    loss_by_feat,
+)
+
+# Public entry used by the head's fused branch (same name as the reference
+# package, so the call site does not change).
+loss_by_feat_targets = build_targets_for_loss
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

@@ -369,6 +369,23 @@ def npu_diff_giou_rotation(
 ) -> torch.Tensor: ...
 def npu_get_valid_ratio(mask: torch.Tensor) -> torch.Tensor: ...
 
+def npu_loss_by_feat(
+    cls: torch.Tensor,
+    obj: torch.Tensor,
+    dx: torch.Tensor,
+    dy: torch.Tensor,
+    dw: torch.Tensor,
+    dh: torch.Tensor,
+    px: torch.Tensor,
+    py: torch.Tensor,
+    sw: torch.Tensor,
+    sh: torch.Tensor,
+    gt_const: torch.Tensor,
+    ign_const: torch.Tensor,
+) -> List[torch.Tensor]: ...
+
+def npu_loss_by_feat_contract() -> int: ...
+
 __all__ = [
     "dvr",
     "dvr_render",
@@ -422,4 +439,6 @@ __all__ = [
     "npu_batchnorm_relu",
     "npu_diff_giou_rotation",
     "npu_get_valid_ratio",
+    "npu_loss_by_feat",
+    "npu_loss_by_feat_contract",
 ]

@@ -49,4 +49,12 @@ from .batchnorm_addrelu import batchnorm_addrelu, BatchnormAddreluFunction  # no
 from .batchnorm_relu import batchnorm_relu, BatchnormReluFunction  # noqa: F401
 from .diff_giou_rotation import diff_giou_rotation, rotated_iou_loss, DiffGiouRotationFunction  # noqa: F401
 from .get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
+from .loss_by_feat import (  # noqa: F401
+    LossByFeatOpConfig,
+    build_targets_for_loss,
+    is_supported,
+    loss_by_feat,
+)
+
+loss_by_feat_targets = build_targets_for_loss
 from .nms_rotated import nms_rotated  # noqa: F401

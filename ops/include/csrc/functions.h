@@ -18,6 +18,8 @@
  
 #include <ATen/ATen.h>
 
+#include <vector>
+
 std::tuple<at::Tensor, at::Tensor> npu_dvr(
     const at::Tensor &sigma, const at::Tensor &origin,
     const at::Tensor &points, const at::Tensor &tindex,
@@ -238,4 +240,15 @@ at::Tensor npu_diff_giou_rotation(const at::Tensor& pred, const at::Tensor& targ
 // get_valid_ratio: BEVFusion padding-mask valid ratio
 // mask (B,H,W) bool|float32（True/1.0 = padded）-> (B,2) float32 [valid_ratio_w, valid_ratio_h]
 at::Tensor npu_get_valid_ratio(const at::Tensor &mask);
+
+// loss_by_feat v1 (vector-only data plane): emits the SimOTA cost / iou
+// matrices plus the dense all-GT argmin. Selection runs in the framework.
+std::vector<at::Tensor> npu_loss_by_feat(
+    const at::Tensor& cls, const at::Tensor& obj,
+    const at::Tensor& dx, const at::Tensor& dy, const at::Tensor& dw, const at::Tensor& dh,
+    const at::Tensor& px, const at::Tensor& py, const at::Tensor& sw, const at::Tensor& sh,
+    const at::Tensor& gtConst, const at::Tensor& ignConst);
+
+// Input-contract version of the pair above (see LossByFeat.cpp).
+int64_t npu_loss_by_feat_contract();
 #endif // CSRC_FUNCTIONS_H_

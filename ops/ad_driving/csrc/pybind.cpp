@@ -20,6 +20,11 @@
 
 #include "csrc/functions.h"
 
+// Declared here as well as in csrc/functions.h: the definition lives in
+// LossByFeat.cpp, and this keeps pybind.cpp self-sufficient if an out-of-date
+// copy of the shared header is picked up. Redundant declarations are legal.
+int64_t npu_loss_by_feat_contract();
+
 std::string g_opApiSoPath;
 std::once_flag init_flag; // Flag for one-time initialization
 
@@ -163,4 +168,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     // npu_get_valid_ratio: BEVFusion padding-mask valid ratio（(B,H,W) bool|fp32 -> (B,2) fp32）
     m.def("npu_get_valid_ratio", &npu_get_valid_ratio, "get_valid_ratio NPU version");
+
+    // npu_loss_by_feat (v1, vector-only data plane)
+    m.def("npu_loss_by_feat", &npu_loss_by_feat, "npu_loss_by_feat v1 NPU version");
+    m.def("npu_loss_by_feat_contract", &npu_loss_by_feat_contract,
+          "npu_loss_by_feat v1 input-contract version");
 }
