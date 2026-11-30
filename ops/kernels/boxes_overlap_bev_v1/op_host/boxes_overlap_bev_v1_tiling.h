@@ -17,6 +17,7 @@ TILING_DATA_FIELD_DEF(uint32_t, tileCountM);
 TILING_DATA_FIELD_DEF(uint32_t, tileN);
 TILING_DATA_FIELD_DEF(uint32_t, modeFlag);
 TILING_DATA_FIELD_DEF(float, margin);
+TILING_DATA_FIELD_DEF(uint32_t, colCacheEn); // [col-cache] 列框 UB 常驻模式开关（1=启用）
 
 END_TILING_DATA_DEF;
 
