@@ -173,4 +173,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_loss_by_feat", &npu_loss_by_feat, "npu_loss_by_feat v1 NPU version");
     m.def("npu_loss_by_feat_contract", &npu_loss_by_feat_contract,
           "npu_loss_by_feat v1 input-contract version");
+
+    // npu_relugrad_batchnormgrad
+    m.def("npu_relugrad_batchnormgrad", &npu_relugrad_batchnormgrad, "npu_relugrad_batchnormgrad NPU version");
 }

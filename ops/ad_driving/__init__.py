@@ -52,7 +52,8 @@ __all__ = [
     "loss_by_feat_targets",
     "build_targets_for_loss",
     "is_supported",
-    "LossByFeatOpConfig"
+    "LossByFeatOpConfig",
+    "relugrad_batchnormgrad"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -122,6 +123,8 @@ from .ops.loss_by_feat import (  # noqa: F401
 # Public entry used by the head's fused branch (same name as the reference
 # package, so the call site does not change).
 loss_by_feat_targets = build_targets_for_loss
+
+from .ops.relugrad_batchnormgrad import relugrad_batchnormgrad
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

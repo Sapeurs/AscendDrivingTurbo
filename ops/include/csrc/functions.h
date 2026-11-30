@@ -251,4 +251,9 @@ std::vector<at::Tensor> npu_loss_by_feat(
 
 // Input-contract version of the pair above (see LossByFeat.cpp).
 int64_t npu_loss_by_feat_contract();
+
+// ReluGrad + BatchNormGradV3(training) 融合算子：返回 (dx, dweight, dbias)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_relugrad_batchnormgrad(const at::Tensor& grad_relu_out,
+    const at::Tensor& relu_out, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& running_mean,
+    const at::Tensor& running_var, const at::Tensor& save_mean, const at::Tensor& save_rstd);
 #endif // CSRC_FUNCTIONS_H_

@@ -57,4 +57,5 @@ from .loss_by_feat import (  # noqa: F401
 )
 
 loss_by_feat_targets = build_targets_for_loss
+from .relugrad_batchnormgrad import relugrad_batchnormgrad, RelugradBatchnormgradFunction  # noqa: F401
 from .nms_rotated import nms_rotated  # noqa: F401

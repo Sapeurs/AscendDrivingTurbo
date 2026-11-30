@@ -385,6 +385,16 @@ def npu_loss_by_feat(
 ) -> List[torch.Tensor]: ...
 
 def npu_loss_by_feat_contract() -> int: ...
+def npu_relugrad_batchnormgrad(
+    grad_relu_out: torch.Tensor,
+    relu_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    save_mean: torch.Tensor,
+    save_rstd: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 __all__ = [
     "dvr",
@@ -441,4 +451,5 @@ __all__ = [
     "npu_get_valid_ratio",
     "npu_loss_by_feat",
     "npu_loss_by_feat_contract",
+    "npu_relugrad_batchnormgrad",
 ]
