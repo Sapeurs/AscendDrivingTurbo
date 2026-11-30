@@ -224,4 +224,9 @@ at::Tensor npu_roi_align_rotated_grad(const at::Tensor &input, const at::Tensor 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batchnorm_addrelu(const at::Tensor& x,
     const at::Tensor& gamma, const at::Tensor& beta, const at::Tensor& running_mean, const at::Tensor& running_var,
     const at::Tensor& identity, double epsilon, double momentum);
+
+// BatchNorm(training/eval) + ReLU 融合算子：返回 (y, running_mean', running_var', save_mean, save_rstd)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batchnorm_relu(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias, const at::Tensor& running_mean,
+    const at::Tensor& running_var, double epsilon, double momentum, bool is_training);
 #endif // CSRC_FUNCTIONS_H_

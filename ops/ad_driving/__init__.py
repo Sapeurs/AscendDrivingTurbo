@@ -42,7 +42,8 @@ __all__ = [
     "npu_roi_align_rotated",
     "delta2bbox",
     "batch_norm_elemt_backward",
-    "batchnorm_addrelu"
+    "batchnorm_addrelu",
+    "batchnorm_relu"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -99,6 +100,7 @@ from .ops.delta2bbox import delta2bbox
 from .ops.bbox2delta import bbox2delta
 from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
 from .ops.batchnorm_addrelu import batchnorm_addrelu
+from .ops.batchnorm_relu import batchnorm_relu
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

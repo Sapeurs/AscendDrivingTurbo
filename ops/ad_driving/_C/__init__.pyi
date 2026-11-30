@@ -349,6 +349,16 @@ def npu_batchnorm_addrelu(
     epsilon: float,
     momentum: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+def npu_batchnorm_relu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    epsilon: float,
+    momentum: float,
+    is_training: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 __all__ = [
     "dvr",
@@ -400,4 +410,5 @@ __all__ = [
     "npu_roi_align_rotated_forward",
     "npu_roi_align_rotated_grad",
     "npu_batchnorm_addrelu",
+    "npu_batchnorm_relu",
 ]
