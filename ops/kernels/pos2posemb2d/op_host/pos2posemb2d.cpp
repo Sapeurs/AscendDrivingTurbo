@@ -101,10 +101,6 @@ static ge::graphStatus TilingForPos2posemb2d(gert::TilingContext* context)
     }
     const uint32_t rowsPerChunk = static_cast<uint32_t>(rowsChunkU64);
 
-    printf("[pos2posemb2d] M=%u N=%u cores=%u used=%u rowsPerCore=%u rowsPerChunk=%u ub=%lu\n",
-           M, N, coreNum, usedCoreNum, rowsPerCore, rowsPerChunk,
-           static_cast<unsigned long>(ubSize));
-
     Pos2posemb2dTilingData tiling;
     tiling.set_totalRows(M);
     tiling.set_numPosFeats(N);
