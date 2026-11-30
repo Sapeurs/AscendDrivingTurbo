@@ -96,16 +96,6 @@ static ge::graphStatus AdBoxesOverlapBevV1TilingFunc(gert::TilingContext* contex
     tilingData.set_tileN(tileN);
     tilingData.set_modeFlag(modeFlag);
     tilingData.set_margin(margin);
-    // [col-cache] 列框 UB 常驻模式：N×32B（每框 8-float 步进——DataCopyPad 28B
-    // block 的 dst Pad 到 32B）+ 既有 ~85KB 预算 ≤ UB 可用量时启用。
-    // 每核一次性分块加载全部列框（≤64 块/次），tile 内 box2Local_ 按 8-float
-    // 步进重指向缓存偏移（零拷贝）。超预算回退逐 tile 搬运（无回归）。
-    // 布局依据见 kernel InitBuffers 注释（PATTERN8_k 位模式 ⟹ 8-float 步进）。
-    constexpr uint32_t CACHE_BYTES_PER_BOX = 8 * 4; // dst block Pad 到 32B
-    constexpr uint64_t EXISTING_UB_BUDGET = 96 * 1024; // 既有缓冲（~85KB + 余量）
-    const uint64_t colCacheNeed = static_cast<uint64_t>(N) * CACHE_BYTES_PER_BOX + 32;
-    const bool cacheFits = (colCacheNeed + EXISTING_UB_BUDGET <= ubSize);
-    tilingData.set_colCacheEn(cacheFits ? 1u : 0u);
 
     if (context->GetRawTilingData() == nullptr) {
         return ge::GRAPH_FAILED;

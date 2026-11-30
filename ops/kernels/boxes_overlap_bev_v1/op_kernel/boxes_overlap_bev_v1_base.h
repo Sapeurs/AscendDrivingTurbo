@@ -59,11 +59,6 @@ constexpr uint8_t PATTERN4_3 = 6;
 constexpr int32_t MODE_FLAG_OVERLAP = 0;
 constexpr int32_t MODE_FLAG_IOU = 1;
 
-// [circle-prefilter] 预筛缓冲布局：u8 掩码段（32B 对齐）+ 4 段 float
-// （tmp1/tmp2/tmp3 + zero；掩码只需 ≤8B 有效位，32B 段保证对齐余量）
-constexpr uint32_t CIRCLE_U8_ALIGN_BYTES = 32;
-constexpr uint32_t CIRCLE_FLOAT_SEGMENTS = 4;
-
 constexpr uint32_t BOX_BUFFER_MULTI = 8;
 constexpr uint32_t CORNERS_BUFFER_MULTI = 2;
 constexpr uint32_t TMP_BUFFER_SIZE = 156;
@@ -175,7 +170,6 @@ public:
         tileN = tiling->tileN;
         modeFlag_ = tiling->modeFlag;
         margin_ = tiling->margin;
-        colCacheEn_ = tiling->colCacheEn; // [col-cache] 列框 UB 常驻模式
 
         tileNAligned_ = Ceil(tileN, TASK_SIZE_ALIGNED) * TASK_SIZE_ALIGNED;
         tileTaskCount = 1 * tileN;
@@ -195,10 +189,6 @@ public:
     {
         eventMTE2V_ = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
         eventVMTE3_ = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
-        // [circle-prefilter] V→S（早退读掩码）与 S→MTE3（早退零值落盘）事件
-        eventVS_ = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
-        eventSMte3_ = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE3));
-        eventMte3V_ = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
     }
 
     __aicore__ inline void InitBuffers()
@@ -221,19 +211,6 @@ public:
         pipe_->InitBuffer(offsetBuf_, OFFSET_BUFFER_SIZE * tileTaskCountAligned * INT32_BYTE_SIZE);
 
         pipe_->InitBuffer(outputBuf_, tileTaskCountAligned * FLOAT_BYTE_SIZE);
-        // [circle-prefilter] 预筛缓冲：u8 掩码段（32B 对齐）+ 4 段 float
-        //   （tmp1/tmp2/tmp3/zero 各 tileTaskCountAligned）
-        pipe_->InitBuffer(
-            circleBuf_, CIRCLE_U8_ALIGN_BYTES + CIRCLE_FLOAT_SEGMENTS * tileTaskCountAligned * FLOAT_BYTE_SIZE);
-        // [col-cache] 列框常驻缓冲：N×8 float（每框 8-float 步进）。
-        // 布局依据：DataCopyPad{cnt, blockLen=28B} 的 dst block 被 Pad 到 32B
-        // （8 floats）——ParseXYZWHDRBox 的 PATTERN8_k 位模式（0x01/02/08/10/40
-        // = 每 8 元素选第 k 个，k 恰为 boxes7 字段偏移）编码的正是 8-float
-        // 步进读取。tile 侧索引步进须用 8（勿用 TASK_SIZE=7——确定性错位）。
-        if (colCacheEn_) {
-            pipe_->InitBuffer(colCacheBuf_2_, static_cast<uint32_t>(n) * 8 * FLOAT_BYTE_SIZE);
-            colCacheLocal_ = colCacheBuf_2_.Get<float>();
-        }
         box1Local_ = box1Buf_.Get<float>();
         box2Local_ = box2Buf_.Get<float>();
         patternLocal_ = patternBuf_.Get<uint32_t>();
@@ -251,13 +228,6 @@ public:
         sortIdxLocal_ = sortIdxBuf_.Get<int32_t>();
         offsetLocal_ = offsetBuf_.Get<uint32_t>();
         outputLocal_ = outputBuf_.Get<float>();
-        // [circle-prefilter] 预筛张量：u8 掩码段 + 4 段 float（tmp1/2/3 + zero）
-        circleMaskU8_ = circleBuf_.Get<uint8_t>();                      // ≤8 字节有效（tileN=64）
-        circleTmp1_ = circleBuf_.Get<float>()[CIRCLE_U8_ALIGN_BYTES / FLOAT_BYTE_SIZE];
-        circleTmp2_ = circleTmp1_[tileTaskCountAligned];
-        circleTmp3_ = circleTmp2_[tileTaskCountAligned];
-        circleZeroLocal_ = circleTmp3_[tileTaskCountAligned];
-        Duplicate(circleZeroLocal_, 0.0f, tileTaskCountAligned);
         box1AreaLocal_ = boxAreaBuf_.Get<float>();
         box2AreaLocal_ = box1AreaLocal_[tileTaskCountAligned];
         box1ParsedLocal_ = tmpBuf_.Get<float>();
@@ -452,24 +422,6 @@ public:
         uint32_t curTileIdx = blkIdx;
         uint32_t totalTileCount = tileCountN * tileCountM;
 
-        // [col-cache] 列框一次性常驻加载（分块 ≤64 框/次，CopyIn 同参数形态——
-        // 单次 blockCount>64 未实证，分块规避）。dst 步进 8 float（布局依据见
-        // InitBuffers 注释），src 步进 TASK_SIZE=7（GM 输入张量布局）。
-        if (colCacheEn_) {
-            constexpr uint32_t CACHE_CHUNK = 64; // 与 CopyIn 已实证 blockCount 同量级
-            uint32_t loaded = 0;
-            while (loaded < n) {
-                const uint32_t chunk = (loaded + CACHE_CHUNK <= n) ? CACHE_CHUNK : (n - loaded);
-                DataCopyExtParams chunkParams{static_cast<uint16_t>(chunk), TASK_SIZE * FLOAT_BYTE_SIZE, 0, 0, 0};
-                DataCopyPad(
-                    colCacheLocal_[loaded * 8], box2Gm_[loaded * TASK_SIZE], chunkParams, {false, 0, 0, 0});
-                loaded += chunk;
-            }
-            SetFlag<HardEvent::MTE2_V>(eventMTE2V_);
-            WaitFlag<HardEvent::MTE2_V>(eventMTE2V_);
-            PipeBarrier<PIPE_ALL>(); // 保险性全管线屏障（μs 级一次性）
-        }
-
         while (curTileIdx < totalTileCount) {
             uint32_t curTileRowIdx = curTileIdx / tileCountN;
             uint32_t curTileColIdx = curTileIdx % tileCountN;
@@ -481,33 +433,15 @@ public:
             uint32_t box2TaskCount = min(tileN, n - box2Offset);
 
             CopyIn(box1Local_, box1Gm_, box1Offset * TASK_SIZE, box1TaskCount);
-            if (colCacheEn_) {
-                // [col-cache] 零拷贝重指向（8-float 步进索引）：缓存 dst 布局
-                // 与 CopyIn 的 box2Buf_ 同构（每框 8 float 步进）——重指向后
-                // ParseXYZWHDRBox 的 PATTERN8_k 读取语义与原路径逐位一致。
-                // ⚠️ 索引步进必须是 8（dst block Pad 到 32B），勿用 TASK_SIZE。
-                box2Local_ = colCacheLocal_[box2Offset * 8];
-            } else {
-                CopyIn(box2Local_, box2Gm_, box2Offset * TASK_SIZE, box2TaskCount);
-            }
+            CopyIn(box2Local_, box2Gm_, box2Offset * TASK_SIZE, box2TaskCount);
 
             SetFlag<HardEvent::MTE2_V>(eventMTE2V_);
             WaitFlag<HardEvent::MTE2_V>(eventMTE2V_);
 
-            // [circle-prefilter] 早退路径已自行落盘零值，CopyOut 由 tile 早退分支跳过
-            circleEarlyOut_ = false;
-            curOutOffset_ = static_cast<uint64_t>(box1Offset) * n + box2Offset;
             Compute(box2TaskCount);
 
             SetFlag<HardEvent::V_MTE3>(eventVMTE3_);
             WaitFlag<HardEvent::V_MTE3>(eventVMTE3_);
-
-            if (circleEarlyOut_) {
-                // 早退路径的 DataCopyPad 已在 Compute 内完成（S 管线发起），
-                // 此处跳过常规 CopyOut，直接进入下一 tile。
-                curTileIdx += totalCoreCount_;
-                continue;
-            }
 
             CopyOut(box2TaskCount, box1Offset, box2Offset);
 
@@ -641,73 +575,6 @@ public:
         BroadCast<float, BROADCAST_DIM, 1, false>(h2Local, tmpLocal4_, dst2Shape, src2Shape);
         BroadCast<float, BROADCAST_DIM, 1, false>(r2Local, tmpLocal5_, dst2Shape, src2Shape);
 
-        // [circle-prefilter] 外接圆预筛（充分条件剪枝，不漏判）：
-        //   两旋转矩形相交 ⟹ 外接圆必相交（圆心距 ≤ 半径和）。
-        //   逆否：dist² > (r1+r2)² ⟹ 矩形必不相交 ⟹ IoU = 0（与完整计算路径
-        //   对不相交框对的输出逐位一致——不相交时 Shoelace 面积路径同样得 0）。
-        //   半径用保守上界 r ≤ (w+h)/2（对角线 ≤ 两直角边之和）：
-        //   dist² > ((w1+h1+w2+h2)/2)² ⟹ 必不相交。上界半径偏大 → 初筛保守
-        //   （跳过率略低于精确外接圆），但零开方、纯乘加指令。
-        //   ⚠️ 布局对齐（A5-fix r1）：box2 侧必须读 tmpLocal1_..4（ParseXYZWHDRBox
-        //   的逐字段连续布局，元素 i = box_i 的字段值）；x2Local/y2Local 等广播后
-        //   是 [cnt,4] 交错布局（x2Local[i*4+j] = box_{i/4}.x），直接读会错位
-        //   到 box_{i/4}——掩码位与框对不对应，错误跳过/错误归零。
-        //   box1 侧 x1Local 等是全同值广播（{1, cnt*4}），读 [0..cnt) 恒等 box1 字段，安全。
-        {
-            Sub(circleTmp1_, tmpLocal1_, x1Local, curTaskSize);       // dx = box2_i.x - box1.x
-            Sub(circleTmp2_, tmpLocal2_, y1Local, curTaskSize);       // dy
-            Mul(circleTmp1_, circleTmp1_, circleTmp1_, curTaskSize);  // dx²
-            Mul(circleTmp2_, circleTmp2_, circleTmp2_, curTaskSize);  // dy²
-            Add(circleTmp1_, circleTmp1_, circleTmp2_, curTaskSize);  // dist²
-            Add(circleTmp2_, tmpLocal3_, w1Local, curTaskSize);       // w2_i + w1
-            Add(circleTmp3_, tmpLocal4_, h1Local, curTaskSize);       // h2_i + h1
-            Add(circleTmp2_, circleTmp2_, circleTmp3_, curTaskSize);  // w1+w2+h1+h2
-            Muls(circleTmp2_, circleTmp2_, 0.5f, curTaskSize);        // rBound
-            Mul(circleTmp2_, circleTmp2_, circleTmp2_, curTaskSize);  // rBound²
-            // circleMaskU8：dist² > rBound² → 对应 bit=1 = 不相交。
-            // u8 位掩码双消费：S 侧逐字节判全 1（tile 早退），
-            // V 侧 Select 归零（末尾）。无需转 float 布尔。
-            Compare(circleMaskU8_, circleTmp1_, circleTmp2_, CMPMODE::GT, curTaskSize);
-
-            // [tile 级早退] 整 tile 全部不相交（u8 位掩码全 1）→ 输出全 0 直接落盘，
-            // 跳过 Box2Corners/PointsInBox/Intersection/ComputeOverlap 全链（SIMD 无法
-            // 逐元素跳，但整 tile 跳是纯收益）。真实数据 tile 内框位置相近，
-            // 部分相交的 tile 走完整链 + 末尾 Select 归零，逐位一致。
-            SetFlag<HardEvent::V_S>(eventVS_);  // V(Compare/Select 写掩码)→S(GetValue 读) 同步
-            WaitFlag<HardEvent::V_S>(eventVS_);
-            {
-                const uint32_t maskBytes = (curTaskSize + 7) / 8;
-                bool allDisjoint = true;
-                for (uint32_t bi = 0; bi < maskBytes; bi++) {
-                    const uint8_t v = circleMaskU8_.GetValue(static_cast<int32_t>(bi));
-                    // 末字节高位补 0（元素数非 8 倍数时）→ 全 1 判定按有效位算：
-                    //   v == 0xFF 或（末字节且高位为 0 的剩余位全 1）
-                    if (v != 0xFF) {
-                        if (bi == maskBytes - 1 && (curTaskSize % 8) != 0) {
-                            const uint8_t validBits = (1u << (curTaskSize % 8)) - 1;
-                            if ((v & validBits) == validBits) {
-                                continue;
-                            }
-                        }
-                        allDisjoint = false;
-                        break;
-                    }
-                }
-                if (allDisjoint) {
-                    // [circle-prefilter] S 写 circleZeroLocal_（Init 期 Duplicate）→ MTE3 读
-                    // 需要 S_MTE3 屏障（早退路径不走常规的 V_MTE3 事件链）
-                    SetFlag<HardEvent::S_MTE3>(eventSMte3_);
-                    WaitFlag<HardEvent::S_MTE3>(eventSMte3_);
-                    DataCopyExtParams copyParams{static_cast<uint16_t>(1), box2TaskCount * FLOAT_BYTE_SIZE, 0, 0, 0};
-                    DataCopyPad(outputGm_[curOutOffset_], circleZeroLocal_, copyParams);
-                    SetFlag<HardEvent::MTE3_V>(eventMte3V_);
-                    WaitFlag<HardEvent::MTE3_V>(eventMte3V_);
-                    circleEarlyOut_ = true;
-                    return;
-                }
-            }
-        }
-
         Box2Corners(
             curTaskSize,
             BoxData{
@@ -752,12 +619,6 @@ public:
         if (modeFlag_ == MODE_FLAG_IOU) {
             ComputeIoU(unionLocal, curTaskSize);
         }
-
-        // [circle-prefilter] 不相交框对（circleMask=1）输出强制 0：
-        //   overlap 模式：mask 语义"是否相交"→ 0；
-        //   IoU 模式：IoU=0。两者与完整路径对不相交对的输出一致（逐位）。
-        Select<float, uint8_t>(outputLocal_, circleMaskU8_, circleZeroLocal_, outputLocal_,
-                               SELMODE::VSEL_TENSOR_TENSOR_MODE, curTaskSize);
     }
 
     __aicore__ inline void ComputeIoU(LocalTensor<float>& unionLocal, const uint32_t curTaskSize)
@@ -912,25 +773,13 @@ protected:
     LocalTensor<float> xMax2, xMin2, yMax2, yMin2;
     LocalTensor<float> innerTmpLocal1, innerTmpLocal2, innerTmpLocal3, innerTmpLocal4, innerTmpLocal5, innerTmpLocal6,
         innerTmpLocal7, innerTmpLocal8, innerTmpLocal9, innerTmpLocal10;
-    // [circle-prefilter] 外接圆预筛张量与缓冲
-    LocalTensor<uint8_t> circleMaskU8_;
-    LocalTensor<float> circleTmp1_, circleTmp2_, circleTmp3_, circleZeroLocal_;
-    // [col-cache] 列框常驻缓冲与开关
-    LocalTensor<float> colCacheLocal_;
-    uint32_t colCacheEn_ = 0;
 
     uint32_t eventMTE2V_, eventVMTE3_;
-    // [circle-prefilter] 早退标志 / 输出偏移 / V→S、S→MTE3、MTE3→V 事件
-    bool circleEarlyOut_ = false;
-    uint64_t curOutOffset_ = 0;
-    uint32_t eventVS_, eventSMte3_, eventMte3V_;
 
     LocalTensor<uint32_t> patternLocal_, gatherOffsetLocal1_, gatherOffsetLocal3_, gatherOffsetLocal4_, offsetLocal_;
     LocalTensor<int32_t> numValidLocal_, sortIdxLocal_;
 
     TBuf<TPosition::VECCALC> box1Buf_, box2Buf_, patternBuf_, cornersBuf_, tmpBuf_, maskBuf_, constCornersBuf_,
-        gatherBuf_, numValidBuf_, sortIdxBuf_, offsetBuf_, outputBuf_, boxAreaBuf_, circleBuf_;
-    // [col-cache] 列框常驻缓冲（独立声明，colCacheEn_ 时 InitBuffer 分配）
-    TBuf<TPosition::VECCALC> colCacheBuf_2_;
+        gatherBuf_, numValidBuf_, sortIdxBuf_, offsetBuf_, outputBuf_, boxAreaBuf_;
 };
 #endif // BOXES_OVERLAP_BEV_V1_BASE_H
