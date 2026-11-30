@@ -20,7 +20,11 @@ endif()
 get_filename_component(ASCEND_PATH ${ASCEND_CANN_PACKAGE_PATH} DIRECTORY)
 set(CANN_PATHS "")
 # find the target pointed by the soft link
-if(EXISTS ${ASCEND_PATH}/latest/compiler)
+# [cann930] latest/compiler 在 CANN 930 布局下是真实目录而非符号链接，
+# EXISTS 只判存在不判类型，READ_SYMLINK 遇真实目录直接报错——改用
+# IS_SYMLINK：真实目录跳过软链解析，走下方 "Use new CANN_package" 分支
+# 取 $ENV{ASCEND_TOOLKIT_HOME}；旧 CANN（软链布局）行为不变。
+if(IS_SYMLINK ${ASCEND_PATH}/latest/compiler)
   file(READ_SYMLINK ${ASCEND_PATH}/latest/compiler ASCEND_COMPILER_PATH)
   if(NOT IS_ABSOLUTE ${ASCEND_COMPILER_PATH})
     set(ASCEND_COMPILER_PATH ${ASCEND_PATH}/latest/${ASCEND_COMPILER_PATH})
