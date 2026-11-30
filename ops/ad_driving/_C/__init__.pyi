@@ -367,6 +367,7 @@ def npu_diff_giou_rotation(
     eps: float,
     gt_swap_xy: int,
 ) -> torch.Tensor: ...
+def npu_get_valid_ratio(mask: torch.Tensor) -> torch.Tensor: ...
 
 __all__ = [
     "dvr",
@@ -420,4 +421,5 @@ __all__ = [
     "npu_batchnorm_addrelu",
     "npu_batchnorm_relu",
     "npu_diff_giou_rotation",
+    "npu_get_valid_ratio",
 ]

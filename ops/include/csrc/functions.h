@@ -234,4 +234,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batch
 // pred [..,7] / target [..,7] FP32 -> giou [..]；attr: mode(0=3D/1=BEV) / eps(>0) / gt_swap_xy(0/1)
 at::Tensor npu_diff_giou_rotation(const at::Tensor& pred, const at::Tensor& target, int64_t mode, double eps,
     int64_t gt_swap_xy);
+
+// get_valid_ratio: BEVFusion padding-mask valid ratio
+// mask (B,H,W) bool|float32（True/1.0 = padded）-> (B,2) float32 [valid_ratio_w, valid_ratio_h]
+at::Tensor npu_get_valid_ratio(const at::Tensor &mask);
 #endif // CSRC_FUNCTIONS_H_

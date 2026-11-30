@@ -44,7 +44,10 @@ __all__ = [
     "batch_norm_elemt_backward",
     "batchnorm_addrelu",
     "batchnorm_relu",
-    "diff_giou_rotation"
+    "diff_giou_rotation",
+    "get_valid_ratio",
+    "_get_valid_ratio",
+    "get_valid_ratio_ref"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -103,6 +106,7 @@ from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
 from .ops.batchnorm_addrelu import batchnorm_addrelu
 from .ops.batchnorm_relu import batchnorm_relu
 from .ops.diff_giou_rotation import diff_giou_rotation, rotated_iou_loss
+from .ops.get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

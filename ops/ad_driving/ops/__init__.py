@@ -48,4 +48,5 @@ from .batch_norm_elemt_backward import batch_norm_elemt_backward  # noqa: F401
 from .batchnorm_addrelu import batchnorm_addrelu, BatchnormAddreluFunction  # noqa: F401
 from .batchnorm_relu import batchnorm_relu, BatchnormReluFunction  # noqa: F401
 from .diff_giou_rotation import diff_giou_rotation, rotated_iou_loss, DiffGiouRotationFunction  # noqa: F401
+from .get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
 from .nms_rotated import nms_rotated  # noqa: F401

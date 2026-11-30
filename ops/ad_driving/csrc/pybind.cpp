@@ -160,4 +160,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     // npu_diff_giou_rotation
     m.def("npu_diff_giou_rotation", &npu_diff_giou_rotation, "npu_diff_giou_rotation NPU version");
+
+    // npu_get_valid_ratio: BEVFusion padding-mask valid ratio（(B,H,W) bool|fp32 -> (B,2) fp32）
+    m.def("npu_get_valid_ratio", &npu_get_valid_ratio, "get_valid_ratio NPU version");
 }
