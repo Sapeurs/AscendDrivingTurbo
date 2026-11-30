@@ -20,6 +20,11 @@
 
 #include "csrc/functions.h"
 
+// Declared here as well as in csrc/functions.h: the definition lives in
+// LossByFeat.cpp, and this keeps pybind.cpp self-sufficient if an out-of-date
+// copy of the shared header is picked up. Redundant declarations are legal.
+int64_t npu_loss_by_feat_contract();
+
 std::string g_opApiSoPath;
 std::once_flag init_flag; // Flag for one-time initialization
 
@@ -151,4 +156,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_roi_align_rotated_forward", &npu_roi_align_rotated_forward);
     // npu_roi_align_rotated_grad
     m.def("npu_roi_align_rotated_grad", &npu_roi_align_rotated_grad);
+
+    // npu_batchnorm_addrelu
+    m.def("npu_batchnorm_addrelu", &npu_batchnorm_addrelu, "npu_batchnorm_addrelu NPU version");
+
+    // npu_batchnorm_relu
+    m.def("npu_batchnorm_relu", &npu_batchnorm_relu, "npu_batchnorm_relu NPU version");
+
+    // npu_diff_giou_rotation
+    m.def("npu_diff_giou_rotation", &npu_diff_giou_rotation, "npu_diff_giou_rotation NPU version");
+
+    // npu_get_valid_ratio: BEVFusion padding-mask valid ratio（(B,H,W) bool|fp32 -> (B,2) fp32）
+    m.def("npu_get_valid_ratio", &npu_get_valid_ratio, "get_valid_ratio NPU version");
+
+    // npu_loss_by_feat (v1, vector-only data plane)
+    m.def("npu_loss_by_feat", &npu_loss_by_feat, "npu_loss_by_feat v1 NPU version");
+    m.def("npu_loss_by_feat_contract", &npu_loss_by_feat_contract,
+          "npu_loss_by_feat v1 input-contract version");
+
+    // npu_relugrad_batchnormgrad
+    m.def("npu_relugrad_batchnormgrad", &npu_relugrad_batchnormgrad, "npu_relugrad_batchnormgrad NPU version");
+
+    // npu_steer_acc_integrate
+    m.def("npu_steer_acc_integrate", &npu_steer_acc_integrate, "npu_steer_acc_integrate NPU version",
+        py::arg("steer_acc"), py::arg("gt_ts"), py::arg("init_state"), py::arg("gt_loc") = py::none());
 }

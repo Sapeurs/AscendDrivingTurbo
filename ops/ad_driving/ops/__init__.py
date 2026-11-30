@@ -45,4 +45,18 @@ from .furthestsampling import FurthestSampling, furthestsampling  # noqa: F401
 from .max_pool2d import npu_max_pool2d, npu_lmax, npu_lmin, npu_local_max_min  # noqa: F401
 from .npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated  # noqa: F401
 from .batch_norm_elemt_backward import batch_norm_elemt_backward  # noqa: F401
+from .batchnorm_addrelu import batchnorm_addrelu, BatchnormAddreluFunction  # noqa: F401
+from .batchnorm_relu import batchnorm_relu, BatchnormReluFunction  # noqa: F401
+from .diff_giou_rotation import diff_giou_rotation, rotated_iou_loss, DiffGiouRotationFunction  # noqa: F401
+from .get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
+from .loss_by_feat import (  # noqa: F401
+    LossByFeatOpConfig,
+    build_targets_for_loss,
+    is_supported,
+    loss_by_feat,
+)
+
+loss_by_feat_targets = build_targets_for_loss
+from .relugrad_batchnormgrad import relugrad_batchnormgrad, RelugradBatchnormgradFunction  # noqa: F401
+from .steer_acc_integrate import steer_acc_integrate, sa_predict, SteerAccIntegrateFunction  # noqa: F401
 from .nms_rotated import nms_rotated  # noqa: F401

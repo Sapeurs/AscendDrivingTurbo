@@ -41,7 +41,21 @@ __all__ = [
 	"interpolation",
     "npu_roi_align_rotated",
     "delta2bbox",
-    "batch_norm_elemt_backward"
+    "batch_norm_elemt_backward",
+    "batchnorm_addrelu",
+    "batchnorm_relu",
+    "diff_giou_rotation",
+    "get_valid_ratio",
+    "_get_valid_ratio",
+    "get_valid_ratio_ref",
+    "loss_by_feat",
+    "loss_by_feat_targets",
+    "build_targets_for_loss",
+    "is_supported",
+    "LossByFeatOpConfig",
+    "relugrad_batchnormgrad",
+    "steer_acc_integrate",
+    "sa_predict"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -97,6 +111,23 @@ from ._C import unique_voxel
 from .ops.delta2bbox import delta2bbox
 from .ops.bbox2delta import bbox2delta
 from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
+from .ops.batchnorm_addrelu import batchnorm_addrelu
+from .ops.batchnorm_relu import batchnorm_relu
+from .ops.diff_giou_rotation import diff_giou_rotation, rotated_iou_loss
+from .ops.get_valid_ratio import get_valid_ratio, _get_valid_ratio, get_valid_ratio_ref  # noqa: F401
+from .ops.loss_by_feat import (  # noqa: F401
+    LossByFeatOpConfig,
+    build_targets_for_loss,
+    is_supported,
+    loss_by_feat,
+)
+
+# Public entry used by the head's fused branch (same name as the reference
+# package, so the call site does not change).
+loss_by_feat_targets = build_targets_for_loss
+
+from .ops.relugrad_batchnormgrad import relugrad_batchnormgrad
+from .ops.steer_acc_integrate import steer_acc_integrate, sa_predict
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

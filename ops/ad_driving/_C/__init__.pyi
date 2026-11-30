@@ -339,6 +339,69 @@ def npu_roi_align_rotated_grad(
     aligned: bool,
     clockwise: bool,
 ) -> torch.Tensor: ...
+def npu_batchnorm_addrelu(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    beta: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    identity: torch.Tensor,
+    epsilon: float,
+    momentum: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+def npu_batchnorm_relu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    epsilon: float,
+    momentum: float,
+    is_training: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+def npu_diff_giou_rotation(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mode: int,
+    eps: float,
+    gt_swap_xy: int,
+) -> torch.Tensor: ...
+def npu_get_valid_ratio(mask: torch.Tensor) -> torch.Tensor: ...
+
+def npu_loss_by_feat(
+    cls: torch.Tensor,
+    obj: torch.Tensor,
+    dx: torch.Tensor,
+    dy: torch.Tensor,
+    dw: torch.Tensor,
+    dh: torch.Tensor,
+    px: torch.Tensor,
+    py: torch.Tensor,
+    sw: torch.Tensor,
+    sh: torch.Tensor,
+    gt_const: torch.Tensor,
+    ign_const: torch.Tensor,
+) -> List[torch.Tensor]: ...
+
+def npu_loss_by_feat_contract() -> int: ...
+def npu_relugrad_batchnormgrad(
+    grad_relu_out: torch.Tensor,
+    relu_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    save_mean: torch.Tensor,
+    save_rstd: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+def npu_steer_acc_integrate(
+    steer_acc: torch.Tensor,
+    gt_ts: torch.Tensor,
+    init_state: torch.Tensor,
+    gt_loc: Optional[torch.Tensor] = ...,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 __all__ = [
     "dvr",
@@ -389,4 +452,12 @@ __all__ = [
     "npu_interpolation_forward",
     "npu_roi_align_rotated_forward",
     "npu_roi_align_rotated_grad",
+    "npu_batchnorm_addrelu",
+    "npu_batchnorm_relu",
+    "npu_diff_giou_rotation",
+    "npu_get_valid_ratio",
+    "npu_loss_by_feat",
+    "npu_loss_by_feat_contract",
+    "npu_relugrad_batchnormgrad",
+    "npu_steer_acc_integrate",
 ]

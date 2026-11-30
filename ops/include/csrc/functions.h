@@ -18,6 +18,8 @@
  
 #include <ATen/ATen.h>
 
+#include <vector>
+
 std::tuple<at::Tensor, at::Tensor> npu_dvr(
     const at::Tensor &sigma, const at::Tensor &origin,
     const at::Tensor &points, const at::Tensor &tindex,
@@ -219,4 +221,45 @@ void npu_roi_align_rotated_forward(const at::Tensor &input, const at::Tensor &ro
 at::Tensor npu_roi_align_rotated_grad(const at::Tensor &input, const at::Tensor &rois, const at::Tensor &grad_output,
     int32_t pooled_height, int32_t pooled_width, double spatial_scale, int32_t sampling_ratio, bool aligned,
     bool clockwise);
+
+// BatchNorm(training) + Add + ReLU 融合算子：返回 (out, running_mean', running_var', save_mean, save_rstd)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batchnorm_addrelu(const at::Tensor& x,
+    const at::Tensor& gamma, const at::Tensor& beta, const at::Tensor& running_mean, const at::Tensor& running_var,
+    const at::Tensor& identity, double epsilon, double momentum);
+
+// BatchNorm(training/eval) + ReLU 融合算子：返回 (y, running_mean', running_var', save_mean, save_rstd)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_batchnorm_relu(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias, const at::Tensor& running_mean,
+    const at::Tensor& running_var, double epsilon, double momentum, bool is_training);
+
+// AdDrivingDiffGiouRotation：旋转框 GIoU 回归损失（mmcv diff_iou_rotated 链融合；仅前向-only，反向走 eager 双轨）
+// pred [..,7] / target [..,7] FP32 -> giou [..]；attr: mode(0=3D/1=BEV) / eps(>0) / gt_swap_xy(0/1)
+at::Tensor npu_diff_giou_rotation(const at::Tensor& pred, const at::Tensor& target, int64_t mode, double eps,
+    int64_t gt_swap_xy);
+
+// get_valid_ratio: BEVFusion padding-mask valid ratio
+// mask (B,H,W) bool|float32（True/1.0 = padded）-> (B,2) float32 [valid_ratio_w, valid_ratio_h]
+at::Tensor npu_get_valid_ratio(const at::Tensor &mask);
+
+// loss_by_feat v1 (vector-only data plane): emits the SimOTA cost / iou
+// matrices plus the dense all-GT argmin. Selection runs in the framework.
+std::vector<at::Tensor> npu_loss_by_feat(
+    const at::Tensor& cls, const at::Tensor& obj,
+    const at::Tensor& dx, const at::Tensor& dy, const at::Tensor& dw, const at::Tensor& dh,
+    const at::Tensor& px, const at::Tensor& py, const at::Tensor& sw, const at::Tensor& sh,
+    const at::Tensor& gtConst, const at::Tensor& ignConst);
+
+// Input-contract version of the pair above (see LossByFeat.cpp).
+int64_t npu_loss_by_feat_contract();
+
+// ReluGrad + BatchNormGradV3(training) 融合算子：返回 (dx, dweight, dbias)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_relugrad_batchnormgrad(const at::Tensor& grad_relu_out,
+    const at::Tensor& relu_out, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& running_mean,
+    const at::Tensor& running_var, const at::Tensor& save_mean, const at::Tensor& save_rstd);
+
+// AdDrivingSteerAccIntegrate: (steer, acc) 序列 -> 自行车运动学积分 -> waypoints（仅前向-only 融合）
+// steer_acc [B, seg, 2] / gt_ts [B, N] / init_state [B, 4] / gt_loc(可选) [B, N, 2]
+// -> pred_traj [B, N, 2], v_batch [B, N], ts_mask [B, N]
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_steer_acc_integrate(const at::Tensor& steer_acc,
+    const at::Tensor& gt_ts, const at::Tensor& init_state, const c10::optional<at::Tensor>& gt_loc);
 #endif // CSRC_FUNCTIONS_H_
