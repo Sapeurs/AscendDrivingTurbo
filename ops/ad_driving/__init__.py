@@ -41,7 +41,8 @@ __all__ = [
 	"interpolation",
     "npu_roi_align_rotated",
     "delta2bbox",
-    "batch_norm_elemt_backward"
+    "batch_norm_elemt_backward",
+    "batchnorm_addrelu"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -97,6 +98,7 @@ from ._C import unique_voxel
 from .ops.delta2bbox import delta2bbox
 from .ops.bbox2delta import bbox2delta
 from .ops.batch_norm_elemt_backward import batch_norm_elemt_backward
+from .ops.batchnorm_addrelu import batchnorm_addrelu
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

@@ -151,4 +151,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("npu_roi_align_rotated_forward", &npu_roi_align_rotated_forward);
     // npu_roi_align_rotated_grad
     m.def("npu_roi_align_rotated_grad", &npu_roi_align_rotated_grad);
+
+    // npu_batchnorm_addrelu
+    m.def("npu_batchnorm_addrelu", &npu_batchnorm_addrelu, "npu_batchnorm_addrelu NPU version");
 }

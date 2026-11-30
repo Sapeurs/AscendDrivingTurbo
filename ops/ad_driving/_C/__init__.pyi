@@ -339,6 +339,16 @@ def npu_roi_align_rotated_grad(
     aligned: bool,
     clockwise: bool,
 ) -> torch.Tensor: ...
+def npu_batchnorm_addrelu(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    beta: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    identity: torch.Tensor,
+    epsilon: float,
+    momentum: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 __all__ = [
     "dvr",
@@ -389,4 +399,5 @@ __all__ = [
     "npu_interpolation_forward",
     "npu_roi_align_rotated_forward",
     "npu_roi_align_rotated_grad",
+    "npu_batchnorm_addrelu",
 ]
