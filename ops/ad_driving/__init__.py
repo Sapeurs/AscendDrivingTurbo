@@ -53,7 +53,9 @@ __all__ = [
     "build_targets_for_loss",
     "is_supported",
     "LossByFeatOpConfig",
-    "relugrad_batchnormgrad"
+    "relugrad_batchnormgrad",
+    "steer_acc_integrate",
+    "sa_predict"
 ]
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -125,6 +127,7 @@ from .ops.loss_by_feat import (  # noqa: F401
 loss_by_feat_targets = build_targets_for_loss
 
 from .ops.relugrad_batchnormgrad import relugrad_batchnormgrad
+from .ops.steer_acc_integrate import steer_acc_integrate, sa_predict
 
 def _set_env():
     ad_driving_root = os.path.dirname(os.path.abspath(__file__))

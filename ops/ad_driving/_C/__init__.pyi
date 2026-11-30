@@ -396,6 +396,13 @@ def npu_relugrad_batchnormgrad(
     save_rstd: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
+def npu_steer_acc_integrate(
+    steer_acc: torch.Tensor,
+    gt_ts: torch.Tensor,
+    init_state: torch.Tensor,
+    gt_loc: Optional[torch.Tensor] = ...,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
 __all__ = [
     "dvr",
     "dvr_render",
@@ -452,4 +459,5 @@ __all__ = [
     "npu_loss_by_feat",
     "npu_loss_by_feat_contract",
     "npu_relugrad_batchnormgrad",
+    "npu_steer_acc_integrate",
 ]

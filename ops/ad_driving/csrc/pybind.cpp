@@ -176,4 +176,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     // npu_relugrad_batchnormgrad
     m.def("npu_relugrad_batchnormgrad", &npu_relugrad_batchnormgrad, "npu_relugrad_batchnormgrad NPU version");
+
+    // npu_steer_acc_integrate
+    m.def("npu_steer_acc_integrate", &npu_steer_acc_integrate, "npu_steer_acc_integrate NPU version",
+        py::arg("steer_acc"), py::arg("gt_ts"), py::arg("init_state"), py::arg("gt_loc") = py::none());
 }

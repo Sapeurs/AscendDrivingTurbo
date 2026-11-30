@@ -256,4 +256,10 @@ int64_t npu_loss_by_feat_contract();
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_relugrad_batchnormgrad(const at::Tensor& grad_relu_out,
     const at::Tensor& relu_out, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& running_mean,
     const at::Tensor& running_var, const at::Tensor& save_mean, const at::Tensor& save_rstd);
+
+// AdDrivingSteerAccIntegrate: (steer, acc) 序列 -> 自行车运动学积分 -> waypoints（仅前向-only 融合）
+// steer_acc [B, seg, 2] / gt_ts [B, N] / init_state [B, 4] / gt_loc(可选) [B, N, 2]
+// -> pred_traj [B, N, 2], v_batch [B, N], ts_mask [B, N]
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_steer_acc_integrate(const at::Tensor& steer_acc,
+    const at::Tensor& gt_ts, const at::Tensor& init_state, const c10::optional<at::Tensor>& gt_loc);
 #endif // CSRC_FUNCTIONS_H_
