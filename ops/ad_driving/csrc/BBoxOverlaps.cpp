@@ -22,6 +22,12 @@ void check_npu(const at::Tensor &boxes_a, const at::Tensor &boxes_b) {
     TORCH_CHECK_NPU(boxes_a);
     TORCH_CHECK_NPU(boxes_b);
 }
+
+void check_npu3(const at::Tensor &boxes_a, const at::Tensor &boxes_b, const at::Tensor &grad_out) {
+    TORCH_CHECK_NPU(boxes_a);
+    TORCH_CHECK_NPU(boxes_b);
+    TORCH_CHECK_NPU(grad_out);
+}
 } // namespace
  
 /**
@@ -70,4 +76,23 @@ at::Tensor npu_bbox_overlaps(
     check_npu(processed_a, processed_b);
     EXEC_NPU_CMD(aclnnBboxOverlaps, processed_a, processed_b, mode_flag, aligned, margin, res);
     return res;
+}
+
+/**
+ * @brief backward of npu_bbox_overlaps
+ * @param boxes_a: input boxes, 2D tensor (4, K) where K = B*M (aligned) or B*M*N (non-aligned)
+ * @param boxes_b: input boxes, 2D tensor (4, K)
+ * @param grad_out: gradient w.r.t. output, 1D tensor (K,)
+ * @return (grad_a, grad_b): gradients w.r.t. boxes_a and boxes_b, each (4, K)
+ */
+std::tuple<at::Tensor, at::Tensor> npu_bbox_overlaps_backward(
+    const at::Tensor &boxes_a, const at::Tensor &boxes_b, const at::Tensor &grad_out,
+    int32_t mode_flag, bool aligned, double margin) {
+    check_npu3(boxes_a, boxes_b, grad_out);
+
+    auto grad_a = at::zeros_like(boxes_a);
+    auto grad_b = at::zeros_like(boxes_b);
+
+    EXEC_NPU_CMD(aclnnBboxOverlapsGrad, boxes_a, boxes_b, grad_out, mode_flag, aligned, margin, grad_a, grad_b);
+    return std::make_tuple(grad_a, grad_b);
 }

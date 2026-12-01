@@ -37,6 +37,10 @@ at::Tensor npu_dvr_render_grad(
 at::Tensor npu_bbox_overlaps(
     const at::Tensor &boxes_a, const at::Tensor &boxes_b, int32_t mode_flag, bool aligned, double margin);
 
+std::tuple<at::Tensor, at::Tensor> npu_bbox_overlaps_backward(
+    const at::Tensor &boxes_a, const at::Tensor &boxes_b, const at::Tensor &grad_out,
+    int32_t mode_flag, bool aligned, double margin);
+
 std::tuple<at::Tensor, at::Tensor> npu_rotate(const at::Tensor &x, const at::Tensor &y, float angle);
 
 std::tuple<int32_t, at::Tensor, at::Tensor, at::Tensor, at::Tensor> unique_voxel(const at::Tensor &voxels);
