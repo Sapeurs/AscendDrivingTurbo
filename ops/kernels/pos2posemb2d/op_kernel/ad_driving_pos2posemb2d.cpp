@@ -151,7 +151,7 @@ private:
         if (fastStore_) {
             // y 平面: 行距 N fp32（srcStride=0），GM 行距 2N → dstStride = N/8 个 32B 块
             DataCopyExtParams params{static_cast<uint16_t>(rows), blockLen, 0,
-                static_cast<uint16_t>(N_ / ALIGN_NUM), 0};
+                static_cast<int64_t>(N_) * 4, 0};
             DataCopyPad(outGm_[gmBase], yUb, params);
             DataCopyPad(outGm_[gmBase + N_], xUb, params);
         } else {
