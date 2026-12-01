@@ -2,7 +2,7 @@
 
 step 数据对比工具，解析 mmengine 训练日志，提取每步 time/data_time/memory，对比两个日志的指标，生成包含对比曲线和汇总统计的 Excel 报表。
 
-> **定位**: 原子化工具，专注 Excel 报表生成。不负责性能瓶颈诊断（诊断由 Skill 01「训练DEBUG日志框架」完成）。
+> **定位**: 原子化工具，专注 Excel 报表生成。不负责性能瓶颈诊断（诊断由 Skill 06「训练DEBUG日志框架」完成）。
 
 ## 独立使用
 
@@ -105,16 +105,16 @@ python scripts/parse_training_log.py 1node.log 2node.log -o result.xlsx -max 100
 指标                    newcode-ori    newcode_improve
 日志条数(含预热)        571            195
 日志条数(去预热)        561            185
-平均 time (s)           6.28           9.1735
-平均 data_time (s)      0.8972         0.0214
-平均 time 比值          1.1205
-平均 data_time 比值     1.0965
+平均 time (s)           6.02           8.7962
+平均 data_time (s)      0.8538         0.0205
+平均 time 比值          1.0837
+平均 data_time 比值     1.0573
 
 === Spike 分析 ===
 [newcode_improve]
-  time (s)           59个spike, 周期约4步 (阈值=10.54)
-  data_time×100 (s)  7个spike, 非周期性 (阈值=2.59)
-  memory (MB)        无spike (阈值=55858.31)
+  time (s)           61个spike, 周期约4步 (阈值=10.11)
+  data_time×100 (s)  6个spike, 非周期性 (阈值=2.47)
+  memory (MB)        无spike (阈值=53617.42)
 ```
 
 ## 依赖

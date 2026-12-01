@@ -54,14 +54,13 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 # 通信优化
 
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -69,9 +68,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -185,7 +181,7 @@ Skill 06「训练DEBUG日志框架」
   └─ Phase 4 效果评估中提供日志解析基础
 
 Skill 07「step数据对比工具」
-  └─ Phase 4 效果评估中调用本 Skill 生成 Excel 对比报表
+  └─ 本 Skill Phase 3 效果评估时调用其生成 Excel 对比报表
   └─ 提取 step 11~200 均值，用于量化优化效果
   └─ 本 Skill 将 Excel 路径附在分析报告中
 
@@ -364,7 +360,7 @@ export HCCL_BUFFSIZE=512
 | 方案 | bucket_cap_mb | static_graph | gradient_as_bucket_view | 说明                         |
 | ---- | ------------- | ------------ | ----------------------- | ---------------------------- |
 | D1   | 25            | False        | False                   | 基线（默认值）               |
-| D2   | 50            | False        | False                   | 中等桶（参考文档最终值）     |
+| D2   | 40            | False        | False                   | 中等桶（参考文档最终值）     |
 | D3   | 128           | True/False*  | True                    | 大桶（需先判断静态图可行性） |
 | D4   | 256           | True/False*  | True                    | 超大桶（仅在集群稳定时尝试） |
 
@@ -461,7 +457,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log_D1> <log_D4> -o compare
 | 平均 data_time | step 11~200 均值 |
 | P95 step 耗时 | 耗时波动评估 |
 | 慢步占比 | >阈值 的步数占比 |
-| 通信尖峰 | 通信耗时 >8s 的次数 |
+| 通信尖峰 | 通信耗时 >7s 的次数 |
 
 #### 3.2 生成汇总报告
 
@@ -650,7 +646,9 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log1> <log2> -o output.xlsx
 | 资源 | 路径 | 状态 | 加载时机 |
 |------|------|------|---------|
 | 通信优化汇总报告模板 | `templates/comm_report.py` | ✅ 已有 | Phase 3 生成汇总报告时 |
-| 通信配置优化全过程总结（含 bucket_cap_mb 调优、静态图/动态图配置） | `reference/communication-config-optimization-summary.md` | ✅ 已有 | Phase 1.3 检测 static_graph 可行性、Phase 2 配置通信参数时 |
+| 通信配置优化全过程总结 | `reference/communication-config-optimization-summary.md` | ✅ 已有 | Phase 2 配置通信参数时 |
+| bucket_cap_mb 原理与调优 | `reference/ddp-bucket-cap-mb-config-optimization.md` | ✅ 已有 | Phase 2 调整 bucket 参数时 |
+| 静态图与动态图配置 | `reference/ddp-static-vs-dynamic-graph-optimization.md` | ✅ 已有 | Phase 1.3 检测 static_graph 可行性时 |
 | **Skill 07** | `skill/07-step-data-comparison-tool/` | ✅ 已有 | Phase 3 生成对比 Excel 时 |
 | **Skill 06** | `skill/06-training-debug-log-framework/` | ✅ 已有 | Phase 1 性能分析时 |
 

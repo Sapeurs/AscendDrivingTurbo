@@ -111,7 +111,6 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 
 # 训练性能定界定位日志框架 — 操作手册
@@ -144,7 +143,7 @@ supported_agents:
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -153,41 +152,38 @@ supported_agents:
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
 
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
-
 ---
 
 ## 〇、Skill 总体流程
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│                   训练DEBUG日志框架 — 四阶段流程                      │
-├──────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  Phase 1: 提取通用 DEBUG 日志代码                                       │
-│    └─ 从模板库或当前工程提取可复用的日志代码片段                            │
-│    └─ 输出: 日志代码模板集合（按注入点分类）                                │
-│                              ↓                                       │
-│  Phase 2: 适配新工程 & 注入 DEBUG 日志                                   │
+┌───────────────────────────────────────────────────────────────────────────────┐
+│                   训练DEBUG日志框架 — 四阶段流程                              │
+├───────────────────────────────────────────────────────────────────────────────┤
+│                                                                               │
+│  Phase 1: 提取通用 DEBUG 日志代码                                             │
+│    └─ 从模板库或当前工程提取可复用的日志代码片段                              │
+│    └─ 输出: 日志代码模板集合（按注入点分类）                                  │
+│                              ↓                                                │
+│  Phase 2: 适配新工程 & 注入 DEBUG 日志                                        │
 │    └─ 分析用户工程代码结构（训练循环、数据集、模型定义）                      │
-│    └─ 将通用日志代码适配注入到用户工程中                                    │
-│    └─ 输出: 修改后的代码文件 + 变更说明文档                                 │
-│                              ↓                                       │
-│  Phase 3: SSH 远程训练执行                                              │
-│    └─ 连接用户 NPU/GPU 环境                                            │
-│    └─ 启动训练至指定步数（默认 200 步）                                    │
-│    └─ 终止训练，取回训练日志到本地                                        │
-│    └─ 输出: 本地训练日志文件                                              │
-│                              ↓                                       │
-│  Phase 4: 训练日志性能分析                                               │
-│    └─ 解析 DEBUG 日志，提取关键指标                                       │
-│    └─ 按定界决策树逐层分析                                                │
-│    └─ 调用 Skill 07 生成 Step 数据对比 Excel                             │
-│    └─ 生成各阶段分析报告和最终诊断报告                                     │
-│    └─ 输出: 性能分析报告（关键结论 + 分析过程 + 性能瓶颈定位 + Excel 路径）  │
-│                                                                      │
-└──────────────────────────────────────────────────────────────────────┘
+│    └─ 将通用日志代码适配注入到用户工程中                                      │
+│    └─ 输出: 修改后的代码文件 + 变更说明文档                                   │
+│                              ↓                                                │
+│  Phase 3: SSH 远程训练执行                                                    │
+│    └─ 连接用户 NPU/GPU 环境                                                   │
+│    └─ 启动训练至指定步数（默认 200 步）                                       │
+│    └─ 终止训练，取回训练日志到本地                                            │
+│    └─ 输出: 本地训练日志文件                                                  │
+│                              ↓                                                │
+│  Phase 4: 训练日志性能分析                                                    │
+│    └─ 解析 DEBUG 日志，提取关键指标                                           │
+│    └─ 按定界决策树逐层分析                                                    │
+│    └─ 调用 Skill 07 生成 Step 数据对比 Excel                                  │
+│    └─ 生成各阶段分析报告和最终诊断报告                                        │
+│    └─ 输出: 性能分析报告（关键结论 + 分析过程 + 性能瓶颈定位 + Excel 路径）   │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -248,7 +244,7 @@ supported_agents:
 | Phase 2 | 适配并注入日志 | ❌/⏳/✅ | 0-100% | 修改后的代码 | — |
 | Phase 3 | 远程训练执行 | ❌/⏳/✅ | 0-100% | 训练日志文件 | — |
 | Phase 4 | 性能分析 | ❌/⏳/✅ | 0-100% | 诊断报告 | — |
-| Phase 5 | 代码优化迭代（可选） | ❌/⏳/✅/跳过 | 0-100% | 优化对比报告 | 可选 |
+| Phase 5* | 代码优化迭代（可选） | ❌/⏳/✅/跳过 | 0-100% | 优化对比报告 | *非本 Skill 阶段，转 Skill 05 执行 |
 ```
 
 **规则：**
@@ -298,34 +294,34 @@ supported_agents:
 > **注入方式**: 所有层级均通过 hook 或 monkey-patch 注入，零代码侵入。
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        日志分级架构                                          │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
+┌───────────────────────────────────────────────────────────────────────────────┐
+│                                 日志分级架构                                  │
+├───────────────────────────────────────────────────────────────────────────────┤
+│                                                                               │
 │  L1 框架层日志（PyTorch / mmengine 框架代码，monkey-patch 注入）              │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ ① 训练循环层  [STEP] [CROSS-RANK SPIKE] [SBN SLOW]               │   │
-│  │ ② 队列监控层  [QUEUE *] [PREFETCH HEALTH] [QUEUE_DEPTH]           │   │
-│  │ ③ DataLoader  [DL GET_DATA BLOCKED] [DL NEXT_DATA]                │   │
-│  │ ④ TrainStep   [TRAIN_STEP_PROFILE] [MOD_DIAG]                     │   │
-│  │ ⑤ Worker层    [WORKER DIAG] [WORKER SUMMARY]                      │   │
-│  │ ⑥ Fetcher层   [FETCH BATCH] [FETCH SAMPLE SLOW] [FETCH COLLATE]   │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                              ↓                                              │
-│  L2 业务层日志（monkey-patch Dataset/Compose，零侵入）                      │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ ⑦ Dataset     [WORKER SLOW] [WORKER TASK DETAIL] [DATA INFO]      │   │
-│  │ ⑧ Compose     [IO DETAIL] [LD_TRANSFORMS] [P0 STEP]               │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                              ↑                                              │
-│  L3 Head 层日志（模型 head 计时，register_forward_hook，完全非侵入）      │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ ⑨ Head计时      [HEAD TIMING] [HEAD HOOK]                        │   │
-│  │   - 各 head forward 耗时 (det_head, plan_model, ...)         │   │
-│  │   - 各 head 子模块耗时 (map, lane_topo, ...)           │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
+│  ┌───────────────────────────────────────────────────────────────────────┐    │
+│  │ ① 训练循环层  [STEP] [CROSS-RANK SPIKE] [SBN SLOW]                    │    │
+│  │ ② 队列监控层  [QUEUE *] [PREFETCH HEALTH] [QUEUE_DEPTH]               │    │
+│  │ ③ DataLoader  [DL GET_DATA BLOCKED] [DL NEXT_DATA]                    │    │
+│  │ ④ TrainStep   [TRAIN_STEP_PROFILE] [MOD_DIAG]                         │    │
+│  │ ⑤ Worker层    [WORKER DIAG] [WORKER SUMMARY]                          │    │
+│  │ ⑥ Fetcher层   [FETCH BATCH] [FETCH SAMPLE SLOW] [FETCH COLLATE SLOW]  │    │
+│  └───────────────────────────────────────────────────────────────────────┘    │
+│                              ↓                                                │
+│  L2 业务层日志（monkey-patch Dataset/Compose，零侵入）                        │
+│  ┌───────────────────────────────────────────────────────────────────────┐    │
+│  │ ⑦ Dataset     [WORKER SLOW] [WORKER TASK DETAIL] [DATA INFO]          │    │
+│  │ ⑧ Compose     [IO DETAIL] [TASK_TRANSFORMS] [P0 STEP]                 │    │
+│  └───────────────────────────────────────────────────────────────────────┘    │
+│                              ↑                                                │
+│  L3 Head 层日志（模型 head 计时，register_forward_hook，完全非侵入）          │
+│  ┌───────────────────────────────────────────────────────────────────────┐    │
+│  │ ⑨ Head 计时   [HEAD HOOK]（数据）[HEAD_TIMING]（状态）                │    │
+│  │   - 各 head forward 耗时（目标工程自动探测，不预列）                  │    │
+│  │   - 各 head 子模块耗时（同上，按属性命名规则探测）                    │    │
+│  └───────────────────────────────────────────────────────────────────────┘    │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **分级说明**:
@@ -378,36 +374,33 @@ inject_debug_hooks.inject_all(level="L2")
 | 层级 | 注入点 | 日志标签 | 注入方式 | 代码模板 |
 |------|--------|----------|----------|----------|
 | Dataset | `Dataset.__getitem__()` / `getitem()` | `[WORKER SLOW]` `[WORKER TASK DETAIL]` `[WORKER DATA INFO]` | monkey-patch Dataset 方法（自动探测子类） | `templates/dataset_debug.py` |
-| Compose | `Compose.__call__()` | `[IO DETAIL]` `[LD_TRANSFORMS]` | monkey-patch Compose.__call__ | 同上 |
+| Compose | `Compose.__call__()` | `[IO DETAIL]` `[TASK_TRANSFORMS]` | monkey-patch Compose.__call__ | 同上 |
 
 #### L3 Head 层 — 模型 head 计时（register_forward_hook，完全非侵入）
 
 | 层级 | 注入点 | 日志标签 | 注入方式 | 代码模板 |
 |------|--------|----------|----------|----------|
-| Head 计时 | 各 head 模块 `forward()` | `[HEAD HOOK]` `[HEAD TIMING]` | register_forward_hook + register_forward_pre_hook | `templates/head_timing_debug.py` |
+| Head 计时 | 各 head 模块 `forward()` | `[HEAD HOOK]`（数据）`[HEAD_TIMING]`（状态） | register_forward_hook + register_forward_pre_hook | `templates/head_timing_debug.py` |
 
 **L3 Head 层详细说明**:
 
 ```
-模型 forward 调用链:
+模型 forward 调用链（示意；head/子模块名以目标工程为准，不预列具体清单）:
   train_step
   ├─ data_preprocessor
   ├─ self(**data)  ← forward
   │  ├─ backbone (shared)
-  │  ├─ det_head
-  │  │  ├─ map_head
-  │  │  ├─ lane_head
-  │  │  ├─ traj_head
-  │  │  └─ boundary_head
-  │  └─ plan_model
-  │     ├─ plan_pre_selector_head
-  │     ├─ plan_traj_head
-  │     └─ plan_traj_rl_head
+  │  ├─ <head_a> → <head_a 的子模块若干>
+  │  └─ <head_b> → ...
   ├─ parse_losses
   └─ update_params (backward)
 
+> 应用 Skill 时先扫描目标工程模型结构确定实际 head 清单：
+> `grep -nE "self\.[a-z_]*(head|model)[a-z_0-9]*\s*=" <模型主文件>`，
+> 或运行时枚举：`[n for n, _ in model.named_children()]`
+
 L3 能定界:
-  ✅ 各 head forward 耗时 → [HEAD HOOK] det_head=1.2s plan_model=0.5s
+  ✅ 各 head forward 耗时 → [HEAD HOOK] <head_a>=1.4s <head_b>=0.5s
   ✅ 各 head 子模块耗时 → [HEAD HOOK] map=0.4s lane=0.3s ...
   ✅ 定位训练计算慢 → 哪个 head 最慢
 ```
@@ -431,9 +424,8 @@ timings, hooks = inject_head_hooks(model)
 # 方式 3: 指定 head 配置
 from head_timing_debug import patch_head_timing
 head_configs = {
-    'det_head': 'det_head',
-    'plan_model': 'plan_model',
-}
+    '<head 名>': '<模型属性路径>',   # 按目标工程实际属性填写，如 'cls_head': 'cls_head'
+}   # 省略则按命名规则（属性名含 head/model 等）自动探测
 timings, hooks = patch_head_timing(model, head_configs)
 ```
 
@@ -468,17 +460,17 @@ L1 能定界（完整诊断链路）:
   │   → 需 L2 [WORKER TASK DETAIL]│    │ ❌ Forward 内具体 loss head 分解   │
   │ ❌ 哪个 transform 慢           │    │   → 需 L2 [FORWARD_TASK]          │
   │   → 需 L2 [IO DETAIL]         │    │ ❌ Pipeline 级耗时分解             │
-  └───────────────────────────────┘    │   → 需 L2 [LD_TRANSFORMS]         │
+  └───────────────────────────────┘    │   → 需 L2 [TASK_TRANSFORMS]       │
                                        └───────────────────────────────────┘
 
 L2 在 L1 基础上额外定界（业务代码层）:
   ✅ Pipeline 级分解 → [WORKER TASK DETAIL] 各 pipeline 耗时
   ✅ Transform 级分解 → [IO DETAIL] 每个 transform 耗时
-  ✅ Pipeline 汇总 → [LD_TRANSFORMS] 各 pipeline 总耗时
+  ✅ Pipeline 汇总 → [TASK_TRANSFORMS] 各 pipeline 总耗时
   ✅ 数据复杂度 → [WORKER DATA INFO] 样本特征描述
 
 L3 在 L1+L2 基础上额外定界（Head 计时层）:
-  ✅ 各 head forward 耗时 → [HEAD TIMING] det_head=1.2s plan_model=0.5s
+  ✅ 各 head forward 耗时 → [HEAD HOOK] <head_a>=1.4s <head_b>=0.5s
   ✅ 各 head 子模块耗时 → [HEAD HOOK] map=0.4s lane=0.3s ...
   ✅ 定位训练计算慢 → 哪个 head 最慢
 ```
@@ -525,7 +517,7 @@ if _rank == 0 and _do_log:
 | `templates/train_step_debug.py` | train_step monkey-patch：`[TRAIN_STEP_PROFILE]` `[MOD_DIAG]` forward/backward 分解 | L1 | MMDistributedDataParallel | monkey-patch |
 | `templates/fetch_worker_debug.py` | Fetcher + Worker 计时：`[FETCH *]` `[WORKER DIAG]` | L1 | _MapDatasetFetcher + _worker_loop | monkey-patch |
 | `templates/dataset_debug.py` | Dataset getitem 计时 + Compose 计时：`[WORKER SLOW]` `[IO DETAIL]` | L2 | Dataset.getitem + Compose.__call__ | monkey-patch |
-| `templates/head_timing_debug.py` | Head 计时：`[HEAD HOOK]` `[HEAD TIMING]` | L3 | 模型各 head 模块 | register_forward_hook |
+| `templates/head_timing_debug.py` | Head 计时：`[HEAD HOOK]`（数据）`[HEAD_TIMING]`（状态） | L3 | 模型各 head 模块 | register_forward_hook |
 | `templates/analysis_report_template.py` | 分析报告模板（含 Excel 路径和 Step 数据对比字段） | — | 输出阶段 | — |
 
 **关联 Skill**:
@@ -754,7 +746,6 @@ if _rank == 0 and _do_log:
   方式 2: 显式回滚
     from inject_debug_hooks import rollback
     rollback()
-```
 
 ═══════════════════════════════════════════════════════════
  通用收尾
@@ -773,7 +764,7 @@ if _rank == 0 and _do_log:
 4. **统一入口**: 通过 `inject_debug_hooks.py` 统一注入，按 `DEBUG_LOG_LEVEL` 分级控制
 5. **幂等注入**: 每个 patch 只执行一次，重复调用安全
 6. **import 内嵌**: 所有 `import time/dist/os` 放在函数内部，避免污染模块级 import
-7. **rank 0 打印**: 除非特别需要（如 Worker 侧日志），只在 rank 0 打印
+7. **rank 0 打印**: 除非特别需要（如 Worker 侧日志，以及 [STEP]/[CROSS-RANK SPIKE] 这类必须多 rank 输出才能对比的日志），只在 rank 0 打印
 8. **采样步控制**: 非采样步不插入 sync，保持原有 sync 次数不变
 9. **异常安全**: 所有诊断代码用 try-except 包裹，不影响训练正常进行
 10. **环境自适应**: 自动检测 NPU/CUDA，选择对应同步函数
@@ -818,7 +809,7 @@ tail -f /path/to/workdir/train.log
 grep "\[STEP\]" /path/to/workdir/train.log | tail -20
 
 # 步骤 6: 达到指定步数后终止训练（⚠️ 必须使用健壮清理方式）
-# 详见 §3.3「健壮进程清理流程」
+# 详见 §3.4「健壮进程清理流程」
 
 # 步骤 7: 取回日志到本地
 scp user@host:/path/to/workdir/train.log ./local_path/
@@ -1003,7 +994,7 @@ done
 | 端口释放 | 不检查，直接启动下一次 | `ss -tlnp \| grep :29501` 检查端口，等待释放 |
 | 超时保护 | 无 | 最多等待 30 秒，超时则强制清理占用端口的进程 |
 
-### 3.4 日志取回清单
+### 3.5 日志取回清单
 
 训练终止后，需取回以下文件：
 
@@ -1058,14 +1049,18 @@ done
            \[WORKER SLOW\]|\[WORKER TASK DETAIL\]|\[WORKER DATA INFO\]|\
            \[WORKER DIAG\]|\[WORKER SUMMARY\]|\
            \[FETCH BATCH\]|\[FETCH SAMPLE SLOW\]|\[FETCH COLLATE SLOW\]|\
-           \[LD_TRANSFORMS\]|\[PARSE_LABEL\]|\[PARSE_INFO\]|\
+           \[TASK_TRANSFORMS\]|\[PARSE_LABEL\]|\[PARSE_INFO\]|\
            \[IO DETAIL\]|\[SBN SLOW\]|\
            \[EPOCH QUEUE SUMMARY\]|\[MOD_DIAG\]|\
            \[FORWARD_TASK\]|\[FORWARD_CROSS_ATTN\]|\[FORWARD_HOOK\]|\
            \[BACKWARD_SPLIT\]|\[BACKWARD_BARRIER\]|\[GRAD_NORM\]|\
            \[SOAP_PROFILE\]|\
-           \[CENTERLINE_PROF\]|\[FIX_INTERSECTION_PROF\]" \
+           \[SUBTASK_PROF\]|\[POSTPROC_PROF\]|\[HEAD HOOK\]" \
            train.log > debug_logs_extracted.txt
+  注: [FORWARD_TASK] [FORWARD_CROSS_ATTN] [FORWARD_HOOK] [BACKWARD_SPLIT]
+      [GRAD_NORM] [BACKWARD_BARRIER] [SOAP_PROFILE] [SUBTASK_PROF]
+      [POSTPROC_PROF] [PARSE_LABEL] [PARSE_INFO] [DDP_BUCKET] [P0 STEP] 为预留标签——
+      当前随附模板不产生，目标工程已有同名埋点时自动纳入分析
 
 步骤 4.2.2: 统计基础指标
   - 总步数、平均 step 耗时
@@ -1098,7 +1093,7 @@ done
   调用方式:
     python ${SKILL_07_DIR}/scripts/parse_training_log.py <log1> <log2> \
       -o <output_dir>/step_compare_{timestamp}.xlsx \
-      -skip 10 -max <end_step - start_step>
+      -skip 10 -max <end_step>
 
   输出:
     - Excel 文件路径（附在分析报告 §一、关键结论 末尾）
@@ -1112,10 +1107,9 @@ done
   Skill 07 路径: ${SKILL_DIR}/../07-step-data-comparison-tool/
 ```
 
-### 4.2 性能定界决策树
+### 4.3 性能定界决策树
 
-> **详细决策树参见 39 号文档《训练性能瓶颈快速定界指南》**
-> **队列耗尽定界案例参见 `reference/case_studies_index.md` 第四章**
+> **队列耗尽定界案例参见 `reference/case_studies_index.md` 第三章**
 
 #### 第一层：数据侧 vs 计算侧
 
@@ -1129,7 +1123,7 @@ done
 
 #### 4.3.1 数据侧下钻路径
 
-> **⚠️ 队列耗尽 ≠ Worker 慢**：队列耗尽可能是 Worker 生产不足（案例 A），也可能是训练计算慢导致队列饱和（案例 B），还可能是 DDP 通信阻塞（案例 C）。详见 `reference/case_studies_index.md` 第四章。
+> **⚠️ 队列耗尽 ≠ Worker 慢**：队列耗尽可能是 Worker 生产不足（案例 A），也可能是训练计算慢导致队列饱和（案例 B），还可能是 DDP 通信阻塞（案例 C）。详见 `reference/case_studies_index.md` 第三章。
 
 ```
 [STEP] data_load 高
@@ -1142,7 +1136,7 @@ done
             │   → [WORKER SLOW] 看 pio vs task:
             │     ├─ task >> pio → 计算密集
             │     │   → [WORKER TASK DETAIL] breakdown → 哪个 pipeline 慢
-            │     │     → L2: [LD_TRANSFORMS] → [IO DETAIL] → 具体 transform
+            │     │     → L2: [TASK_TRANSFORMS] → [IO DETAIL] → 具体 transform
             │     ├─ pio > 3s → 磁盘 IO 问题
             │     └─ pio ≈ task → IO + 计算混合
             ├─ idle 高 → DDP barrier 反向阻塞（案例 C: DDP 反向阻塞）
@@ -1164,7 +1158,7 @@ done
       → [WORKER SLOW] 看 pio vs task:
         → task >> pio → 计算密集
           → [WORKER TASK DETAIL] breakdown → 哪个 pipeline 慢
-            → L2: [LD_TRANSFORMS] → [IO DETAIL] → 具体 transform
+            → L2: [TASK_TRANSFORMS] → [IO DETAIL] → 具体 transform
         → pio > 3s → 磁盘 IO 问题
         → pio ≈ task → IO + 计算混合
     → idx_wait 高 → 主进程发 index 慢
@@ -1228,7 +1222,7 @@ done
 
 #### 4.3.3 队列耗尽定界专题
 
-> **详见 `reference/case_studies_index.md` 第四章「队列耗尽定界案例」**
+> **详见 `reference/case_studies_index.md` 第三章「队列耗尽定界案例」**
 
 **三种队列问题场景快速对比**:
 
@@ -1256,7 +1250,7 @@ done
 2. **Worker idle 高 ≠ 数据侧问题** — 可能是 DDP barrier 反向阻塞，需结合 `[CROSS-RANK SPIKE]` 判断
 3. **队列满 ≠ 队列健康** — 队列满且 `health=OK` 说明是训练计算慢（案例 B）
 
-### 4.3 分析报告模板
+### 4.4 分析报告模板
 
 > **完整模板参见 L3 资源层: `templates/analysis_report_template.py`**
 
@@ -1320,8 +1314,8 @@ done
 
 ## 五、常见性能问题模式库
 
-> 基于历史 001-017 号文档经验总结
-> **队列耗尽定界专题参见 `reference/case_studies_index.md` 第四章**
+> 基于历史分析案例经验总结（详见 `reference/case_studies_index.md`）
+> **队列耗尽定界专题参见 `reference/case_studies_index.md` 第三章**
 
 ### 模式 1：队列耗尽 — Worker 生产不足（案例 A）
 
@@ -1331,7 +1325,7 @@ done
 - `[QUEUE_DEPTH]` EXHAUSTED=True, qsize=0
 - `[PREFETCH HEALTH]` health=STARVED
 - `[DL GET_DATA BLOCKED]` wait > 3s, qsize=0
-- `[WORKER DIAG]` fetch 高（如 2.5s）, idle 低（如 0.1s）— Worker 忙碌
+- `[WORKER DIAG]` fetch 高（如 2.2s）, idle 低（如 0.1s）— Worker 忙碌
 - `[WORKER SLOW]` task >> pio — Worker 数据处理慢
 
 **根因**: Worker 数据处理慢（具体是 task pipeline 中某个 transform 慢），生产速度跟不上消费速度，导致队列耗尽。
@@ -1343,7 +1337,7 @@ done
   → [WORKER DIAG] fetch 高, idle 低 → Worker 数据处理慢
   → [WORKER SLOW] task >> pio → 计算密集
   → [WORKER TASK DETAIL] → 哪个 pipeline 慢
-  → [LD_TRANSFORMS] → 哪个 transform 慢
+  → [TASK_TRANSFORMS] → 哪个 transform 慢
   → [IO DETAIL] → 具体 transform 耗时
 ```
 
@@ -1360,9 +1354,9 @@ done
 - `[QUEUE_DEPTH]` qsize=capacity（队列满但不是空）, EXHAUSTED=False
 - `[PREFETCH HEALTH]` health=OK（队列不饥饿）
 - `[QUEUE PUT SLOW]` blocked > 0.5s, qsize=capacity — Worker 写入被阻塞
-- `[WORKER DIAG]` idle 高（如 5.2s）, fetch 低（如 0.3s）— Worker 闲置等待
+- `[WORKER DIAG]` idle 高（如 5.9s）, fetch 低（如 0.3s）— Worker 闲置等待
 - `[TRAIN_STEP_PROFILE]` forward/backward 偏高
-- `[STEP]` train >> data_load（如 train=8.0s, data_load=0.08s）
+- `[STEP]` train >> data_load（如 train=8.8s, data_load=0.09s）
 
 **根因**: 训练计算慢（forward/backward 耗时高），主进程消费不及时，队列饱和后 Worker 被阻塞。
 
@@ -1388,7 +1382,7 @@ done
 **症状**:
 - `[QUEUE_DEPTH]` qsize=正常, EXHAUSTED=False
 - `[PREFETCH HEALTH]` health=OK
-- `[WORKER DIAG]` idle 极高（如 25s+）, fetch 正常 — Worker 大量闲置
+- `[WORKER DIAG]` idle 极高（如 30s+）, fetch 正常 — Worker 大量闲置
 - `[CROSS-RANK SPIKE]` ratio > 1.5 — 跨 rank 不均衡
 - `[BACKWARD_BARRIER]` gap > 0.5s, straggler_rank — backward 有 straggler
 - `[STEP]` train 高
@@ -1429,18 +1423,18 @@ done
 - 检查该 rank 硬件状态
 - 调整 DDP bucket_size
 
-### 模式 4：Forward 子模块慢
+### 模式 5：Forward 子模块慢
 
 **症状**:
 - `[TRAIN_STEP_PROFILE]` forward 偏高
 - `[FORWARD_HOOK]` 某子模块耗时显著（如 backbone / neck / 某 head）
-- L3: `[HEAD TIMING]` 某 head 耗时显著（如 det_head=2.5s）
+- L3: `[HEAD HOOK]` 某 head 耗时显著（如 `<head_a>`=2.2s）
 
 **根因**: 特定子模块计算量大（如 backbone 特征提取、某 head 密集预测）
 
 **定位路径**:
 - L1: `[FORWARD_HOOK]` → 各子模块 forward 耗时 top-5 → 定位最慢模块
-- L3: `[HEAD TIMING]` → 各 head forward 耗时 → 定位最慢 head
+- L3: `[HEAD HOOK]` → 各 head forward 耗时 → 定位最慢 head
 - L3: `[HEAD HOOK]` → 各 head 子模块耗时（如 map=0.4s lane=0.3s）
 
 **优化方向**:
@@ -1449,20 +1443,20 @@ done
 - 检查 NPU kernel 缓存命中
 - L3: 针对最慢 head 优化其 forward 逻辑或子模块
 
-### 模式 4a：Head 级训练耗时不均衡（L3 专属）
+### 模式 5a：Head 级训练耗时不均衡（L3 专属）
 
 **症状**:
 - `[TRAIN_STEP_PROFILE]` forward 偏高
-- `[HEAD TIMING]` 某 head 耗时显著高于其他 head（如 det_head=2.5s vs plan_model=0.3s）
-- `[HEAD HOOK]` head 内部某子模块耗时突出（如 map=1.8s vs lane=0.3s）
+- `[HEAD HOOK]` 某 head 耗时显著高于其他 head（如 `<head_a>`=2.2s vs `<head_b>`=0.3s）
+- `[HEAD HOOK]` head 内部某子模块耗时突出（如 map=1.5s vs lane=0.3s）
 
 **根因**:
-- 特定 head 计算量大（如 det_head 包含多个子 head）
+- 特定 head 计算量大（如某 head 包含多个子 head）
 - head 内部某子模块算法复杂（如 map 的 cross-attention）
-- head 输入数据复杂度高（如大量 bbox/lane 标注）
+- head 输入数据复杂度高（如大量 bbox/多边形标注）
 
 **定位路径**:
-`[HEAD TIMING]` → 定位最慢 head
+`[HEAD HOOK]` → 定位最慢 head
 → `[HEAD HOOK]` → 定位 head 内最慢子模块
 → 分析该子模块的输入数据复杂度
 → 优化算法或减少输入复杂度
@@ -1473,7 +1467,7 @@ done
 - 考虑 head 间并行计算（如多流）
 - 检查是否有冗余计算（如重复特征提取）
 
-### 模式 4b：Backward DDP 通信慢（多机场景）
+### 模式 5b：Backward DDP 通信慢（多机场景）
 
 **症状**:
 - `[TRAIN_STEP_PROFILE]` backward 偏高
@@ -1496,7 +1490,7 @@ done
 - 优化 sampler 数据均衡
 - 检查 straggler rank 硬件状态
 
-### 模式 4c：梯度异常 / clip_grad 触发
+### 模式 5c：梯度异常 / clip_grad 触发
 
 **症状**:
 - `[TRAIN_STEP_PROFILE]` backward 周期性偏高
@@ -1518,7 +1512,7 @@ done
 - 增大 clip_grad threshold（如确认安全）
 - 使用 AMP 混合精度稳定训练
 
-### 模式 5：磁盘 IO 瓶颈
+### 模式 6：磁盘 IO 瓶颈
 
 **症状**:
 - `[WORKER SLOW]` pio > 3s
@@ -1531,7 +1525,7 @@ done
 - 预加载数据到内存
 - 增加本地缓存层
 
-### 模式 6：优化器周期性慢步
+### 模式 7：优化器周期性慢步
 
 **症状**:
 - 每 N 步出现一次慢步
@@ -1544,10 +1538,10 @@ done
 - 使用更高效的特征分解算法
 - 考虑切换到 AdamW
 
-### 模式 7：Worker Idle — DDP Barrier 反向阻塞
+### 模式 8：Worker Idle — DDP Barrier 反向阻塞
 
 **症状**:
-- `[WORKER DIAG]` idle 高（avg 25s+，max 150s+）
+- `[WORKER DIAG]` idle 高（avg 30s+，max 180s+）
 - `[WORKER DIAG]` fetch 正常，put ≈ 0
 - `[PREFETCH HEALTH]` health=OK（队列未满）
 - `[STEP]` data_load 偶尔偏高
@@ -1572,9 +1566,9 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 
 ---
 
-## 七、注意事项与最佳实践
+## 六、注意事项与最佳实践
 
-### 7.1 性能影响控制
+### 6.1 性能影响控制
 
 | 措施 | 说明 |
 |------|------|
@@ -1584,7 +1578,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 | 条件 sync | 仅在采样步插入 synchronize |
 | try-except 保护 | 诊断代码异常不影响训练 |
 
-### 7.2 NPU 特殊注意事项
+### 6.2 NPU 特殊注意事项
 
 | 注意项 | 说明 |
 |--------|------|
@@ -1596,7 +1590,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 | forward_hook | NPU 异步流水线可能不兼容，需谨慎使用 |
 | **框架文件覆盖** | NPU plugin 可能 cp 覆盖 worker.py/fetch.py 等。monkey-patch 必须在 cp 之后执行。调用 `check_npu_override()` 检测 |
 
-### 7.3 日志量控制
+### 6.3 日志量控制
 
 | 日志标签 | 默认触发频率 | 控制参数 |
 |----------|-------------|----------|
@@ -1606,11 +1600,11 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 | `[WORKER SLOW]` | total > 3s | `WORKER_SLOW_THRESHOLD` |
 | `[WORKER TASK DETAIL]` | task > 4s | `TASK_DETAIL_THRESHOLD` |
 | `[IO DETAIL]` | transform > 1s，最多 30 次 | `_slow_log_count < 30` |
-| `[PARSE_LABEL]` | total > 0.5s，最多 100 次 | `PARSE_LABEL_THRESHOLD` |
+| `[PARSE_LABEL]`（预留） | total > 0.5s，最多 100 次 | `PARSE_LABEL_THRESHOLD` |
 
 ---
 
-## 八、输入模板（标准提问模板）
+## 七、输入模板（标准提问模板）
 
 ### 模板 A：全流程（Phase 1-4）
 
@@ -1643,8 +1637,8 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 - Fetcher: npu_plugin/core_binding/fetch.py
 
 ## 特殊要求
-- [如有]: 重点关注 ld_data_pipeline 的性能
-- [如有]: 之前分析发现 filter_process 是瓶颈，请验证
+- [如有]: 重点关注 lane_data_pipeline 的性能
+- [如有]: 之前分析发现 label_filter 是瓶颈，请验证
 ```
 
 ### 模板 B：仅日志分析（Phase 4）
@@ -1662,7 +1656,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 - 训练步数: 200
 
 ## 已知信息
-- 平均 step 耗时约 13s
+- 平均 step 耗时约 11s
 - 偶尔出现周期性冲高
 
 ## 分析要求
@@ -1697,7 +1691,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 
 ---
 
-## 九、Skill 核心参数清单
+## 八、Skill 核心参数清单
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -1727,7 +1721,7 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 
 ---
 
-## 十、L3 资源层索引
+## 九、L3 资源层索引
 
 > 以下资源仅在需要时加载，避免占用上下文窗口。
 
@@ -1744,11 +1738,3 @@ Worker 完成数据处理后等待主进程消费，但主进程被 DDP allreduc
 | 案例集索引 | `reference/case_studies_index.md` | ✅ 已有 | Phase 4 匹配历史案例时 |
 | **Skill 07** | `skill/07-step-data-comparison-tool/` | ✅ 已有 | Phase 4 生成 Step 对比 Excel 时 |
 | **Skill 01** | `skill/01-cpu-core-binding/` | ✅ 已有 | 绑核优化场景 |
-
-### 历史文档参考
-
-| 文档 | 路径 | 内容 |
-|------|------|------|
-| 38 号文档 | `workdir/38_训练日志关键标签字段说明手册.md` | 所有 DEBUG 日志标签的完整说明 |
-| 39 号文档 | `workdir/39_训练性能瓶颈快速定界指南.md` | 性能定界决策树 & 快速诊断 |
-| 001-017 号文档 | `workdir/001_*.md` ~ `workdir/017_*.md` | 历史分析案例 |

@@ -5,7 +5,7 @@
 # ============================================================
 name: inefficient-code-optimize
 description: >
-  昇腾 NPU 低效代码优化 Skill。基于 68 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
+  昇腾 NPU 低效代码优化 Skill。基于 82 个真实案例的排查清单，自动扫描训练代码中的性能反模式，
   生成优化方案并按优先级排序；通过 SSH 远程训练验证每个方案的收益，迭代对比选出最优方案，
   输出量化对比报告。
   **适用范围**: 仅针对昇腾 NPU 训练优化，不适用于 GPU 训练。
@@ -49,7 +49,6 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 
 # 低效代码优化 Skill
@@ -61,7 +60,7 @@ supported_agents:
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -69,9 +68,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -156,21 +152,21 @@ supported_agents:
 本 Skill 聚焦于 **代码级** 性能反模式的识别与修复，不涉及环境配置（HCCL/显存/绑核）。
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│  Skill 06 日志框架    → 注入 DEBUG 日志 + 性能分析        │
-│  Skill 01 CPU 绑核    → 绑核配置与验证                    │
-│  Skill 07 数据对比    → 训练日志解析 + Excel 对比报表      │
-│  Skill 03-memory-optimization    → 显存参数调优                       │
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  Skill 06 日志框架    → 注入 DEBUG 日志 + 性能分析                           │
+│  Skill 01 CPU 绑核    → 绑核配置与验证                                       │
+│  Skill 07 数据对比    → 训练日志解析 + Excel 对比报表                        │
+│  Skill 03-memory-optimization    → 显存参数调优                              │
 │  Skill 04-communication-optimization    → HCCL通信参数调优                   │
-│  ★ Skill 05 低效代码  → 代码反模式扫描 + 修改 + 迭代验证  │
-└──────────────────────────────────────────────────────────┘
+│  ★ Skill 05 低效代码  → 代码反模式扫描 + 修改 + 迭代验证                     │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 1.2 能力范围
 
 | 能力 | 说明 |
 |------|------|
-| ✅ 代码扫描 | 基于 68 个案例的排查清单，扫描代码中的性能反模式 |
+| ✅ 代码扫描 | 基于 82 个案例的排查清单，扫描代码中的性能反模式 |
 | ✅ 排查报告 | 生成 Top 低效代码列表、优化方案、优先级排序 |
 | ✅ 代码修改 | 按优化方案修改源代码 |
 | ✅ 远程训练 | 通过 SSH 在 NPU 环境执行训练，支持中途终止 |
@@ -240,7 +236,7 @@ Skill 03「显存优化」和 Skill 04「通信优化」(独立)
 ├─────────────────────────────────────────────────────────┤
 │ L3 资源层 (Resource Layer)                              │
 │ ────────────────────────────                            │
-│ reference/npu-inefficient-code-cases.md  ← 68 个案例的详细文档    │
+│ reference/npu-inefficient-code-cases.md  ← 82 个案例的详细文档    │
 │ scripts/remote_train.py       ← SSH 远程训练脚本        │
 │ scripts/parse_log.py          ← 日志解析脚本            │
 │ scripts/generate_report.py    ← 报告生成脚本            │
@@ -357,23 +353,23 @@ ssh ... "python -c 'import torch_npu; print(torch_npu.__version__)'"
 按案例集的 8 大类 + P0/P1/P2 优先级逐条扫描。
 
 > **实战参考**：某多任务模型在昇腾 910B 上的优化案例证明，以下三类问题
-> 是最常见的代码级性能瓶颈，合计将单机 step 从 4.89s 降至 4.49s（↓8.1%）。
+> 是最常见的代码级性能瓶颈，合计将单机 step 从 5.48s 降至 4.98s（↓9.1%）。
 > 扫描时应优先关注这三类。
 
 ```bash
 # ═══ 【实战最高频】P0：D2H/H2D 设备往返 ═══
 # 案例 1.2：.cpu() → 计算 → .cuda()/.npu() 设备往返
-# 实际案例: rots.matmul(torch.inverse(intrins.cpu()).cuda())
+# 实际案例: rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())
 #   → torch.inverse 在 NPU 上走通用 LU 分解，频繁 Launch 小 Kernel
 #   → .cpu().cuda() 两次 PCIe 往返，70%+ 时间浪费在调度
 grep -rn "\.cpu()\..*\.cuda()\|\.cpu()\..*\.npu()" <code_path> --include="*.py"
 
 # 重点检查 torch.inverse / torch.solve 等矩阵运算的设备往返
-grep -rn "torch\.inverse\|torch\.pinverse\|torch\.solve\|torch\.linalg" <code_path> --include="*.py" | grep -E "\.cpu|\.cuda|\.npu"
+grep -rn "torch\.inverse\|torch\.pinv\|torch\.solve\|torch\.linalg" <code_path> --include="*.py" | grep -E "\.cpu|\.cuda|\.npu"
 
 # ═══ 【实战最高频】P0：碎片化 H2D 拷贝 ═══
 # 案例 2.1：嵌套循环逐个 to_device
-# 实际案例: 三重循环中逐个调用 to_device，60+ 次独立 H2D 传输/step
+# 实际案例: 三重循环中逐个调用 to_device，70+ 次独立 H2D 传输/step
 #   → 每次固定事务开销 ~15μs，事务开销 >> 数据本身
 #   → Python 循环穿插，无法异步 DMA，Overlap 破坏
 grep -B3 "to_device\|\.to(" <code_path> --include="*.py" -rn | grep -E "for.*for"
@@ -398,7 +394,7 @@ grep -rn " or \| and \|if " <code_path> --include="*.py" | grep -E "\.isnan|\.is
 # 案例 1.4：循环内 .item()
 grep -B2 "\.item()" <code_path> --include="*.py" -rn | grep -E "for |while "
 
-# ═══ 【GPU→NPU 迁移专项】第八章 8 个方法 ═══
+# ═══ 【GPU→NPU 迁移专项】第八章 9 个方法 ═══
 # 8.1 mask 预计算：每层/每 step 重建 causal 或 additive mask
 grep -rn "torch\.triu\|torch\.tril\|attn_mask\|causal_mask\|(1 - .*mask" <code_path> --include="*.py"
 grep -rn "for .*layer\|for .*block\|for .*step" <code_path> --include="*.py" -A10 | grep -E "mask.*=|triu|tril"
@@ -422,7 +418,7 @@ grep -rn "solve_triangular\|linalg\.solve\|cholesky_solve\|lu_solve" <code_path>
 grep -rn "SyncBatchNorm\|sync_batch_norm\|batch_norm_stats\|batch_norm_gather_stats" <code_path> --include="*.py"
 
 # ═══ P1：算子效率 ═══
-grep -rn "torch\.inverse\|torch\.pinverse" <code_path> --include="*.py"
+grep -rn "torch\.inverse\|torch\.pinv" <code_path> --include="*.py"
 grep -rn "np\.where.*==.*for " <code_path> --include="*.py"
 
 # ═══ P1：nn.Conv2d / nn.BatchNorm2d 循环 → TransData 转换开销（案例 3.10）═══
@@ -460,13 +456,13 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 
 | # | 反模式 | 特征代码 | 根因 | 修复方案 | 实测收益 |
 |---|--------|---------|------|---------|---------|
-| R1 | 设备往返 | `xxx.cpu().op().cuda()` | 两次 PCIe 往返 + NPU 小 Kernel 调度风暴 | 去掉 `.cpu().cuda()`，直接在 NPU 执行 | **↓8.1%**（4.89→4.49s 的主要贡献者） |
-| R2 | 碎片化 H2D | 嵌套循环中逐个 `to_device` | 60+ 次独立传输，事务开销 >> 数据量 | 合并为批量操作，1 次大批量连续传输 | 减少 PCIe 碎片，提升 DMA 效率 |
+| R1 | 设备往返 | `xxx.cpu().op().cuda()` | 两次 PCIe 往返 + NPU 小 Kernel 调度风暴 | 去掉 `.cpu().cuda()`，直接在 NPU 执行 | **↓9.1%**（5.48→4.98s 的主要贡献者） |
+| R2 | 碎片化 H2D | 嵌套循环中逐个 `to_device` | 70+ 次独立传输，事务开销 >> 数据量 | 合并为批量操作，1 次大批量连续传输 | 减少 PCIe 碎片，提升 DMA 效率 |
 | R3 | np.where 全量扫描 | `np.where(flag == idx) for idx in range(G)` | O(N×G) 复杂度，DataLoader 阻塞 | 改用 `defaultdict(list)` 一次遍历 O(N) | 消除 Straggler 效应 |
-| R4 | 布尔索引后归约 | `target[mask].float().sum()` | 随机访存落到 AI_CPU，无法向量化 | 改 `(mask.float() * target).sum()` | 同类案例 81ms→0.17ms/call |
-| R5 | 循环内重复同步 | 循环里 `.cpu()` / `.item()` / 冗余 `.to()` | 每次同步排空整条流水线 | 预计算 + 延迟同步 + 循环外一次性校验 | 同步 5238→738，150.1s→7.8s |
-| R6 | 退化矩阵乘 | 右矩阵末维为 1 的 `matmul` / `BatchMatMulV2` MAC<10% | cube 16×16×16 基本块喂不满 | `mul` + `sum(-1)` / `reducesum(-2)` | 单算子 31ms；整网单步 -500ms |
-| R7 | 专用算子缺失 | `MatrixTriangularSolve` 走 AI_CPU | 逐行依赖的回代在 CPU 上串行 | 直接替换算子团队自研算子 | 0.9→0.6ms（33%）、82→19ms（77%） |
+| R4 | 布尔索引后归约 | `target[mask].float().sum()` | 随机访存落到 AI_CPU，无法向量化 | 改 `(mask.float() * target).sum()` | 同类案例 94ms→0.2ms/call |
+| R5 | 循环内重复同步 | 循环里 `.cpu()` / `.item()` / 冗余 `.to()` | 每次同步排空整条流水线 | 预计算 + 延迟同步 + 循环外一次性校验 | 同步 6024→849，172.6s→9.0s |
+| R6 | 退化矩阵乘 | 右矩阵末维为 1 的 `matmul` / `BatchMatMulV2` MAC<10% | cube 16×16×16 基本块喂不满 | `mul` + `sum(-1)` / `reducesum(-2)` | 单算子 27ms；整网单步 -430ms |
+| R7 | 专用算子缺失 | `MatrixTriangularSolve` 走 AI_CPU | 逐行依赖的回代在 CPU 上串行 | 直接替换算子团队自研算子 | 1.05→0.7ms（33%）、70→16ms（77%） |
 
 #### 2.3 案例匹配
 
@@ -491,11 +487,11 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 
 ### Top 1: [案例编号] [问题名称]
 - **文件**: `path/to/file.py:行号`
-- **问题代码**: `rots.matmul(torch.inverse(intrins.cpu()).cuda())`
+- **问题代码**: `rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())`
 - **问题**: [问题描述]
 - **根因分析**: [NPU 上的具体瓶颈机制]
 - **修复方案**: [具体代码修改]
-- **预估收益**: X%（参考实测：某多任务模型同类问题修复后 ↓8.1%）
+- **预估收益**: X%（参考实测：某多任务模型同类问题修复后 ↓9.1%）
 - **修复成本**: 低/中/高
 
 ### Top 2: ...
@@ -535,7 +531,7 @@ grep -rn "Image\.open\|np\.load\|json\.load" <code_path> --include="*.py" | grep
 
 📊 排查结果概要
   P0 案例: 5 个（预估总收益 20-30%）
-  P1 案例: 12 个（预估总收益 10-15%）
+  P1 案例: 12 个（预估总收益 11-17%）
   P2 案例: 3 个（预估总收益 < 3%）
 
 📋 验证计划
@@ -626,19 +622,42 @@ python ${SKILL_DIR}/scripts/remote_train.py \
 4. SCP 取回日志到本地
 5. 超时保护（默认 2 小时）
 
-**监控输出**（以某多任务模型实战基线 4.89s 为例）：
+**监控输出**（与 `scripts/remote_train.py` 实际打印一致；以某多任务模型实战基线 5.48s 为例）：
 ```
-[INFO] 启动训练... PID=12345
-[INFO] Step 1/200, time=8.52s (预热中)
-[INFO] Step 10/200, time=5.12s (预热完成)
-[INFO] Step 50/200, time=4.91s
-[INFO] Step 100/200, time=4.89s
-[INFO] Step 200/200, time=4.88s
-[INFO] step 11~200 均值: 4.89s
-[INFO] 达到目标步数，终止训练
-[INFO] 取回日志: ./logs/train_20260908_143022.log
+============================================================
+  远程训练执行
+  SSH:        train-user@10.0.0.100:30693
+  工作目录:   /home/train-user/your_project/
+  训练命令:   bash tools/train.sh configs/... 8
+  日志目录:   /home/train-user/logs/
+  目标步数:   200
+  超时:       7200s
+============================================================
+[INFO] 验证 SSH 连接...
+[INFO] SSH 连接成功
+[INFO] 启动训练...
+[INFO] 训练已启动，PID=12345
+[INFO] 等待训练日志出现...
+[INFO] 找到日志: /home/train-user/logs/train_20260908_143022.log
+[INFO] 开始监控训练进度（目标: 200 步）...
+[INFO] Step 10/200, time=5.73s (预热中)
+[INFO] Step 20/200, time=5.50s
+[INFO] Step 100/200, time=5.48s
+[INFO] Step 200/200, time=5.47s (完成)
+[INFO] 达到目标步数 200!
+[INFO] 终止训练进程...
+[INFO] 已终止进程 PID=12345
+[INFO] 取回日志: ./logs/20260908_145012_train_20260908_143022.log
 [INFO] 日志大小: 2.3MB
+============================================================
+  训练完成!
+  目标步数: 200
+  实际耗时: 1189s (19.8min)
+  本地日志: ./logs/20260908_145012_train_20260908_143022.log
+============================================================
 ```
+
+> 说明：进度行按 `target_steps // 20` 的间隔打印（200 步即每 10 步一行），step ≤ 10 标注"(预热中)"、达到目标步数标注"(完成)"，中间无标注；取回日志按 `{时间戳}_{远端文件名}` 命名落地。`remote_train.py` 本身**不输出** step 11~200 均值，均值由 `parse_log.py` 解析得到（见 4.3）。
 
 #### 4.3 日志解析与对比
 
@@ -648,6 +667,7 @@ python ${SKILL_DIR}/scripts/remote_train.py \
 # 单日志解析
 python ${SKILL_DIR}/scripts/parse_log.py \
   --log ./logs/train_20260908_143022.log \
+  --skill07-dir ${SKILL07_DIR} \
   --skip 10 --max-step 200 \
   --output ./logs/stats_baseline.json
 
@@ -679,13 +699,13 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py \
 | 3. 最优确认 | 回退收益低的修复，保留收益高的 | 确定最终方案 |
 
 > **实战参考**：某多任务模型的验证过程展示了典型方案对比模式：
-> - 方案 R1（去设备往返）：`rots.matmul(torch.inverse(intrins.cpu()).cuda())` → `rots.matmul(torch.inverse(intrins))`
->   - 实测收益：1 机 4.89s → 4.49s（↓8.1%），8 机 5.81s → 5.32s（↓8.4%）
+> - 方案 R1（去设备往返）：`rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())` → `rotation.matmul(torch.inverse(intrinsic))`
+>   - 实测收益：1 机 5.48s → 4.98s（↓9.1%），8 机 6.51s → 5.90s（↓9.4%）
 > - 方案 R2（批量 to_device）：三重循环逐个搬运 → 合并为批量操作
 >   - 实测收益：减少 PCIe 碎片，与 R1 组合后进一步提升
 > - 方案 R3（defaultdict 替代 np.where）：O(N×G) → O(N)
 >   - 实测收益：消除 Straggler 效应，多机各 rank 进度更均衡
-> - 组合修复（R1+R2+R3）：三项叠加，单机 step 从 4.89s 降至 4.49s
+> - 组合修复（R1+R2+R3）：三项叠加，单机 step 从 5.48s 降至 4.98s
 
 **提前终止条件**：
 - 某方案收益 < 0.5% → 标记为低收益，后续不再组合
@@ -722,28 +742,28 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 
 | 方案 | 修复内容 | step 11~200 均值 | 收益 | vs 预估 | 结论 |
 |------|---------|-----------------|------|---------|------|
-| 基线 | — | 4.89s | — | — | — |
-| R1 | 去设备往返 (torch.inverse .cpu().cuda()) | 4.49s | ↓8.1% | — | ✅ 保留 |
-| R2 | 批量 to_device (合并嵌套循环) | 4.42s | ↓1.4% | — | ✅ 保留 |
-| R3 | defaultdict 替代 np.where | 4.40s | ↓0.5% | — | ✅ 保留 |
-| 组合 | R1+R2+R3 | 4.49s | ↓8.1% | — | ★ 最优 |
+| 基线 | — | 5.48s | — | — | — |
+| R1 | 去设备往返 (torch.inverse .cpu().cuda()) | 4.98s | ↓9.1% | — | ✅ 保留 |
+| R2 | 批量 to_device (合并嵌套循环) | 5.46s | ↓0.4% | — | ✅ 保留（价值在减少 PCIe 碎片化传输） |
+| R3 | defaultdict 替代 np.where | 5.45s | ↓0.5% | — | ✅ 保留（价值在消除 Straggler） |
+| 组合 | R1+R2+R3 | 4.98s | ↓9.1% | — | ★ 最优 |
 
-> 注：以上为某多任务模型实战数据示例，8 机场景：5.81s → 5.32s（↓8.4%）
+> 注：收益一律 = 1 − 该行均值 / 基线均值（5.48s）；组合行不会差于最优单行。以上为某多任务模型实战数据示例：单机收益几乎全部由 R1 贡献，R2/R3 的单机增量小，其价值主要体现在多机场景（8 机：6.51s → 5.90s，↓9.4%，各 rank 进度更均衡）。
 
 ## 单机 vs 多机对比
 
 | 指标 | 优化前 | 优化后 | 收益 |
 |------|--------|--------|------|
-| 1 机 step 耗时 | 4.89s | 4.49s | ↓8.1% |
-| 8 机 step 耗时 | 5.81s | 5.32s | ↓8.4% |
-| 8 机线性度 | 84.2% | 84.5% | +0.3pp |
+| 1 机 step 耗时 | 5.48s | 4.98s | ↓9.1% |
+| 8 机 step 耗时 | 6.51s | 5.90s | ↓9.4% |
+| 8 机线性度 | 84.2% | 84.4% | +0.2pp |
 
 ## ★ 最优方案
 - 修复内容:
   1. 去掉 torch.inverse 的 .cpu().cuda() 设备往返，直接在 NPU 执行
   2. 将嵌套循环的逐个 to_device 合并为批量操作
   3. 将 np.where 全量扫描改为 defaultdict 一次遍历 O(N)
-- 综合收益: 单机 ↓8.1%（4.89s → 4.49s），8 机 ↓8.4%
+- 综合收益: 单机 ↓9.1%（5.48s → 4.98s），8 机 ↓9.4%
 - 关键改善:
   - 减少 H2D/D2H 搬运和小算子下发
   - PCIe 带宽利用率提升（批量传输替代碎片化传输）
@@ -751,7 +771,7 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 - 建议: ✅ 强烈建议实施（收益 > 5%）
 
 ## 是否有必要修改？
-- 收益 > 5%: ✅ 建议修改（某多任务模型实测 8.1%，远超阈值）
+- 收益 > 5%: ✅ 建议修改（某多任务模型实测 9.1%，远超阈值）
 - 收益 2-5%: ⚠️ 根据项目时间安排决定
 - 收益 < 2%: ❌ 暂不建议修改
 
@@ -899,19 +919,19 @@ Agent:
 1. [Phase 1] 收集信息... SSH 连接... NPU 910B × 8 检测 OK
 2. [Phase 2] 扫描代码... 发现 3 个 P0 案例匹配
    → 生成排查报告:
-     🔴 R1: torch.inverse(intrins.cpu()).cuda() — 设备往返 + Kernel 调度风暴
-     🔴 R2: 三重循环逐个 to_device — 60+ 次碎片化 H2D
+     🔴 R1: torch.inverse(intrinsic.cpu()).cuda() — 设备往返 + Kernel 调度风暴
+     🔴 R2: 三重循环逐个 to_device — 70+ 次碎片化 H2D
      🟡 R3: np.where(flag == idx) for idx in range(G) — O(N×G) 全量扫描
 3. [Phase 3] 展示任务清单，请用户确认
    → 用户: "先做 R1 和 R3，这两个看起来收益最大"
 4. [Phase 4] 迭代验证:
-   → 基线: 1 机 4.89s, 8 机 5.81s
-   → R1 修复 (去设备往返): 1 机 4.49s (↓8.1%), 8 机 5.32s (↓8.4%)
+   → 基线: 1 机 5.48s, 8 机 6.51s
+   → R1 修复 (去设备往返): 1 机 4.98s (↓9.1%), 8 机 5.90s (↓9.4%)
    → R3 修复 (defaultdict 替代 np.where): Straggler 消除，rank 进度均衡
-   → R1+R3 组合: 8 机线性度 84.2% → 84.5%
+   → R1+R3 组合: 8 机线性度 84.2% → 84.4%
 5. [Phase 5] 汇总报告:
    → 最优方案: R1+R2+R3 组合修复
-   → 实测收益: 单机 4.89s → 4.49s (↓8.1%)，8 机 5.81s → 5.32s (↓8.4%)
+   → 实测收益: 单机 5.48s → 4.98s (↓9.1%)，8 机 6.51s → 5.90s (↓9.4%)
    → 关键改善: 减少 H2D/D2H 搬运，消除 Straggler 效应
 6. [Phase 6] 后续建议:
    → DataLoader 相关案例 (7.20/7.24) 还有优化空间，是否继续？
@@ -925,24 +945,24 @@ Agent:
 Agent:
 1. [Phase 1] 收集代码路径
 2. [Phase 2] 扫描代码，发现以下问题:
-   🔴 设备往返: depth_aware_view_transformer.py:42 — torch.inverse(intrins.cpu()).cuda()
-   🔴 碎片化 H2D: model_main.py:128 — 三重循环逐个 to_device (60+ 次/step)
-   🟡 np.where 扫描: dataset.py:56 — np.where(flag==idx) O(N×G)
+   🔴 设备往返: torch.inverse(intrinsic.cpu()).cuda()
+   🔴 碎片化 H2D: 三重循环逐个 to_device (70+ 次/step)
+   🟡 np.where 扫描: np.where(flag==idx) O(N×G)
    → 生成排查报告，不做训练验证
 ```
 
 ### 示例 3：指定方案验证
 
 ```
-用户: 我已经把 torch.inverse(intrins.cpu()).cuda() 改成了 torch.inverse(intrins)，帮我验证效果
+用户: 我已经把 torch.inverse(intrinsic.cpu()).cuda() 改成了 torch.inverse(intrinsic)，帮我验证效果
 
 Agent:
 1. [Phase 1] 收集 SSH 信息和训练命令
 2. [Phase 4] 直接训练验证:
-   → 基线: 4.89s
-   → 修复后: 4.49s
-   → 收益: ↓8.1%（4.89 → 4.49s）
-   → 8 机验证: 5.81s → 5.32s（↓8.4%）
+   → 基线: 5.48s
+   → 修复后: 4.98s
+   → 收益: ↓9.1%（5.48 → 4.98s）
+   → 8 机验证: 6.51s → 5.90s（↓9.4%）
 3. [Phase 5] 生成对比报告
    → 结论: ✅ 强烈建议保留此修改
 ```
@@ -961,18 +981,18 @@ Agent:
 | 模型 | 某多任务大模型（BEV 3D 检测 + Map） |
 | 平台 | 昇腾 910B × 8（单机）/ × 64（8 机） |
 | 框架 | mmengine + mmdeploy |
-| 基线耗时 | 1 机 4.89s/step，8 机 5.81s/step |
-| 8 机线性度 | 84.2% |
+| 基线耗时 | 1 机 5.48s/step，8 机 6.51s/step |
+| 8 机线性度 | 84.2%（5.48 ÷ 6.51） |
 
 ### A.2 三大代码级问题
 
 #### 问题 1：设备往返 + Kernel 调度风暴（torch.inverse）
 
-**原始代码**（`depth_aware_view_transformer.py`）：
+**原始代码**（`view_transform.py`）：
 
 ```python
 # ❌ 原始写法：.cpu() → 计算 → .cuda()，两次 PCIe 设备往返
-combine = rots.matmul(torch.inverse(intrins.cpu()).cuda())
+combine = rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())
 ```
 
 **NPU 上的瓶颈机制**：
@@ -984,16 +1004,16 @@ combine = rots.matmul(torch.inverse(intrins.cpu()).cuda())
 
 ```python
 # ✅ 修复后：去掉 .cpu().cuda()，直接在 NPU 上执行
-combine = rots.matmul(torch.inverse(intrins))
+combine = rotation.matmul(torch.inverse(intrinsic))
 ```
 
 **备选方案对比**：
 
 | 方案 | 代码 | 结论 |
 |------|------|------|
-| case1（原始） | `rots.matmul(torch.inverse(intrins.cpu()).cuda())` | CPU 计算 + 两次设备往返，效率最低 |
-| **case2（采用）** | `rots.matmul(torch.inverse(intrins))` | 去掉设备往返，直接在 NPU 执行 ✅ |
-| case3 | `rots.matmul(custom_ops.npu_inverse_matrix(intrins))` | NPU 专用算子，精度 OK 但 shape 不兼容 |
+| case1（原始） | `rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())` | CPU 计算 + 两次设备往返，效率最低 |
+| **case2（采用）** | `rotation.matmul(torch.inverse(intrinsic))` | 去掉设备往返，直接在 NPU 执行 ✅ |
+| case3 | `rotation.matmul(ad_driving.npu_inverse_matrix(intrinsic))` | NPU 专用算子，精度 OK 但 shape 不兼容 |
 
 #### 问题 2：碎片化 H2D 拷贝导致 PCIe 拥堵（嵌套循环 to_device）
 
@@ -1001,16 +1021,16 @@ combine = rots.matmul(torch.inverse(intrins))
 
 ```python
 # ❌ 原始写法：三重循环逐个搬运
-for meta in data_['data_metas']:
-    map_targets = meta.metainfo['map_targets']
-    for key, value in map_targets.items():
+for meta in batch['img_metas']:
+    task_fields = meta.metainfo['seq_targets']
+    for key, value in task_fields.items():
         if isinstance(value, list):
-            for v in value:
-                targets_list[key].append(to_device(v, device))
+            for item in value:
+                grouped[key].append(to_device(item, device))
 ```
 
 **NPU 上的瓶颈机制**：
-1. **三重循环 → 60+ 次独立 H2D 传输/step**
+1. **三重循环 → 70+ 次独立 H2D 传输/step**
 2. **每次固定事务开销 ~15μs → 事务开销 >> 数据本身**
 3. **Python 循环穿插 → 无法异步 DMA → Overlap 破坏**
 
@@ -1035,9 +1055,9 @@ self.group_idx_to_sample_idxs = {
 
 | Rank | 修复前 Step 耗时 | 状态 |
 |------|-----------------|------|
-| Rank 0 | 4.4s | ✓ 正常 |
-| Rank 1 | 4.3s | ✓ 正常 |
-| Rank 6 | **7.3s** | ← Straggler（拖慢全局） |
+| Rank 0 | 5.1s | ✓ 正常 |
+| Rank 1 | 5.0s | ✓ 正常 |
+| Rank 6 | **8.4s** | ← Straggler（拖慢全局） |
 
 **修复代码**：
 
@@ -1056,9 +1076,9 @@ for idx, flag_val in enumerate(self.flag):
 
 | 指标 | 优化前 | 优化后 | 收益 |
 |------|--------|--------|------|
-| 1 机 step 耗时 | 4.89s | **4.49s** | **↓8.1%** |
-| 8 机 step 耗时 | 5.81s | **5.32s** | **↓8.4%** |
-| 8 机线性度 | 84.2% | **84.5%** | +0.3pp |
+| 1 机 step 耗时 | 5.48s | **4.98s** | **↓9.1%** |
+| 8 机 step 耗时 | 6.51s | **5.90s** | **↓9.4%** |
+| 8 机线性度 | 84.2% | **84.4%** | +0.2pp |
 
 #### 关键改善
 

@@ -49,8 +49,8 @@ from torch.nn.modules.batchnorm import SyncBatchNorm
 # --------------------------------------------------------------------------- #
 # 状态：原实现、目标算子、是否已替换
 # --------------------------------------------------------------------------- #
-_ORIGINAL_FORWARD = None
-_ORIGINAL_SOURCE = None
+_NATIVE_FORWARD = None
+_NATIVE_SOURCE = None
 _NPU_OPS = None
 _APPLIED = False
 
@@ -75,12 +75,12 @@ def capture_original():
     命中 `batch_norm_stats` / `all_gather(` / `batch_norm_gather_stats_with_counts` /
     `stack(`，说明它走的正是"本地统计 → 逐个 gather → stack → 重算全局统计"那条链路。
     """
-    global _ORIGINAL_FORWARD, _ORIGINAL_SOURCE
-    _ORIGINAL_FORWARD = SyncBatchNorm.forward
+    global _NATIVE_FORWARD, _NATIVE_SOURCE
+    _NATIVE_FORWARD = SyncBatchNorm.forward
     try:
-        _ORIGINAL_SOURCE = inspect.getsource(SyncBatchNorm.forward)
+        _NATIVE_SOURCE = inspect.getsource(SyncBatchNorm.forward)
     except (OSError, TypeError):
-        _ORIGINAL_SOURCE = "<源码不可读（可能是动态生成或已在别处打过补丁）>"
+        _NATIVE_SOURCE = "<源码不可读（可能是动态生成或已在别处打过补丁）>"
 
     impl_source = ""
     impl_where = ""
@@ -97,19 +97,19 @@ def capture_original():
     except Exception:                             # noqa: BLE001
         impl_source = ""
 
-    hits = [op for op in _DEPRECATED_OPS if op in _ORIGINAL_SOURCE or op in impl_source]
+    hits = [op for op in _DEPRECATED_OPS if op in _NATIVE_SOURCE or op in impl_source]
     hit_where = []
-    if any(op in _ORIGINAL_SOURCE for op in hits):
+    if any(op in _NATIVE_SOURCE for op in hits):
         hit_where.append("SyncBatchNorm.forward")
     if impl_where and any(op in impl_source for op in hits):
         hit_where.append(impl_where)
 
     return SimpleNamespace(
-        source=_ORIGINAL_SOURCE,
+        source=_NATIVE_SOURCE,
         impl_source=impl_source,
         impl_where=impl_where,
         hit_where=hit_where,
-        lines=len(_ORIGINAL_SOURCE.splitlines()),
+        lines=len(_NATIVE_SOURCE.splitlines()),
         impl_lines=len(impl_source.splitlines()),
         deprecated_ops=hits,
         torch_version=torch.__version__,
@@ -284,9 +284,9 @@ def apply(strict=False, verbose=True):
 def revert():
     """还原成替换前的实现（没替换过则什么都不做）。"""
     global _APPLIED
-    if not _APPLIED or _ORIGINAL_FORWARD is None:
+    if not _APPLIED or _NATIVE_FORWARD is None:
         return False
-    SyncBatchNorm.forward = _ORIGINAL_FORWARD
+    SyncBatchNorm.forward = _NATIVE_FORWARD
     _APPLIED = False
     _log("已还原原生 SyncBatchNorm.forward")
     return True
@@ -295,7 +295,7 @@ def revert():
 def status():
     return SimpleNamespace(
         applied=_APPLIED,
-        has_original=_ORIGINAL_FORWARD is not None,
+        has_native=_NATIVE_FORWARD is not None,
         npu_ops=None if _NPU_OPS is None else sorted(vars(_NPU_OPS)),
         torch_version=torch.__version__,
     )
@@ -450,7 +450,7 @@ def _self_test():
 
     # grad_input：CPU 没有原生 kernel，数值上无法当标尺（桩与 aten 的 eps 处理不同），
     # 这里改为校验「调用链与 torch 自带 SyncBatchNorm.backward 一致」：
-    # 一次 reduce → 一次 all_reduce → 一次 elemnt，且 count 用全局样本数。
+    # 一次 reduce → 一次 all_reduce → 一次 elemt，且 count 用全局样本数。
     ok_dx = (stats["reduce"] == 1 and stats["all_reduce"] == 1 and stats["elemt"] == 1
              and stats["count"] == x.numel() // 8
              and x_new.grad is not None and torch.isfinite(x_new.grad).all().item())
@@ -469,7 +469,7 @@ def _self_test():
     _log(f"running_mean 一致 {ok_mean} / running_var 一致 {ok_var}")
     _log(f"grad_weight 一致 {ok_dw} / grad_bias 一致 {ok_db}")
     _log(f"反向调用链 reduce×{stats['reduce']} → all_reduce×{stats['all_reduce']} "
-         f"→ elemnt×{stats['elemt']}（count={stats['count']}，期望 {x.numel() // 8}）：{ok_dx}")
+         f"→ elemt×{stats['elemt']}（count={stats['count']}，期望 {x.numel() // 8}）：{ok_dx}")
     ok = ok_out and ok_mean and ok_var and ok_dx and ok_dw and ok_db
     _log("SELF-TEST " + ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1

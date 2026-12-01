@@ -212,9 +212,6 @@ STEP_COUNT=$(grep -oP '你的格式正则' "$LOG_FILE")
 - `SKILL.md`: 完整的 CPU 绑核优化 Skill 文档
 - `bind_train.sh`: 单次训练启动脚本模板
 
-## 版本信息
+## 适用环境
 
-- **版本**: 1.0.0
-- **更新日期**: 2026-09-20
-- **作者**: Performance Engineering Team
-- **适用环境**: Ascend NPU (910/910B), ARM Kunpeng CPU
+- Ascend NPU (910/910B), ARM Kunpeng CPU

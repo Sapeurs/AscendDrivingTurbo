@@ -45,14 +45,13 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 # Step 数据对比工具
 
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -60,9 +59,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 

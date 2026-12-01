@@ -24,7 +24,7 @@
 |--------|------|------|
 | 训练框架 | {{framework_status}} | {{framework_detail}} |
 | data_preprocessor 配置 | {{dp_config_status}} | {{dp_config_detail}} |
-| PassthroughDataPreprocessor | {{none_dp_status}} | {{none_dp_detail}} |
+| PassthroughDataPreprocessor | {{passthrough_dp_status}} | {{passthrough_dp_detail}} |
 | async_prefetch | {{async_status}} | {{async_detail}} |
 | cast_metadata | {{cast_status}} | {{cast_detail}} |
 | 元数据容器/字段可诊断性 | {{meta_diagnosability_status}} | {{meta_diagnosability_detail}} |
@@ -102,7 +102,7 @@ def _prefetch():
         return None, None
 ```
 
-**前置条件**: 需要先安装 Skill 01「训练DEBUG日志框架」
+**前置条件**: 需要先安装 Skill 06「训练DEBUG日志框架」
 {{else}}
 当前扫描未发现需要额外 DEBUG 日志的复杂场景，可选跳过。
 {{/if}}

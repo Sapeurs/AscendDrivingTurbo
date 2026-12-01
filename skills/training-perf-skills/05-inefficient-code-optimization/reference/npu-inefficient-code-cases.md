@@ -12,6 +12,10 @@
   - [3.1-3.8 算子效率与适配](#案例-31torchinverse-lu-分解路径低效)
   - [3.9 二元运算隐式广播 — NPU 物理复制小操作数](#案例-39二元运算隐式广播--npu-物理复制小操作数显式-expand-优化)
   - [3.10 nn.Conv2d/nn.BatchNorm2d 循环引起 TransData 转换消除](#案例-310nnconv2d--nnbatchnorm2d-循环引起的-transdata-转换消除)
+  - [3.11 torch.amax dim 非末尾维度 — 反向 tie-count ReduceSum 跌入标量慢路径](#案例-311-torchamax-dim-非末尾维度--反向-tie-count-reducesum-跌入标量慢路径)
+  - [3.12 torch.inverse 替换为 NPU 专用融合算子 ad_driving.cloud_solve_inv](#案例-312-torchinverse-替换为-npu-专用融合算子-ad_drivingcloud_solve_inv)
+  - [3.13 [B,1, M, K]@[B,N, K, 1] 模式矩阵乘优化为 [B, M, K]@[B, K, N]](#案例-313b1-m-kbn-k-1模式矩阵乘优化为b-m-kb-k-n)
+  - [3.14 nn.Conv2D 算子 kernel_size=1、stride=1 优化为 Matmul](#案例-314nnconv2d算子kernel_size1stride1优化为matmul)
 - [四、CPU 端低效算法](#四cpu-端低效算法)
 - [五、非连续 Tensor 与隐式数据拷贝](#五非连续-tensor-与隐式数据拷贝)
 - [六、小 Tensor + 高 Kernel Launch 开销](#六小-tensor--高-kernel-launch-开销)
@@ -48,7 +52,7 @@
 
 ### 案例 1.1：Python `or` / `and` / `if` 对 0 维 Tensor 触发隐式 `.item()`
 
-> **严重度：🔴 P0 关键** | **预估收益：8-15%**（消除 4000 次 D2H 同步/step = 1.2s）
+> **严重度：🔴 P0 关键** | **预估收益：9-17%**（消除 4600 次 D2H 同步/step = 1.4s）
 
 **问题代码**：
 ```python
@@ -74,8 +78,8 @@ if torch.isfinite(x) and x > 0:
 
 **性能影响**：
 - 每次 `.item()` 触发一次 D2H 同步，等待 NPU 完成当前所有计算
-- 在梯度钩子中，若对每个参数做 `loss.isnan() or loss.isinf()` 检查，2000 个参数 × 2 次 = 4000 次 D2H 同步/step
-- 单次 D2H 同步约 300μs，4000 次 = **1.2s/step 纯同步开销**
+- 在梯度钩子中，若对每个参数做 `loss.isnan() or loss.isinf()` 检查，2300 个参数 × 2 次 = 4600 次 D2H 同步/step
+- 单次 D2H 同步约 300μs，4600 次 = **1.4s/step 纯同步开销**
 
 **修复方案**：
 ```python
@@ -98,7 +102,7 @@ has_problem = not torch.isfinite(loss).all()  # 只有1次 D2H
 **问题代码**：
 ```python
 # 反模式：NPU → CPU → 计算 → NPU，两次 PCIe 往返
-combine = rots.matmul(torch.inverse(intrins.cpu()).cuda())
+combine = rotation.matmul(torch.inverse(intrinsic.cpu()).cuda())
 ```
 
 **根因**：
@@ -114,10 +118,10 @@ combine = rots.matmul(torch.inverse(intrins.cpu()).cuda())
 **修复方案**：
 ```python
 # 方案1（推荐）：直接在 NPU 上计算，消除设备往返
-combine = rots.matmul(torch.inverse(intrins))
+combine = rotation.matmul(torch.inverse(intrinsic))
 
 # 方案2：使用 NPU 专用算子（如果可用）
-combine = rots.matmul(custom_ops.npu_inverse_matrix(intrins))
+combine = rotation.matmul(ad_driving.npu_inverse_matrix(intrinsic))
 ```
 
 ---
@@ -247,7 +251,7 @@ mask = x.masked_fill(~condition, y)
 
 ### 案例 1.8：推理/生成循环内每层每步 D2H 取值再搬回（同步屏障叠加）
 
-> **严重度：🔴 P0 关键** | **预估收益：20-25%**（某多视角视频生成模型 推理实测：同步 5238 → 738 次，150.1s → 7.8s）
+> **严重度：🔴 P0 关键** | **预估收益：23-29%**（某多视角视频生成模型 推理实测：同步 6024 → 849 次，172.6s → 9.0s）
 
 **问题代码**：
 ```python
@@ -266,7 +270,7 @@ for step in range(50):
 - 一旦 `.cpu()` 读数据，框架必须 `aclrtSynchronizeStream` 等待流中所有排队命令完成（流水线排空），并刷新算子级并行调度缓冲
 - 层数 × 去噪步数基数大（如 30 层 × 50 步），每层每步同步 = 数千次同步叠加，相当于每次同步都让 NPU 的"思考深度"归零
 
-**性能影响**（某多视角视频生成模型推理实测）：5238 次同步 = 150.1s 纯同步开销；优化后 738 次、7.8s
+**性能影响**（某多视角视频生成模型推理实测）：6024 次同步 = 172.6s 纯同步开销；优化后 849 次、9.0s
 
 **修复方案**：
 ```python
@@ -288,46 +292,43 @@ if need_cpu_check(npu_result):
 
 ### 案例 2.1：嵌套循环逐个 `to_device`
 
-> **严重度：🔴 P0 关键** | **预估收益：3-5%**（60+ 次 H2D/step，事务开销 >> 数据）
+> **严重度：🔴 P0 关键** | **预估收益：3-5%**（70+ 次 H2D/step，事务开销 >> 数据）
 
 **问题代码**：
 ```python
-# 反模式：三重循环逐个搬运
-for meta in data_['data_metas']:
-    map_targets = meta.metainfo['map_targets']
-    for key, value in map_targets.items():
+# 反模式：三重循环逐个搬运（搬运与 Python 循环穿插）
+for meta in batch['img_metas']:
+    task_fields = meta.metainfo['seq_targets']
+    for key, value in task_fields.items():
         if isinstance(value, list):
-            for v in value:
-                targets_list[key].append(to_device(v, device))
+            for item in value:
+                grouped[key].append(to_device(item, device))
 ```
 
 **根因**：
-- 三重循环 → 60+ 次独立 H2D 传输/step
+- 三重循环 → 70+ 次独立 H2D 传输/step
 - 每次固定事务开销 ~15μs → 事务开销 > 数据本身
 - 穿插 Python 循环 → 无法异步 DMA → Overlap 破坏
 
 **修复方案**：
 ```python
-# 收集所有 tensor，批量搬运
-all_tensors = []
-for meta in data_['data_metas']:
-    map_targets = meta.metainfo['map_targets']
-    for key, value in map_targets.items():
-        if isinstance(value, list):
-            all_tensors.extend(value)
+# 1) 先摊平出所有待搬运 tensor
+pending = [item
+           for meta in batch['img_metas']
+           for value in meta.metainfo['seq_targets'].values()
+           if isinstance(value, list)
+           for item in value]
 
-# 一次批量搬运
-batch_tensors = to_device_batched(all_tensors, device)
+# 2) 一次批量上卡（1 次大批量连续传输）
+moved = to_device_batched(pending, device)
 
-# 再分配回原结构
-idx = 0
-for meta in data_['data_metas']:
-    map_targets = meta.metainfo['map_targets']
-    for key, value in map_targets.items():
+# 3) 按原分组写回
+cursor = 0
+for meta in batch['img_metas']:
+    for key, value in meta.metainfo['seq_targets'].items():
         if isinstance(value, list):
-            for i in range(len(value)):
-                targets_list[key].append(batch_tensors[idx])
-                idx += 1
+            grouped[key].extend(moved[cursor:cursor + len(value)])
+            cursor += len(value)
 ```
 
 ---
@@ -453,7 +454,7 @@ result = torch.inverse(matrix)  # NPU 上走通用 LU 分解
 - AI Core 利用率极低且断续
 
 **修复方案**：
-- 优先使用 NPU 专用算子（如 `custom_ops.npu_inverse_matrix`）
+- 优先使用 NPU 专用算子（如 `ad_driving.npu_inverse_matrix`）
 - 避免 `.cpu().cuda()` 往返
 - 对于特定场景，考虑自定义算子
 
@@ -461,7 +462,7 @@ result = torch.inverse(matrix)  # NPU 上走通用 LU 分解
 
 ### 案例 3.2：`reshape` + `permute` + `flatten` 隐式数据拷贝
 
-> **严重度：🔴 P0 关键** | **预估收益：5-8%**（reshape 热点 1.2s）
+> **严重度：🔴 P0 关键** | **预估收益：5-8%**（reshape 热点 1.4s）
 
 **问题代码**：
 ```python
@@ -477,7 +478,7 @@ x = x.flatten(2)                # 触发隐式 contiguous() → 数据拷贝
 - NPU 上额外插入转换算子
 
 **性能影响**：
-- 1.2s 的 reshape 热点中，大量时间花在隐式拷贝上
+- 1.4s 的 reshape 热点中，大量时间花在隐式拷贝上
 
 **修复方案**：
 ```python
@@ -525,15 +526,15 @@ for idx, flag_val in enumerate(self.flag):
 
 ### 案例 3.4：多维高级索引/散射 → 1D index_select / index_copy_（AI_CPU 回退）
 
-> **严重度：🔴 P0 关键** | **预估收益：35-40%**（某多视角视频生成模型 推理实测：单点 81ms → 0.17ms，累计 244s → 1.5s）
+> **严重度：🔴 P0 关键** | **预估收益：40-46%**（某多视角视频生成模型 推理实测：单点 94ms → 0.2ms，累计 281s → 1.7s）
 
 **问题代码**：
 ```python
-# 反模式：多维高级索引 → NPU 无原生算子 → 回退 AI_CPU（~81ms/call）
+# 反模式：多维高级索引 → NPU 无原生算子 → 回退 AI_CPU（~94ms/call）
 x_src = x[rows_b.unsqueeze(1), pos]
 q_s = q[rows_b, slots_v]
 
-# 反模式：多维散射赋值（IndexPutV2，~4.4ms/call）
+# 反模式：多维散射赋值（IndexPutV2，~5.1ms/call）
 out[rows_b, slots_v] = values
 ```
 
@@ -543,9 +544,9 @@ out[rows_b, slots_v] = values
 - 回退不仅单次耗时，还持续占用 NPU↔CPU 总线带宽
 
 **性能影响**（某多视角视频生成模型推理实测，张量 [45, 2, 512, 3072]）：
-- 多维高级索引：~81ms/call → 0.17ms/call，累计 244s → 1.5s
-- 多维散射：19.7s → 4.9s
-- 该项占整条推理管道耗时的 41.3%，是最大单项瓶颈
+- 多维高级索引：~94ms/call → 0.2ms/call，累计 281s → 1.7s
+- 多维散射：22.7s → 5.6s
+- 该项占整条推理管道耗时的 47.5%，是最大单项瓶颈
 
 **修复方案**：
 ```python
@@ -562,14 +563,14 @@ out.copy_(out_flat.reshape(out.shape))
 ```
 
 **反模式警示**：
-- 直接用 `torch.gather` 替代高级索引：需要 materialize 同形状索引张量（本例 1.41 亿元素），内存搬运开销更大（实测 293s，比回退还慢）——不是所有"框架 API 替换"都有益
-- 多维 gather 映射 GatherElementsV2，比 1D GatherV3 慢约 200x（见案例 3.5）
+- 直接用 `torch.gather` 替代高级索引：需要 materialize 同形状索引张量（本例 1.41 亿元素），内存搬运开销更大（实测 337s，比回退还慢）——不是所有"框架 API 替换"都有益
+- 多维 gather 映射 GatherElementsV2，比 1D GatherV3 慢约 190x（见案例 3.5）
 
 ---
 
 ### 案例 3.5：多维 gather/scatter 的硬件算子映射差异（GatherV3 vs GatherElementsV2）
 
-> **严重度：🟡 P1 重要** | **预估收益：视访问模式而定**（1D gather 比多维 gather 快 ~200x）
+> **严重度：🟡 P1 重要** | **预估收益：视访问模式而定**（1D gather 比多维 gather 快 ~190x）
 
 **原理**：
 - NPU AI_VECTOR_CORE 对 **1D 线性地址空间内的随机访问**有专用硬件单元 GatherV3：地址翻译简化为乘加（`flat_idx = row * stride + col`），支持批量请求合并，实际性能接近连续访问
@@ -579,11 +580,11 @@ out.copy_(out_flat.reshape(out.shape))
 
 | 访问模式 | 映射算子 | 执行位置 | 实测性能 |
 |----------|----------|----------|------|
-| 多维高级索引 `x[idx]` | aclnnIndex | **AI_CPU 回退** | ~81ms/call |
-| 多维 gather | GatherElementsV2 | AI_VECTOR | ~33ms/call |
-| **1D index_select** | **GatherV3** | AI_VECTOR | **~0.17ms/call** |
-| 多维散射 `out[idx] = v` | IndexPutV2 | AI_VECTOR | ~4.4ms/call |
-| **1D index_copy_** | **ScatterUpdate** | AI_VECTOR | **~1.4ms/call** |
+| 多维高级索引 `x[idx]` | aclnnIndex | **AI_CPU 回退** | ~94ms/call |
+| 多维 gather | GatherElementsV2 | AI_VECTOR | ~38ms/call |
+| **1D index_select** | **GatherV3** | AI_VECTOR | **~0.2ms/call** |
+| 多维散射 `out[idx] = v` | IndexPutV2 | AI_VECTOR | ~5.1ms/call |
+| **1D index_copy_** | **ScatterUpdate** | AI_VECTOR | **~1.6ms/call** |
 
 **修复方案**：按案例 3.4 展平为 1D primitive。
 
@@ -598,7 +599,7 @@ out.copy_(out_flat.reshape(out.shape))
 
 ### 案例 3.6：推理阶段 LoRA 分支未融合（每步冗余算子链）
 
-> **严重度：🟡 P1 重要** | **预估收益：5-8%**（某多视角视频生成模型 推理实测：Computing 时间减少 42.1s）
+> **严重度：🟡 P1 重要** | **预估收益：5-8%**（某多视角视频生成模型 推理实测：Computing 时间减少 48.4s）
 
 **问题代码**：
 ```python
@@ -610,7 +611,7 @@ y = y_base + lora_out
 
 **根因**：
 - LoRA 的更新量 `ΔW = scaling × B @ A` 与输入 x 无关，是常量矩阵，可预先融合：`W_fused = W + scaling × B @ A`
-- 未融合时每层 forward 额外执行 2 次 MatMul + 1 次 Mul + 1 次 Add + 1 次 Cast；428 层 × 50 步去噪 = 21,400 次前向传播，累积 42.1s
+- 未融合时每层 forward 额外执行 2 次 MatMul + 1 次 Mul + 1 次 Add + 1 次 Cast；428 层 × 50 步去噪 = 21,400 次前向传播，累积 48.4s
 
 **修复方案**：
 ```python
@@ -624,7 +625,7 @@ del module.lora_A, module.lora_B   # 释放 LoRA 参数显存
 
 ### 案例 3.7：Linear 层性能优化（in_channels 16 对齐）
 
-> **严重度：🟡 P1 重要** | **预估收益：60倍**（实测单层 Linear 耗时从 12ms 降至 0.2ms）
+> **严重度：🟡 P1 重要** | **预估收益：65倍**（实测单层 Linear 耗时从 13ms 降至 0.2ms）
 
 **问题代码**：
 ```python
@@ -682,7 +683,7 @@ def forward(self, inputs):
 ```
 
 **关键收益**
-- 60 倍加速：单层 Linear 耗时从 12ms 降至 0.2ms
+- 65 倍加速：单层 Linear 耗时从 13ms 降至 0.2ms
 - 零精度损失：数学等价，输出结果完全一致
 - Checkpoint 兼容：保存/加载钩子确保与原始模型权重互通，无需重新训练
 - RNG 一致性：参数初始化消耗相同的随机数序列，下游层初始化不受影响
@@ -699,7 +700,7 @@ def forward(self, inputs):
 **问题代码**：
 ```python
 import torch, torch_npu
-from custom_ops import bev_pool_v2
+from ad_driving import bev_pool_v2
 depth = torch.rand(2, 1, 8, 256, 256).npu()
 feat = torch.rand(2, 1, 256, 256, 64).npu()
 feat.requires_grad_()
@@ -720,7 +721,7 @@ bev_pooled_feat.backward(torch.ones_like(bev_pooled_feat))
 **修复方案：**
 ```python
 import torch, torch_npu
-from custom_ops import bev_pool_v3
+from ad_driving import bev_pool_v3
 depth = torch.rand(2, 1, 8, 256, 256).npu()
 feat = torch.rand(2, 1, 256, 256, 64).npu()
 feat.requires_grad_()
@@ -764,7 +765,7 @@ for i in range(N):
 - **循环内逐次调用放大 TransData 次数**：N 轮 conv+bn 循环产生 N×4 次 TransData
 - **TransData 本身无有效计算**：纯粹的数据搬运算子，占用 AI Core 时间但不对数据做任何数值变换
 
-**关键发现**：`turing_cloud_ops` 模块提供的 `cloud_conv2d` 和 `cloud_batch_norm` 算子**原生支持 5HD 格式输入输出**。将 `nn.Conv2d` / `nn.BatchNorm2d` 继承重写为 `myconv2d` / `mybatchnorm`，替换后在整个数据流内全部使用 5HD 格式流转，最终输出时统一转回 NCHW。TransData 从 N×4 降至 **0 次**（循环内）+ **1 次**（最终输出转换）。
+**关键发现**：`ad_driving` 模块提供的 `cloud_conv2d` 和 `cloud_batch_norm` 算子**原生支持 5HD 格式输入输出**。将 `nn.Conv2d` / `nn.BatchNorm2d` 继承重写为 `myconv2d` / `mybatchnorm`，替换后在整个数据流内全部使用 5HD 格式流转，最终输出时统一转回 NCHW。TransData 从 N×4 降至 **0 次**（循环内）+ **1 次**（最终输出转换）。
 
 **修复方案**：
 
@@ -779,7 +780,7 @@ from torch import Tensor
 from torch.nn.modules.utils import _pair
 from torch.overrides import has_torch_function_variadic, handle_torch_function
 from typing import Optional, Sequence
-import turing_cloud_ops
+import ad_driving
 import torch_npu
 
 
@@ -802,7 +803,7 @@ class myconv2d(nn.Conv2d):
                 self.dilation,
                 self.groups,
             )
-        return turing_cloud_ops.cloud_conv2d(
+        return ad_driving.cloud_conv2d(
             input, weight, bias, self.stride, self.padding,
             (self.dilation[0],), False, self.groups
         )
@@ -838,7 +839,7 @@ def nn_function_mybatch_norm(
         )
     if training:
         _verify_batch_size(input.size())
-    result = turing_cloud_ops.cloud_batch_norm(
+    result = ad_driving.cloud_batch_norm(
         input,
         weight,
         bias,
@@ -901,10 +902,10 @@ class mybatchnorm(nn.BatchNorm2d):
         )
 ```
 
-**Step 2：在 HeNet 数据流中替换，5HD 全程流转，最终输出转回 NCHW**
+**Step 2：在 SegmentNet 数据流中替换，5HD 全程流转，最终输出转回 NCHW**
 
 ```python
-# HeNet forward — 替换后，整个数据流内全部使用 5HD 格式流转
+# SegmentNet forward — 替换后，整个数据流内全部使用 5HD 格式流转
 
 def trans_5hd_to_nchw(input, padding_start):
     """将 5HD 格式 tensor 转回 NCHW 格式"""
@@ -918,7 +919,7 @@ def trans_5hd_to_nchw(input, padding_start):
     return result
 
 
-class HeNet(nn.Module):
+class SegmentNet(nn.Module):
     # ... __init__ 中将 nn.Conv2d → myconv2d, nn.BatchNorm2d → mybatchnorm ...
 
     def forward(self, x):
@@ -972,7 +973,7 @@ class HeNet(nn.Module):
 # Step 1: 检查代码中循环内 Conv2d/BatchNorm 调用
 grep -rn "for.*in.*:" <code_path> --include="*.py" -A10 | grep -B5 "nn\.Conv2d\|nn\.BatchNorm2d"
 
-# Step 2: 全局替换（仅在循环结构 / HeNet 数据流中）
+# Step 2: 全局替换（仅在循环结构 / SegmentNet 数据流中）
 # nn.Conv2d → myconv2d
 grep -rn "nn\.Conv2d" <code_path> --include="*.py"
 # nn.BatchNorm2d → mybatchnorm
@@ -984,8 +985,8 @@ grep -rn "def forward" <code_path> --include="*.py" -A20 | grep -B5 "stages\|sel
 
 **验证方法**：
 ```bash
-# 检查 turing_cloud_ops 是否可用
-python -c "import turing_cloud_ops; print('cloud_conv2d:', hasattr(turing_cloud_ops, 'cloud_conv2d')); print('cloud_batch_norm:', hasattr(turing_cloud_ops, 'cloud_batch_norm'))"
+# 检查 ad_driving 是否可用
+python -c "import ad_driving; print('cloud_conv2d:', hasattr(ad_driving, 'cloud_conv2d')); print('cloud_batch_norm:', hasattr(ad_driving, 'cloud_batch_norm'))"
 
 # 用 Profiling 确认 TransData 大幅减少
 # 修复前：N×4 个 TransData 算子节点
@@ -1010,8 +1011,8 @@ print('state_dict keys:', list(conv.state_dict().keys()))  # 应与 nn.Conv2d �
 - `trans_5hd_to_nchw` 的 `padding_start` 参数为实际通道数（`self.norm.weight.shape[0]`），用于去除 5HD 格式的 C 维 padding
 - `torch_npu.npu_format_cast(result, 2)` 中 `2` 表示 NCHW format
 - 权重加载：`state_dict` 的 key 与 `nn.Conv2d` / `nn.BatchNorm2d` 完全一致，可直接 `load_state_dict`
-- `turing_cloud_ops` 模块需在 NPU 环境中可用（`import turing_cloud_ops`）
-- 非循环/非 HeNet 数据流中的 `nn.Conv2d` / `nn.BatchNorm2d` 无需替换（单次调用的 TransData 开销可忽略）
+- `ad_driving` 模块需在 NPU 环境中可用（`import ad_driving`）
+- 非循环/非 SegmentNet 数据流中的 `nn.Conv2d` / `nn.BatchNorm2d` 无需替换（单次调用的 TransData 开销可忽略）
 
 ---
 
@@ -1038,7 +1039,7 @@ features = features * mask
 **修复方案**：
 ```python
 # 显式 expand 成视图后再运算，消除物理拷贝
-features = features * mask.expanded_as(features)
+features = features * mask.expand_as(features)
 ```
 
 **要点**：
@@ -1049,9 +1050,9 @@ features = features * mask.expanded_as(features)
 
 ---
 
-### 案例 3.10：`torch.amax` dim 非末尾维度 — 反向 tie-count ReduceSum 跌入标量慢路径
+### 案例 3.11：`torch.amax` dim 非末尾维度 — 反向 tie-count ReduceSum 跌入标量慢路径
 
-> **严重度：🟡 P1 重要** | **预估收益：端到端 14ms（单次反向 8.4ms → 0.7ms，11.9 倍）**
+> **严重度：🟡 P1 重要** | **预估收益：端到端 ~14ms（单次反向 11.2ms → 3.5ms；其中 ReduceSum 单项 9.7ms → 0.72ms，13.5 倍）**
 
 **问题代码**：
 ```python
@@ -1063,19 +1064,19 @@ bev_feats_mid = bev_feats_mid.amax(dim=[2, -3])
 
 **根因**：
 - NPU 归约操作的 kernel 派发路径取决于归约维是否在末尾。"中间维 + INT64 累加"两个慢条件**同时命中**时跌入标量慢路径（profiling 显示 95.8% 标量指令，向量计算仅占 2%）
-- 正向 amax 归约 FLOAT 特征，有向量快路径（232µs）；反向 tie-count（统计并列最大值个数以均分梯度）对 bool mask 求和，PyTorch 固定输出 **INT64**，无向量路径
-- 归约维在中间导致每组待求和元素在内存中离散分布（最远相距 14 万元素，约 1.1MB 地址跨度），标量逐元素跳着取数 → ReduceSum 单项 8446µs，占反向整链 87%
+- 正向 amax 归约 FLOAT 特征，有向量快路径（267µs）；反向 tie-count（统计并列最大值个数以均分梯度）对 bool mask 求和，PyTorch 固定输出 **INT64**，无向量路径
+- 归约维在中间导致每组待求和元素在内存中离散分布（最远相距 14 万元素，约 1.1MB 地址跨度），标量逐元素跳着取数 → ReduceSum 单项 9713µs，占反向整链 87%
 - **flatten 合并相邻维度无效**：`flatten(2, 3).amax(dim=2)` 后归约维仍在 shape 中间（`[B, C, 8, H, W]` 中 dim=2 非末尾），kernel 派发路径不变
 
 **性能影响**（shape `[2, 192, 2, 4, 100, 200]`，反向出现 2 次）：
 
 | 方向 | 优化前 | 优化后 | 变化 |
 |------|--------|--------|------|
-| 正向 amax | 232µs | 761µs（物化 494 + 归约 267） | +529µs（变慢） |
-| 反向 amax_backward | 9748µs | 3071µs | −6677µs（变快） |
-| **合计** | **9980µs** | **3832µs** | **−6148µs ≈ 6.1ms** |
+| 正向 amax | 267µs | 875µs（物化 568 + 归约 307） | +608µs（变慢） |
+| 反向 amax_backward | 11210µs | 3532µs | −7678µs（变快） |
+| **合计** | **11477µs** | **4407µs** | **−7070µs ≈ 7.1ms** |
 
-2 次反向合计端到端降低 14ms。
+单次正向+反向链路合计省 ~7.07ms，反向出现 2 次，端到端合计降低 ~14ms（≈14.1ms）。
 
 **修复方案**：
 ```python
@@ -1084,7 +1085,7 @@ bev_feats_mid = bev_feats_mid.permute(0, 1, 4, 5, 2, 3).amax(dim=[-2, -1])
 # [B, C, 2, 4, H, W] → permute → [B, C, H, W, 2, 4] → amax(dim=[-2,-1]) → [B, C, H, W]
 ```
 
-permute 本身零拷贝（只改 stride 元数据），adapter 检测到非连续输入后插入显式 Transpose 物化（~0.5ms，跑满 HBM 带宽），将数据按新布局落盘。归约维物理连续后，ReduceSum 换到末尾维 FLOAT 累加路径（708µs，11.9 倍提升）。两个慢条件（中间维 + INT64）被 permute 一次性同时打破。
+permute 本身零拷贝（只改 stride 元数据），adapter 检测到非连续输入后插入显式 Transpose 物化（~0.6ms，跑满 HBM 带宽），将数据按新布局落盘。归约维物理连续后，ReduceSum 换到末尾维 FLOAT 累加路径（720µs，13.5 倍提升）。两个慢条件（中间维 + INT64）被 permute 一次性同时打破。
 
 **注意事项**：
 - 正向小幅变慢、反向大幅变快，净收益来自反向；若代码只有正向无反向（如纯推理），需评估物化开销是否值得
@@ -1094,7 +1095,7 @@ permute 本身零拷贝（只改 stride 元数据），adapter 检测到非连�
 
 ---
 
-### 案例 3.11：`torch.inverse` 替换为 NPU 专用融合算子 `ad_driving.cloud_solve_inv`
+### 案例 3.12：`torch.inverse` 替换为 NPU 专用融合算子 `ad_driving.cloud_solve_inv`
 
 > **严重度：🔴 P0 关键** | **预估收益：5-10%**（消除 LU 分解多算子调度，单次融合 kernel 完成矩阵求逆）
 
@@ -1111,7 +1112,7 @@ result = torch.inverse(matrix)
 **修复方案**：
 ```python
 # 使用 NPU 专用融合算子 ad_driving.cloud_solve_inv
-# （对应 mx_driving.matrix_inverse，单次融合 kernel 完成矩阵求逆）
+# （单次融合 kernel 完成矩阵求逆，替代 LU 分解多算子调度）
 import ad_driving
 
 result = ad_driving.cloud_solve_inv(matrix)
@@ -1121,14 +1122,14 @@ result = ad_driving.cloud_solve_inv(matrix)
 - 输入 `(*, N, N)`，支持 float32/float16，输出同形状同 dtype，满足 `x @ y = I`
 - 正向：单次融合 kernel `npu_cloud_solve_inv`，消除 LU 分解的多算子调度
 - 反向：自定义梯度公式 `grad_x = -(y^T @ grad_out @ y^T)`（`y = inv(x)`），无需重新求逆
-- 相比早期 `mx_driving.npu_inverse_matrix`，修复了 shape 兼容性问题，支持任意 batch 维度
+- 相比早期 `ad_driving.npu_inverse_matrix`，修复了 shape 兼容性问题，支持任意 batch 维度
 
 **注意事项**：
 - 需安装 `ad_driving` 包（AscendDrivingTurbo 项目）并配置自定义算子路径（`ASCEND_CUSTOM_OPP_PATH`）
 - 与案例 3.1 的关系：3.1 描述了问题并建议使用专用算子，本案例提供具体算子实现
 - 与案例 1.2 的关系：若同时存在 `.cpu().cuda()` 设备往返，应先消除往返（案例 1.2），再替换为专用算子
 
-### 案例 3.12：[B,1, M, K]@[B,N, K, 1]模式矩阵乘优化为[B, M, K]@[B, K, N]
+### 案例 3.13：[B,1, M, K]@[B,N, K, 1]模式矩阵乘优化为[B, M, K]@[B, K, N]
 
 > **严重度：🔴 P0 关键** | **预估收益：5-10%**（将大量小矩阵乘法合并为批量矩阵乘法，避免显式的 repeat 操作）
 
@@ -1142,8 +1143,8 @@ coords3d = torch.matmul(img2lidars, coords).squeeze(-1)[..., :3]
 **根因**：
 - 大量重复操作：将 coords (W×H×D×4) 和 img2lidars (B×N×4×4) 分别扩展为 (B×N×W×H×D×4×1) 和 (B×N×W×H×D×4×4)
 - 内存占用巨大：以典型配置 B=1, N=6, W=200, H=100, D=64 为例，扩展后的张量大小约为：
-coords: 1×6×200×100×64×4×1 × 4 bytes ≈ 3.07 GB
-img2lidars: 1×6×200×100×64×4×4 × 4 bytes ≈ 12.29 GB
+coords: 1×6×200×100×64×4×1 × 4 bytes ≈ 0.12 GB
+img2lidars: 1×6×200×100×64×4×4 × 4 bytes ≈ 0.49 GB
 - NPU 效率低下：NPU 对大规模矩阵乘法有硬件加速，但对大量小矩阵的逐元素乘法效率较低，重复扩展操作导致内存带宽成为瓶颈
 
 **修复方案**：
@@ -1158,8 +1159,8 @@ coords3d = ret.permute(0, 1, 3, 2).contiguous().view(B, N, W, H, D, 4)[..., :3]
 原始：对每个 (b, n, w, h, d) 位置执行 [4×4] × [4×1] 的矩阵乘法
 优化：将所有空间位置展平为 M = W×H×D，执行 (B,N,4,4) × (B,N,4,M) 的批量矩阵乘法
 - 内存优化：
-原始需要分配 ~15GB 临时内存
-优化后仅需分配 ~0.1GB 临时内存（减少 99%）
+原始需要分配 ~0.6GB 临时内存（coords 扩展张量 ~0.12GB + img2lidars 扩展张量 ~0.49GB）
+优化后仅需分配 ~0.12GB 量级的临时缓冲（减少约 80%）
 - NPU 友好设计：
 使用 contiguous() 确保内存连续性
 批量矩阵乘法更好地利用 NPU 的矩阵计算单元（Cube Unit）
@@ -1174,9 +1175,9 @@ coords3d = ret.permute(0, 1, 3, 2).contiguous().view(B, N, W, H, D, 4)[..., :3]
 优化内存访问模式，提高缓存命中率
 在算法等价的前提下，选择硬件友好的实现方式
 
-### 案例 3.12：nn.Conv2D算子kernel_size=1、strid=1优化为Matmul
+### 案例 3.14：nn.Conv2D算子kernel_size=1、stride=1优化为Matmul
 
-> **严重度：🔴 P1 关键** | **预估收益：1-5%**（减少卷积调度开销）
+> **严重度：🟡 P1 重要** | **预估收益：1-5%**（减少卷积调度开销）
 
 **问题代码**：
 ```python
@@ -1227,7 +1228,7 @@ bias 可在 MatMul 后加；若后面接 ReLU/GELU 等，可考虑融合以减�
 
 ### 案例 4.1：`shapely` 逐点循环 vs 向量化
 
-> **严重度：🔴 P0 关键** | **预估收益：10-15%**（1.27s/样本 → 0.1-0.3s，快 50x）
+> **严重度：🔴 P0 关键** | **预估收益：11-17%**（1.46s/样本 → 0.12-0.35s，快 4-12x）
 
 **问题代码**：
 ```python
@@ -1242,7 +1243,7 @@ for x, y in points:
 - N 个点 = N 次 FFI 往返
 
 **性能影响**：
-- 实测慢 10~50 倍
+- 实测慢 4~12 倍
 
 **修复方案**：
 ```python
@@ -1310,7 +1311,7 @@ data = load_json(file_path)
 **问题代码**：
 ```python
 # 反模式：每次函数调用都重复 import
-def clip_valid_centerline(...):
+def clip_valid_polyline(...):
     import shapely  # 每次调用都执行 import 逻辑
     ...
 ```
@@ -1320,7 +1321,7 @@ def clip_valid_centerline(...):
 # 文件顶部导入一次
 import shapely
 
-def clip_valid_centerline(...):
+def clip_valid_polyline(...):
     ...
 ```
 
@@ -1367,14 +1368,14 @@ def find_valid_runs(mask, min_len=2):
 
 ### 案例 4.6：`np.vectorize` 逐元素调用 Python 函数 — 伪向量化（改 Fancy Indexing 查表）
 
-> **严重度：🔴 P0 关键** | **预估收益：视标签图尺寸（100 万元素标签图约 1-2s/样本 → ~10ms，快 100x+；理论分析值，未实测）**
+> **严重度：🔴 P0 关键** | **预估收益：视标签图尺寸（100 万元素标签图约 1-2s/样本 → ~10ms，快 110x+；理论分析值，未实测）**
 
 **问题代码**：
 ```python
 #  反模式：np.vectorize 包装"逐元素查表 + 范围判断"，每个元素一次完整 Python 调用
-def remap_label(self, labels, use_map_a):
+def remap_label(self, labels, use_primary):
     def _remap(elem):
-        map_arr = self.map_arr_a if use_map_a else self.map_arr_b  #  循环不变量，却每元素判断一次
+        map_arr = self.map_arr_1 if use_primary else self.map_arr_2  #  循环不变量，却每元素判断一次
         if 0 <= elem < 256:
             return map_arr[elem]
         else:
@@ -1390,8 +1391,8 @@ def remap_label(self, labels, use_map_a):
 
 **修复方案**：
 ```python
-def remap_label(self, labels, use_map_a):
-    map_arr = self.map_arr_a if use_map_a else self.map_arr_b
+def remap_label(self, labels, use_primary):
+    map_arr = self.map_arr_1 if use_primary else self.map_arr_2
     #  准备输出数组，默认填充 ignore_label（越界位置的值由预填充承担）
     new_labels = np.full_like(labels, self.ignore_label)
     #  创建掩码：只处理查表有效的标签范围 [0, 256)
@@ -1421,8 +1422,8 @@ def remap_label(self, labels, use_map_a):
 **问题代码**：
 ```python
 #  反模式：多键 lexsort 联合排序 + 先拼接大数组再整行重排
-def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_label):
-    #  点云坐标 clip 进感知范围后换算为体素索引 grid_ind [N, 3]（int32，取值 [0, grid_size)）
+def voxel_label_from_points(points, anno_labels, seg_range, grid_size, ignore_label):
+    #  点云坐标 clip 进视野范围后换算为体素索引 grid_ind [N, 3]（int32，取值 [0, grid_size)）
     points_temp = np.clip(points[:, 0:3], seg_range[0:3], seg_range[3:])
     intervals = (seg_range[3:] - seg_range[0:3]) / grid_size
     intervals += 1e-6  #  in case of over bounding
@@ -1430,7 +1431,7 @@ def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_labe
 
     processed_label = np.ones(grid_size, dtype=np.uint8) * ignore_label
     #  先拼接大数组，再按排序结果整行重排：拼接 + 重排各一次全量拷贝
-    label_voxel_pair = np.concatenate([grid_ind, gt_labels], axis=1)
+    label_voxel_pair = np.concatenate([grid_ind, anno_labels], axis=1)
     #  np.lexsort 需要对三个键（X, Y, Z）逐键联合排序，计算量较大
     label_voxel_pair = label_voxel_pair[
         np.lexsort((grid_ind[:, 0], grid_ind[:, 1], grid_ind[:, 2])), :
@@ -1442,11 +1443,11 @@ def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_labe
 **根因**：
 - `np.lexsort((x, y, z))` 的排序语义是"z 为主键、y 次之、x 最后"，实现上需要对多个键**逐键执行稳定间接排序**（3 个键 ≈ 3 趟 argsort + 排序间的置换传递），计算量约为单键 `argsort` 的 3 倍
 - 3 个键还是 `grid_ind[:, k]` 的**列切片（跨步内存）**，每趟排序的访存都不连续，进一步拉大与连续 1D 数组排序的差距
-- 排序前先 `np.concatenate([grid_ind, gt_labels])` 把大数组拼好再整行重排：拼接一次全量拷贝 + fancy-index 重排再一次全量拷贝，而排序键其实只占其中 3 列
+- 排序前先 `np.concatenate([grid_ind, anno_labels])` 把大数组拼好再整行重排：拼接一次全量拷贝 + fancy-index 重排再一次全量拷贝，而排序键其实只占其中 3 列
 
 **修复方案**：
 ```python
-def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_label):
+def voxel_label_from_points(points, anno_labels, seg_range, grid_size, ignore_label):
     #  ... grid_ind 的计算保持不变 ...
     grid_ind = np.floor((points_temp - seg_range[0:3]) / intervals).astype(np.int32)
 
@@ -1468,10 +1469,10 @@ def voxel_label_from_points(points, gt_labels, seg_range, grid_size, ignore_labe
 
     #  4. 分别重排两个数组，避免"先拼接大数组再整行重排"的多余拷贝
     grid_ind_sorted = grid_ind[sort_inds]
-    gt_labels_sorted = gt_labels[sort_inds]
+    anno_labels_sorted = anno_labels[sort_inds]
 
     #  5. 仅当下游接口必须接收拼接数组时才 concatenate
-    label_voxel_pair = np.concatenate([grid_ind_sorted, gt_labels_sorted], axis=1)
+    label_voxel_pair = np.concatenate([grid_ind_sorted, anno_labels_sorted], axis=1)
 
     #  --- 优化结束 ---
 
@@ -1768,7 +1769,7 @@ for step in range(T):
 
 ### 案例 6.1：`nn.Sequential` 对小 tensor 逐个调用子模块
 
-> **严重度：🔴 P0 关键** | **预估收益：5-8%**（Sequential 热点 1.2s）
+> **严重度：🔴 P0 关键** | **预估收益：5-8%**（Sequential 热点 1.4s）
 
 **问题代码**：
 ```python
@@ -1792,7 +1793,7 @@ output = refinement(small_tensor)  # 6 次 Kernel Launch
 - 串行分支执行
 
 **性能影响**：
-- 1.2s 的 Sequential 热点中，大量时间花在 Kernel Launch 和同步等待上
+- 1.4s 的 Sequential 热点中，大量时间花在 Kernel Launch 和同步等待上
 
 **修复方案**：
 ```python
@@ -1863,11 +1864,11 @@ def forward(self, x):
 
 ### 案例 6.3：for 循环内逐次 D2H + H2D（reshape 场景）
 
-> **严重度：🔴 P0 关键** | **预估收益：5-8%**（80 次 D2H/H2D 完全阻塞流水线）
+> **严重度：🔴 P0 关键** | **预估收益：5-8%**（92 次 D2H/H2D 完全阻塞流水线）
 
 **问题代码**：
 ```python
-# 反模式：for 循环内逐次 D2H/H2D，共 80 次
+# 反模式：for 循环内逐次 D2H/H2D，共 92 次
 for i in range(N):
     data_cpu = tensor[i].cpu()        # D2H
     processed = some_op(data_cpu)
@@ -1876,7 +1877,7 @@ for i in range(N):
 
 **根因**：
 - for 循环 × D2H/H2D → N×2 次设备同步
-- 80 次 D2H/H2D → 完全阻塞 NPU 流水线
+- 92 次 D2H/H2D → 完全阻塞 NPU 流水线
 
 **修复方案**：
 ```python
@@ -2067,7 +2068,7 @@ optimizer = torch.optim.AdamW([
 **问题代码**：
 ```python
 # 反模式：多分支类型判断
-zs = centerline["z"]
+zs = polyline["z"]
 if isinstance(zs, (list, tuple)):
     seg["z"] = list(zs[start:end])
 else:
@@ -2077,7 +2078,7 @@ else:
 **修复方案**：
 ```python
 # 统一 numpy 处理，去掉四分支判断
-zs_arr = np.atleast_1d(np.asarray(centerline["z"], dtype=np.float64))
+zs_arr = np.atleast_1d(np.asarray(polyline["z"], dtype=np.float64))
 if zs_arr.size == 1 and n > 1:
     zs_arr = np.full(n, float(zs_arr[0]))
 seg["z"] = zs_arr[start:end].tolist()
@@ -2087,7 +2088,7 @@ seg["z"] = zs_arr[start:end].tolist()
 
 ### 案例 7.5：DataLoader worker 慢处理 + round-robin 顺序消费阻塞 → 周期性冲高
 
-> **严重度：🔴 P0 关键** | **预估收益：10-15%**（消除周期性 15-22s 冲高）
+> **严重度：🔴 P0 关键** | **预估收益：11-17%**（消除周期性 17-25s 冲高）
 
 **问题现象**：
 - 训练步耗时严格每 `num_workers` 步冲高一次（num_workers=4 → 4步周期，=6 → 6步，=8 → 8步）
@@ -2108,13 +2109,13 @@ DataLoader 主进程按 round-robin 分发 batch 索引给 N 个 worker：
 
 | 函数 | 单样本耗时 | 文件位置 |
 |------|-----------|---------|
-| `MultiScaleDepthMapGeneratorA` | 4.45s | `dataset_module/` 下深度图生成 |
-| `GetLDLabels` | 1.90s | `data_loading.py` 标签 JSON 读取 |
-| `MultiScaleDepthMapGeneratorB` | 1.39s | `dataset_module/` 下深度图生成 |
+| `DepthLabelTaskA` | 5.2s | `dataset_module/` 下深度图生成 |
+| `get_labels_for_batch` | 2.2s | `data_loading.py` 标签 JSON 读取 |
+| `DepthLabelTaskB` | 1.6s | `dataset_module/` 下深度图生成 |
 
 **性能影响**：
-- 简单 batch 处理 ~6-8s，复杂 batch ~15-20s
-- 每次慢 worker 阻塞导致 step 耗时冲高到 15-22s
+- 简单 batch 处理 ~7-9s，复杂 batch ~17-23s
+- 每次慢 worker 阻塞导致 step 耗时冲高到 17-25s
 - 周期性严格 = num_workers
 
 **修复方案**：
@@ -2126,44 +2127,42 @@ DataLoader 主进程按 round-robin 分发 batch 索引给 N 个 worker：
 # prefetch_factor: 2 → 4~8，但不能消除周期性
 
 # 方案 C（治本）：优化慢 worker 函数，使所有 worker 处理速度均匀
-# - DepthMapGeneratorA: 4.45s → < 2s（numba/numpy向量化/预缓存mask）
-# - GetLDLabels: 1.90s → < 0.5s（预计算 & 缓存，见案例 4.2）
-# - DepthMapGeneratorB: 1.39s → < 0.5s
-# 当所有 worker 单样本处理 < 4s → 无慢 worker → 周期性彻底消失
+# - DepthLabelTaskA: 5.2s → < 2.3s（numba/numpy向量化/预缓存mask）
+# - get_labels_for_batch: 2.2s → < 0.6s（预计算 & 缓存，见案例 4.2）
+# - DepthLabelTaskB: 1.6s → < 0.6s
+# 当所有 worker 单样本处理 < 4.6s → 无慢 worker → 周期性彻底消失
 ```
 
 ---
 
-### 案例 7.6：`filter_process` 中 `shapely` Point 批量构造缺失 → 复杂数据下耗时暴涨
+### 案例 7.6：`pre_filter` 中 `shapely` Point 批量构造缺失 → 复杂数据下耗时暴涨
 
-> **严重度：🔴 P0 关键** | **预估收益：8-10%**（1.76s → 0.2-0.4s，快 4-8x）
+> **严重度：🔴 P0 关键** | **预估收益：9-12%**（2.03s → 0.23-0.46s，快 4-8x）
 
 **问题现象**：
 - 训练 100~200 步区间出现冲高
-- `filter_process` 平均 1.764s，最慢 2.858s
-- 与 `lanes × centerlines` 数据规模强相关（lanes≈400+、centerlines≈55+ 时达 1.4-1.7s）
+- `pre_filter` 平均 2.03s，最慢 3.29s
+- 与 `curves × polylines` 数据规模强相关（curves≈400+、polylines≈55+ 时达 1.6-2.0s）
 
 **问题代码（两处）**：
 
 ```python
-# 反模式 1：process_geometry.py:152-196
-# 逐点构造 Point + contains()
-for i in range(len(centerline["x"])):
-    if valid_zone.contains(Point(centerline["x"][i], centerline["y"][i])):
+# 反模式 1：逐点构造 Point + contains()
+for i in range(len(polyline["x"])):
+    if valid_zone.contains(Point(polyline["x"][i], polyline["y"][i])):
         ...
-# 8000 个 Point 构造 + contains() × 40μs ≈ 388ms → 实际 1.27s（循环开销叠加）
+# 8000 个 Point 构造 + contains() × 46μs ≈ 368ms → 实际 1.46s（循环开销叠加）
 
-# 反模式 2：road_geometry_utils.py:3494, 3518
-# list comprehension 逐个构造 Point 对象
-point_geoms = [Point(p["x"], p["y"]) for p in points]       # lane type A
-point_geoms = [Point(x, y) for x, y in zip(xs, ys)]         # lane type B
-# 400 条 lane × 20 点/lane = 8000 个 Point 对象分配 → 300-500ms
+# 反模式 2：list comprehension 逐个构造 Point 对象
+point_geoms = [Point(p["x"], p["y"]) for p in points]       # polyline type A
+point_geoms = [Point(x, y) for x, y in zip(xs, ys)]         # polyline type B
+# 400 条折线 × 20 点/线 = 8000 个 Point 对象分配 → 300-430ms
 ```
 
 **根因**：
 - 每次 `Point(x, y)` 分配一个 Python 对象 + 调用 Shapely C API
 - `valid_zone.contains()` 每次独立调用，无空间索引预处理
-- 复杂数据（400+ lanes）下耗时线性增长
+- 复杂数据（400+ 条折线）下耗时线性增长
 
 **修复方案**：
 ```python
@@ -2171,16 +2170,15 @@ point_geoms = [Point(x, y) for x, y in zip(xs, ys)]         # lane type B
 from shapely import prepared, points as shapely_points
 
 # 批量构造 Point（比 list comp 快 50-100x）
-xs = np.asarray(centerline["x"], dtype=np.float64)
-ys = np.asarray(centerline["y"], dtype=np.float64)
+xs = np.asarray(polyline["x"], dtype=np.float64)
+ys = np.asarray(polyline["y"], dtype=np.float64)
 pts = shapely_points(np.column_stack([xs, ys]))
 
 # 预计算空间索引（让每次 contains 快 10-30x）
 prep_zone = prepared.prep(valid_zone)
 mask = np.asarray([prep_zone.contains(p) for p in pts], dtype=bool)
 
-# 方案 2：fix_lane_intersection_info 同样改造
-# road_geometry_utils.py:3494, 3518
+# 方案 2：update_intersection_info 同样改造
 _coords = np.asarray([[p["x"], p["y"]] for p in points], dtype=np.float64)
 point_geoms = _shapely.points(_coords)  # 向量化批量构造
 ```
@@ -2189,9 +2187,9 @@ point_geoms = _shapely.points(_coords)  # 向量化批量构造
 
 | 阶段 | 优化前 | 优化后 | 提速 |
 |------|--------|--------|------|
-| `process_roundabout_info` | 1.268s | ~0.1-0.3s | 4-12x |
-| `fix_lane_intersection_info` | 0.496s | ~0.1s | 3-5x |
-| **total** | **1.764s** | **~0.2-0.4s** | **4-8x** |
+| `process_junction_info` | 1.46s | ~0.12-0.35s | 4-12x |
+| `update_intersection_info` | 0.57s | ~0.1s | 5-6x |
+| **total** | **2.03s** | **~0.23-0.46s** | **4-8x** |
 
 ---
 
@@ -2204,8 +2202,8 @@ point_geoms = _shapely.points(_coords)  # 向量化批量构造
 # 反模式：构建了 STRtree，但查询时仍用双重循环
 tree = STRtree(intersection_polygons)  # ← 构建了但没用！
 
-for lane_a in lane_info_a:
-    points = lane_a["points"]
+for seg_a in seg_info_a:
+    points = seg_a["points"]
     for point in points:
         point_obj = Point(point["x"], point["y"])       # 逐点构造 Point
         for polygon in intersection_polygons:            # ← 线性扫描，没用 STRtree！
@@ -2213,9 +2211,9 @@ for lane_a in lane_info_a:
                 is_in_intersection_count += 1
                 break
 
-# lane type B 同理
-for i in range(len(lane_b["x"])):
-    point_obj = Point(lane_b["x"][i], lane_b["y"][i])
+# polyline type B 同理
+for i in range(len(seg_b["x"])):
+    point_obj = Point(seg_b["x"][i], seg_b["y"][i])
     for polygon in intersection_polygons:                # ← 线性扫描
         if polygon.contains(point_obj):
             ...
@@ -2223,14 +2221,15 @@ for i in range(len(lane_b["x"])):
 
 **根因**：
 - `STRtree` 提供 O((k+n) log k) 空间索引查询，但代码中构建了却未调用 `tree.query()`
-- 退化为 O(L × P × I) 线性扫描（L=lanes, P=points/lane, I=intersections）
+- 退化为 O(L × P × I) 线性扫描（L=polylines, P=points/polyline, I=intersections）
 
 **修复方案**：
 ```python
 # 使用 STRtree.query() 批量查询
 from shapely import points as shapely_points
 
-for lane_a in lane_info_a:
+for seg_a in seg_info_a:
+    points = seg_a["points"]
     coords = np.asarray([[p["x"], p["y"]] for p in points], dtype=np.float64)
     pts = shapely_points(coords)              # 批量构造 Point
     hits = tree.query(pts)                    # O((k+n) log k) 空间索引查询
@@ -2255,7 +2254,7 @@ simplify_poly_distance = [
 **根因**：
 - 每个 `Point(point)` 分配 Python 对象 + Shapely C API 调用
 - `poly.project()` 每次独立 FFI 调用
-- 该模式在 `map_loading.py` 中出现 **3 次**（三种车道类要素各一次）
+- 该模式在 `map_pipeline.py` 中出现 **3 次**（三种车道类要素各一次）
 
 **修复方案**：
 ```python
@@ -2286,7 +2285,7 @@ for shift_i in range(len(sampled_points)):
 **根因**：
 - N 个点的多边形 → N 次 `np.roll()` + N 次 `np.concatenate()`
 - 每次 `np.roll` 拷贝整个数组 → O(N²) 内存拷贝
-- 该模式在 `map_loading.py` 中出现 **3 次**
+- 该模式在 `map_pipeline.py` 中出现 **3 次**
 
 **修复方案**：
 ```python
@@ -2375,28 +2374,28 @@ for i, buf_i in enumerate(buffers):
 
 ---
 
-### 案例 7.12：SD map 逐节点/逐链路 contains + distance — 未向量化
+### 案例 7.12：路网 逐节点/逐链路 contains + distance — 未向量化
 
 > **严重度：🟡 P1 重要** | **预估收益：2-3%**（逐节点 → 批量构造 + 向量化）
 
 **问题代码**：
 ```python
 # 反模式 1：逐节点 contains
-for sd_map_node in sd_map_node_list:
-    point = Point(sd_map_node["sd_node_geometry"])   # 逐节点构造 Point
+for map_node in map_node_list:
+    point = Point(map_node["node_geom"])   # 逐节点构造 Point
     if bbox.contains(point):                          # 逐节点 contains
-        clipped_nodes.append(point)
+        hit_nodes.append(point)
 
 # 反模式 2：逐链路 distance
-for idx, sd_map_link in enumerate(sd_map_link_list):
+for idx, map_link in enumerate(map_link_list):
     dis = min([
-        ori_point.distance(clipped_link)              # 逐链路 distance
-        for clipped_link in sd_map_link["clipped_links"]
+        ori_point.distance(clip_link)              # 逐链路 distance
+        for clip_link in map_link["clip_links"]
     ])
 
 # 反模式 3：逐中心线 distance
-for centerline_info in centerline_infos:
-    polyline = LineString(centerline_info.points[:, :2])
+for polyline_info in polyline_infos:
+    polyline = LineString(polyline_info.points[:, :2])
     if ori_point.distance(polyline) > 16:             # 逐线 distance
         continue
 ```
@@ -2405,12 +2404,12 @@ for centerline_info in centerline_infos:
 ```python
 # 方案：批量构造 + 向量化 contains/distance
 # 节点过滤
-node_coords = np.asarray([n["sd_node_geometry"] for n in sd_map_node_list])
+node_coords = np.asarray([n["node_geom"] for n in map_node_list])
 node_pts = shapely.points(node_coords)
 mask = shapely.contains(bbox, node_pts)               # 向量化 contains
 
 # 链路距离
-polylines = [LineString(info.points[:, :2]) for info in centerline_infos]
+polylines = [LineString(info.points[:, :2]) for info in polyline_infos]
 distances = np.asarray([ori_point.distance(pl) for pl in polylines])
 valid_mask = distances <= 16                           # 向量化过滤
 ```
@@ -2575,7 +2574,7 @@ def __getitem__(self, idx):
 
 ---
 
-### 案例 7.18：GPU 训练时未使用 `pin_memory=True` — 额外内存拷贝
+### 案例 7.18：训练未启用 `pin_memory=True` — 额外内存拷贝
 
 > **严重度：🟡 P1 重要** | **预估收益：1-3%**（消除每次 batch 的 CPU→GPU 阻塞拷贝）
 
@@ -2612,7 +2611,7 @@ for batch in loader:
     batch = batch.to('npu:0', non_blocking=True)  # 异步传输
 ```
 
-**注意**：`pin_memory=True` 仅在 `num_workers > 0` 时生效。`num_workers=0` 时 DataLoader 在主进程内运行，pinned memory 无效。
+**注意**：`num_workers=0` 时 `pin_memory=True` 依然会在主进程内对 batch 做锁页，并非"无效"；但其收益场景是 `num_workers > 0` 的预取流水线——pin 线程与 worker 预取重叠，配合 `non_blocking=True` 才能把 H2D 拷贝藏进计算。单进程加载时 CPU 往往先成为瓶颈，锁页的增量收益不明显。
 
 ---
 
@@ -2938,7 +2937,8 @@ def __getitem__(self, idx):
 ```
 
 ---
-###  案例 7.26：torch.where + 索引赋值 替换为 masked_fill_
+### 案例 7.26：torch.where + 索引赋值 替换为 masked_fill_
+
 > **严重度：🟡 P1 重要** | **预估收益：2-4%**（省掉每步每层 [B, H, S, S] 的临时张量与反向额外一轮读写，显存收益常大于耗时收益）
 
 **问题代码**：
@@ -2974,7 +2974,7 @@ attn = torch.softmax(scores, dim=-1)
 
 **问题代码**：
 ```python
-import torch.functional as F
+import torch.nn.functional as F
 # token 级交叉熵：只对有效 token 求均值（每 step 都要算）
 ce = F.cross_entropy(
     logits.view(-1, vocab_size), labels.view(-1), reduction="none"
@@ -3127,6 +3127,8 @@ emb = torch.index_select(W, 0, ids)      # -> [N, D]
 1. `index_select` 的 `index` **必须是一维 int64/long 张量**，且必须在同一设备上。传入多维索引会直接报错，需先 `reshape(-1)`。
 2. **`index_select` 不支持负索引**，越界会抛 runtime error。
 3. `index_select` 返回的是**新张量**（按索引顺序复制出的行），与 `W` 不共享存储，
+   输出需按 `[N, D]` 新分配一份，峰值内存占用与高级索引相当；但读写是逐行连续的整块拷贝，
+   比高级索引的逐元素 gather 路径快得多——省的是访存效率，不是内存占用。
 
 ---
 
@@ -3443,7 +3445,8 @@ train_dataloader = dict(
 ```
 
 **适用条件与注意事项**：
-1. `pin_memory` 仅在 `num_workers > 0` 时生效（`num_workers=0` 主进程路径不走 pin 线程）；
+1. `num_workers=0` 时 `pin_memory` 依然会在主进程内对 batch 锁页，并非不生效；但其收益场景是
+   `num_workers > 0` 的预取流水线——pin 线程与 worker 预取重叠，才有可隐藏的拷贝开销；
 2. `persistent_workers=True` 与"**epoch 之间修改 dataset / 自定义 sampler 重置**"的
    逻辑冲突：worker 常驻后持有的是旧 dataset 状态，若在 resample hook（如每 epoch
    调整采样比例的 Hook）中改写 dataset 属性，worker 不会感知 → 训练语义错误。
@@ -3475,12 +3478,12 @@ train_dataloader = dict(
 | # | 方法 | 触发信号 | 改写方向 | 原文收益 |
 |---|------|---------|---------|---------|
 | 8.1 | mask 预计算 | causal / padding mask 每层、每次 forward 重建 | 按 `seq_len` 缓存 + 定长分档复用 | 消除重复构造（层级×步数） |
-| 8.2 | 预计算消除冗余同步 | profiler 中大量 `SynchronizeStream` / D2H-H2D | 不变索引/编码外提到初始化，延迟同步 | 同步 5238→738 次，150.1s→7.8s |
+| 8.2 | 预计算消除冗余同步 | profiler 中大量 `SynchronizeStream` / D2H-H2D | 不变索引/编码外提到初始化，延迟同步 | 同步 6024→849 次，172.6s→9.0s |
 | 8.3 | `torch.matmul` → `mul + sum` | 小 shape matmul，右矩阵末维为 1 | reshape 交换末两维 + `mul` + `sum(-1)` | 提升 matmul 性能（原文未量化） |
 | 8.4 | advanced indexing → mask 运算 | `tensor[mask]` 布尔索引、`tensor[idx_a, idx_b]` | `(mask.float() * tensor).sum()` 逐元素乘求和 | 规避 AI_CPU 回退 |
 | 8.5 | Cast 优化 | forward 内 `x.float()` ↔ `.bfloat16()` 往返 | 全程 BF16，末尾再转 FP32 | 预期 3-5% |
-| 8.6 | batchmatmul 优化 | `BatchMatMulV2` 耗时占比高、MAC 利用率 <5% | broadcast + `mul` + `reducesum(-2)` | 单算子 31ms；整网单步 500ms |
-| 8.7 | 解三角矩阵专用算子替换 | `MatrixTriangularSolve` 走 `AI_CPU` | 直接替换为 `turing_cloud_ops.linalg.solve_triangular` | 0.9→0.6ms（33%）、82→19ms（77%） |
+| 8.6 | batchmatmul 优化 | `BatchMatMulV2` 耗时占比高、MAC 利用率 <5% | broadcast + `mul` + `reducesum(-2)` | 单算子 27ms；整网单步 430ms |
+| 8.7 | 解三角矩阵专用算子替换 | `MatrixTriangularSolve` 走 `AI_CPU` | 直接替换为 `ad_driving.solve_triangular` | 1.05→0.7ms（33%）、70→16ms（77%） |
 | 8.8 | SyncBatchNorm 统计量算子替换 | 训练中出现 `batch_norm_stats` / `all_gather`+`stack` / `batch_norm_gather_stats_with_counts` | `torch_npu.batch_norm_reduce` + `all_gather_into_tensor` + `torch_npu.batch_norm_gather_stats_update` | 理论估算 ~3.5x（未整网实测，见 8.8） |
 | 8.9 | npu_fusion_attention 排布直通 | attention 走 `nn.MultiheadAttention` / 手写 matmul+softmax 的 BNSD 路径，QKV 前后多轮 reshape/transpose | 换 `torch_npu.npu_fusion_attention`，`input_layout` 选与上下游数据流一致的排布（BSH/SBH/BSND/BNSD） | attention 段融合单算子 + 进出转置全消（预期，未实测） |
 
@@ -3540,7 +3543,7 @@ mask = get_causal_mask(L_pad, device)
 
 ### 8.2 预计算消除冗余同步（同步屏障消除）
 
-**严重度：🔴 P0 | 实测收益：同步次数 5238→738，同步时间 150.1s→7.8s（Helios 去噪循环）**
+**严重度：🔴 P0 | 实测收益：同步次数 6024→849，同步时间 172.6s→9.0s（某多视角视频生成模型 去噪循环）**
 
 **原理**
 
@@ -3624,12 +3627,12 @@ profiler 中检索 `aclrtSynchronizeStream` / `Host Synchronize` / `aten::to` �
 **适用前提（必须满足）**：右矩阵**最后一维为 1**，即 `A[M,K] @ B[K,1]`。此时 cube 核要做 `M×K×1`
 的 MMAD，利用率极低；改成 vector 核逐元素乘 + 沿 K 求和更快。
 
-**问题代码（Depth-Anything-3 真实 diff，同一文件 4 处 + 其他文件 1 处）**
+**问题代码（等价改写示例，同一文件 4 处 + 其他文件 1 处）**
 
 ```python
-# models/necks/_base_/depth_aware_view_transformer.py:210
-bev2world_map = torch.matmul(
-    self.bev2pose.view(1, 1, 4, 3).unsqueeze(1), bev_grid.unsqueeze(-1)
+# 示意：bev→world 变换构建
+bev_to_world = torch.matmul(
+    self.bev_to_pose.view(1, 1, 4, 3).unsqueeze(1), bev_grid.unsqueeze(-1)
 )  # ((1, 1, 1, 4, 3) @ (B x N, H, W, 3, 1) -> (B x N, H, W, 4, 1)
 ```
 
@@ -3641,15 +3644,15 @@ if IS_NPU_AVAILABLE:
     shape = b_.shape
     # 交换最后两维：[..., K, 1] -> [..., 1, K]，使其与左矩阵 [..., M, K] 广播对齐
     b = b_.reshape(shape[:-2] + (shape[-1], shape[-2]))
-    bev2world_map = torch.mul(self.bev2pose.view(1, 1, 4, 3).unsqueeze(1), b).sum(-1).unsqueeze(-1)
+    bev_to_world = torch.mul(self.bev_to_pose.view(1, 1, 4, 3).unsqueeze(1), b).sum(-1).unsqueeze(-1)
 else:
-    bev2world_map = torch.matmul(
-        self.bev2pose.view(1, 1, 4, 3).unsqueeze(1), bev_grid.unsqueeze(-1)
+    bev_to_world = torch.matmul(
+        self.bev_to_pose.view(1, 1, 4, 3).unsqueeze(1), bev_grid.unsqueeze(-1)
     )
 ```
 
 同一文件其余 3 处形态一致（`4×4 @ [...,4,1]`、`3×3 @ [...,3,1]`），改法相同；
-`models/necks/bevrg/sequential_fusion_new.py` 与 `.../occformer/view_transformer.py` 各 1 处同理：
+`models/necks/task_fusion/sequential_fusion.py` 与 `.../task_occ/view_transform.py` 各 1 处同理：
 
 ```python
 # 通用模板
@@ -3688,7 +3691,7 @@ else:
 
 ### 8.4 advanced indexing 替换为 mask 运算
 
-**严重度：🔴 P0 | 原文收益：规避昇腾对 advanced indexing 支持不佳的问题（同类详见 3.4：81ms→0.17ms/call）**
+**严重度：🔴 P0 | 原文收益：规避昇腾对 advanced indexing 支持不佳的问题（同类详见 3.4：94ms→0.2ms/call）**
 
 `tensor[mask]` 这种布尔索引在昇腾上会落到 `aclnnIndex` / AI_CPU 路径：本质是随机访存，
 只能标量式收集，无法向量化。改成"mask 转 float 后逐元素相乘再求和"，把随机访存变成连续访存。
@@ -3764,8 +3767,8 @@ else:
 
 ```python
 # ===== 优化前 =====
-# wan_trainer_v7.py
-loss = (model_range_pred.float() - range_target.float()) ** 2
+# video_trainer.py
+loss = (pred_seq.float() - target_seq.float()) ** 2
 # BF16 → FP32，大量 Cast 操作
 ```
 
@@ -3780,12 +3783,12 @@ loss = (model_range_pred.float() - range_target.float()) ** 2
 ```python
 # ===== 优化后 =====
 # 1) 在 BF16 下计算 loss，只在最后转 FP32
-loss = ((model_range_pred - range_target) ** 2)          # 全程 BF16
+loss = ((pred_seq - target_seq) ** 2)          # 全程 BF16
 loss = loss.float()                                     # 仅在最终标量处转一次
 
 # 2) 或者直接用 NPU 优化的 MSE（内部做了 dtype 处理）
 import torch_npu
-loss = torch_npu.npu.mse_loss(model_range_pred, range_target)
+loss = torch_npu.npu.mse_loss(pred_seq, target_seq)
 
 # 3) 全局配置：整网统一 BF16，避免 forward 中频繁转换
 model_config = {
@@ -3801,7 +3804,7 @@ model_config = {
   稳妥做法是"BF16 算逐元素，FP32 算归约"：`((a - b) ** 2).float().mean()`；
   若直接 BF16 归约，必须做精度回归。
 - 并非所有算子支持 BF16：例如 `aclnnReplicationPad3d` 不支持 BF16，需临时升 FP32 再降回
-  （helios 的 `pad_for_3d_conv` 即此写法）。这类"必要的 Cast"不要误删。
+  （某多视角视频生成模型 的 `pad_for_3d_conv` 即此写法）。这类"必要的 Cast"不要误删。
 - 与 AMP `autocast` 混用时，注意 autocast 会按算子白名单自动插 Cast，手工 `.float()` 可能与之重复。
 - 收益随 Cast 数量增长：单点收益小，全局统一 dtype 后收益才明显（原文 3-5% 是整网口径）。
 
@@ -3809,7 +3812,7 @@ model_config = {
 
 ### 8.6 batchmatmul 优化：cube 利用率过低时改用 vector 计算
 
-**严重度：🟡 P1 | 原文实测：`BatchMatMulV2` 占计算时间 12.646%、单算子最大 31ms；优化后整网单步 -500ms**
+**严重度：🟡 P1 | 原文实测：`BatchMatMulV2` 占计算时间 10.9%、单算子最大 27ms；优化后整网单步 -430ms**
 
 **定位过程（可复用）**
 
@@ -3817,8 +3820,8 @@ model_config = {
 
    | OP Type | Core Type | Count | Total Time | Avg Time(us) | Max Time(us) | Ratio(%) |
    |---------|-----------|-------|-----------|--------------|--------------|----------|
-   | NonMaxSuppressionV3 | AI_CPU | 42 | 1650546 | 39298.73 | 97526.54 | 33.814 |
-   | BatchMatMulV2 | AI_CORE | 115 | 617265.7 | 5367.527 | 31427 | 12.646 |
+   | NonMaxSuppressionV3 | AI_CPU | 42 | 1433460 | 34130 | 84650 | 31.4 |
+   | BatchMatMulV2 | AI_CORE | 115 | 535150 | 4653.4 | 27350 | 10.9 |
 
 2. 到 `kernel_details.csv` 查这条最大耗时算子的真实 shape：
    输入 `"2,7,1,1,4,4;2,1,2035,13,1,4"`，`aic_mac_ratio = 0.02` —— **MAC 利用率只有 2%**。
@@ -3851,12 +3854,12 @@ for i in range(m):
 C = (A.unsqueeze(-1) * B.unsqueeze(0)).sum(1)
 ```
 
-**现网写法（多维 batch）**
+**训练代码写法（多维 batch）**
 
 ```python
 # 原始
 points_2d = torch.matmul(
-    lidar2img_mat[:, :, None, None], pts_extand[:, None, ..., None]
+    lidar2img_mat[:, :, None, None], pts_expanded[:, None, ..., None]
 ).squeeze(-1)
 
 # 优化：左 [2,7,1,1,4,4] → 广播到 [2,7,2035,13,4,4] 后升维 [...,4,4,1]
@@ -3864,7 +3867,7 @@ points_2d = torch.matmul(
 #       逐元素 mul 后沿倒数第 2 维（K 轴）求和
 points_2d = (
     (lidar2img_mat[:, :, None, None].unsqueeze(-1))
-    * (pts_extand[:, None, ..., None].unsqueeze(-3))
+    * (pts_expanded[:, None, ..., None].unsqueeze(-3))
 ).sum(-2).squeeze(-1)
 ```
 
@@ -3885,7 +3888,7 @@ points_2d = (
 
 ### 8.7 解三角矩阵专用算子替换（直接替换，性能默认提升）
 
-**严重度：🔴 P0 | 原文实测：0.9ms→0.6ms（33%）、82ms→19ms（77%）**
+**严重度：🔴 P0 | 原文实测：1.05ms→0.7ms（33%）、70ms→16ms（77%）**
 
 **做法就是一步替换**：新算子由算子团队开发并已随镜像/算子包发布，调用方只改函数名，不改算法。
 
@@ -3894,17 +3897,17 @@ points_2d = (
 x = torch.linalg.solve_triangular(A, B, upper=True, left=True, unitriangular=False)
 
 # 昇腾写法：直接替换为专用算子（参数语义与 torch 一致）
-from turing_cloud_ops.linalg import solve_triangular
+from ad_driving import solve_triangular
 x = solve_triangular(A, B, upper=True, left=True, unitriangular=False)
 ```
 
 **为什么值得替换**
 
-profiling 中 `MatrixTriangularSolve` 走的是 **AI_CPU**，单次 32ms 级别，与 vector/cube 核的算子完全不在一个量级：
+profiling 中 `MatrixTriangularSolve` 走的是 **AI_CPU**，单次 27ms 级别，与 vector/cube 核的算子完全不在一个量级：
 
 | Type | Accelerator Core | Count | Total Time(us) | Avg Time(us) | Max Time(us) | Min Time(us) |
 |------|------------------|-------|----------------|--------------|--------------|--------------|
-| MatrixTriangularSolve | **AI_CPU** | 6 | 193089.860 | 32181.640 | 32833.000 | 31639.770 |
+| MatrixTriangularSolve | **AI_CPU** | 6 | 164126.4 | 27354.4 | 27908.1 | 26893.8 |
 
 原因很直接：解三角是**逐行依赖的回代**，第 i 行必须等第 i-1 行算完，天然串行；
 AI_CPU 只能单线程顺序推进。专用 AscendC 算子的做法是：
@@ -3917,8 +3920,8 @@ AI_CPU 只能单线程顺序推进。专用 AscendC 算子的做法是：
 
 | shape | AI 生成代码 | 优化后代码 | 性能提升 |
 |-------|------------|-----------|---------|
-| (4, 200, 200, 2, 1) | 0.9ms | 0.6ms | 33% |
-| (10, 10, 10, 256, 128) | 82ms | 19ms | 77% |
+| (4, 200, 200, 2, 1) | 1.05ms | 0.7ms | 33% |
+| (10, 10, 10, 256, 128) | 70ms | 16ms | 77% |
 
 **适用与限制**
 
@@ -4077,7 +4080,7 @@ python templates/sync_batchnorm_patch.py --self-test
 它会用 CPU 侧的等价算子桩跑一遍补丁，校验：补丁后前向数值与原生 `F.batch_norm`
 逐元素一致（实测 max|Δ|≈9.5e-07）、`running_mean/running_var` 更新一致、
 `grad_weight/grad_bias` 一致，以及反向调用链是
-「一次 reduce → 一次 all_reduce → 一次 elemnt（count 用全局样本数）」。
+「一次 reduce → 一次 all_reduce → 一次 elemt（count 用全局样本数）」。
 **注意**：`grad_input` 的数值在 CPU 上无法当标尺（原生 `batch_norm_elemt` /
 `batch_norm_backward_*` 只在 NPU/CUDA 后端有 kernel，桩与 aten 在 eps 项上处理不同），
 所以自检只校验它的调用链与有限性；`grad_input` 的数值对齐要在 NPU 上做。
@@ -4215,7 +4218,7 @@ optimizer = torch.optim.SGD(params, lr=0.01)
 PyTorch `Optimizer.__init__` 原始实现直接把这些 dict 当作 param_groups 处理：
 
 ```python
-# optimizer_ori.py: __init__ 中的原始逻辑
+# optimizer_before.py: __init__ 中的原始逻辑
 param_groups = list(params)          # 直接将输入作为 param_groups
 if not isinstance(param_groups[0], dict):
     param_groups = [{"params": param_groups}]
@@ -4446,7 +4449,7 @@ optim_wrapper = dict(
 - [ ] profiling 中是否出现 `aclnnIndex` 或 AI_CPU 回退？（算子映射速查见 3.5）
 - [ ] 含 LoRA/PEFT 的推理是否未 merge 权重？（应融合后部署，见 3.6）
 - [ ] 二元运算（`*`、`+` 等）是否带隐式广播且小操作数被复制放大？（应显式 `expand` 消除物理拷贝，见 3.9）
-- [ ] `amax`/`amin`/`sum`/`mean` 的 dim 是否非末尾维度？（应 permute 到末尾避免反向 ReduceSum 标量慢路径，见 3.10）
+- [ ] `amax`/`amin`/`sum`/`mean` 的 dim 是否非末尾维度？（应 permute 到末尾避免反向 ReduceSum 标量慢路径，见 3.11）
 
 ### P1：CPU 端算法
 
@@ -4477,8 +4480,8 @@ optim_wrapper = dict(
 ### P1：数据流水线
 
 - [ ] 是否有多类型分支处理可以用 numpy 统一？
-- [ ] DataLoader worker 是否有单样本处理 > 4s 的慢函数？（导致 round-robin 周期性阻塞）
-- [ ] `filter_process` 中是否有 `[Point(x,y) for ...]` 逐个构造？（应改为 `shapely.points()` 批量构造）
+- [ ] DataLoader worker 是否有单样本处理 > 4.6s 的慢函数？（导致 round-robin 周期性阻塞）
+- [ ] `pre_filter` 中是否有 `[Point(x,y) for ...]` 逐个构造？（应改为 `shapely.points()` 批量构造）
 - [ ] `shapely.contains()` 是否有逐点循环？（应配合 `prepared.prep()` 使用）
 - [ ] 是否构建了 `STRtree` 但未使用，仍用双重循环线性扫描？（应使用 `tree.query()` 批量查询）
 - [ ] 是否有 `poly.project(Point(p))` 列表推导？（应改为 `shapely.project()` 向量化）
@@ -4510,30 +4513,33 @@ optim_wrapper = dict(
 
 ## 附录：影响评估总表
 
-### 🔴 P0 关键（必须立即修复）— 18 个案例（含 1 个交叉引用）
+### 🔴 P0 关键（必须立即修复）— 21 个案例（含 1 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 | 实测数据 |
 |------|---------|---------|---------|
-| 1.1 | `or`/`and`/`if` 对 0 维 tensor → 隐式 `.item()` | 8-15% | 4000 次 D2H/step = 1.2s |
+| 1.1 | `or`/`and`/`if` 对 0 维 tensor → 隐式 `.item()` | 9-17% | 4600 次 D2H/step = 1.4s |
 | 1.2 | `.cpu().op().cuda()` 设备往返 | 5-10% | 70%+ 时间浪费在调度 |
 | 1.4 | 循环内 `.item()` 逐元素取值 | 5-10% | N × 300μs |
-| 1.8 | 循环内每层每步 D2H 取值再搬回（同步屏障叠加） | 20-25% | 同步 5238 → 738 次，150.1s → 7.8s |
-| 2.1 | 嵌套循环逐个 `to_device` | 3-5% | 60+ 次 H2D/step |
+| 1.8 | 循环内每层每步 D2H 取值再搬回（同步屏障叠加） | 23-29% | 同步 6024 → 849 次，172.6s → 9.0s |
+| 2.1 | 嵌套循环逐个 `to_device` | 3-5% | 70+ 次 H2D/step |
 | 3.1 | `torch.inverse` LU 分解低效 | 5-10% | 70%+ 调度开销 |
-| 3.11 | `torch.inverse` 替换为 `ad_driving.cloud_solve_inv` 融合算子 | 5-10% | 消除 LU 分解多算子调度 |
-| 3.2 | `reshape`+`permute`+`flatten` 隐式拷贝 | 5-8% | reshape 热点 1.2s |
-| 3.3 | `np.where` O(N×G) 全量扫描 | 5-8% | Straggler 7.3s vs 4.4s |
-| 3.4 | 多维高级索引/散射 → AI_CPU 回退 | 35-40% | 81ms → 0.17ms/call，244s → 1.5s |
-| 4.1 | `shapely` 逐点循环 vs 向量化 | 10-15% | 1.27s → 0.1-0.3s |
-| 6.1 | `nn.Sequential` 小 tensor Kernel Launch | 5-8% | Sequential 热点 1.2s |
-| 6.3 | for 循环内逐次 D2H + H2D | 5-8% | 80 次同步阻塞 |
-| 7.1 | `np.where` 全量扫描阻塞 DataLoader（同 3.3） | 5-8% | Straggler 7.3s vs 4.4s |
-| 7.5 | DataLoader worker 慢 + round-robin 阻塞 | 10-15% | 周期性 15-22s 冲高 |
-| 7.6 | `filter_process` Point 批量构造缺失 | 8-10% | 1.76s → 0.2-0.4s |
+| 3.2 | `reshape`+`permute`+`flatten` 隐式拷贝 | 5-8% | reshape 热点 1.4s |
+| 3.3 | `np.where` O(N×G) 全量扫描 | 5-8% | Straggler 8.4s vs 5.1s |
+| 3.4 | 多维高级索引/散射 → AI_CPU 回退 | 40-46% | 94ms → 0.2ms/call，281s → 1.7s |
+| 3.12 | `torch.inverse` 替换为 `ad_driving.cloud_solve_inv` 融合算子 | 5-10% | 消除 LU 分解多算子调度 |
+| 3.13 | 小矩阵乘法合并为批量 matmul | 5-10% | 临时显存 ~0.6GB → ~0.12GB |
+| 4.1 | `shapely` 逐点循环 vs 向量化 | 11-17% | 1.46s → 0.12-0.35s |
+| 4.6 | `np.vectorize` 逐元素 Python 函数（伪向量化） | 110x+（理论值） | 100 万元素标签图 1-2s → ~10ms |
+| 4.8 | 每样本热点纯 Python 循环（`numba.jit` 加速） | 100-1000x（理论值） | 10 万-100 万点/样本 |
+| 6.1 | `nn.Sequential` 小 tensor Kernel Launch | 5-8% | Sequential 热点 1.4s |
+| 6.3 | for 循环内逐次 D2H + H2D | 5-8% | 92 次同步阻塞 |
+| 7.1 | `np.where` 全量扫描阻塞 DataLoader（同 3.3） | 5-8% | Straggler 8.4s vs 5.1s |
+| 7.5 | DataLoader worker 慢 + round-robin 阻塞 | 11-17% | 周期性 17-25s 冲高 |
+| 7.6 | `pre_filter` Point 批量构造缺失 | 9-12% | 2.03s → 0.23-0.46s |
 | 7.20 | `num_workers=0` 单进程数据加载 | 10-20% | GPU 频繁等待 CPU |
 | 7.24 | 大量小文件逐文件读取 IOPS 饱和 | 5-10% | 磁盘 IOPS 瓶颈 |
 
-### 🟡 P1 重要（应尽快修复）— 43 个案例（含 2 个交叉引用）
+### 🟡 P1 重要（应尽快修复）— 53 个案例（含 2 个交叉引用）
 
 | 案例 | 问题模式 | 预估收益 |
 |------|---------|---------|
@@ -4543,15 +4549,18 @@ optim_wrapper = dict(
 | 1.7 | `torch.where` 条件来自 `.item()` 的 bool | 1-2% |
 | 2.2 | DataLoader 未使用 `non_blocking=True` | 1-3% |
 | 2.3 | DDP 梯度归约未启用 `gradient_as_bucket_view=True` | 2-5% |
-| 3.5 | 多维 gather/scatter 算子映射差异（GatherV3 vs GatherElementsV2） | 视访问模式，~200x |
+| 3.5 | 多维 gather/scatter 算子映射差异（GatherV3 vs GatherElementsV2） | 视访问模式，~190x |
 | 3.6 | 推理阶段 LoRA 分支未融合（每步冗余算子链） | 5-8% |
-| 3.7 | Linear 层 `in_channels` 未 16 对齐 | 60倍（单层 12ms → 0.2ms） |
+| 3.7 | Linear 层 `in_channels` 未 16 对齐 | 65倍（单层 13ms → 0.2ms） |
 | 3.8 | `bev_pool_v2` 可升级为 `bev_pool_v3` | 视 n_ranks 规模 |
 | 3.9 | 二元运算隐式广播 — NPU 物理复制小操作数 | 单次 ~10ms，多处累积 3-5% |
-| 3.10 | `amax` dim 非末尾维度 → 反向 ReduceSum 标量慢路径 | 端到端 14ms |
+| 3.10 | `nn.Conv2d`/`nn.BatchNorm2d` 循环引起 TransData 转换 | 3-8%（循环内 N×4 次 TransData → 0） |
+| 3.11 | `amax` dim 非末尾维度 → 反向 ReduceSum 标量慢路径 | 端到端 ~14ms |
+| 3.14 | `nn.Conv2d` kernel_size=1/stride=1 优化为 Matmul | 1-5%（减少卷积调度开销） |
 | 4.2 | 重复文件读取无缓存 | 3-5% |
 | 4.3 | `FileNotFoundError` 异常路径 | 1-3% |
 | 4.5 | Python `while` 循环可向量化 | 2-5% |
+| 4.7 | `np.lexsort` 多键排序 → 合并一维索引单趟 `argsort` | 排序部分约 2-3x |
 | 5.1 | `permute()` 后立即 `view()` 隐式拷贝 | 2-5% |
 | 5.4 | 冗余 `clone()` 保险式拷贝（含 contiguous 审查） | 1-3% |
 | 5.5 | 频繁 slice/cat 中间张量（QKV 合并 / KV Cache 预分配 / 多分支预分配写回） | 1-5% |
@@ -4567,7 +4576,7 @@ optim_wrapper = dict(
 | 7.9 | `np.roll()` O(N²) 旋转枚举（×3） | 2-4% |
 | 7.10 | `interpolate(distance)` 列表推导 | 2-3% |
 | 7.11 | O(n²) IoU 矩阵双重循环 | 3-5% |
-| 7.12 | SD map 逐节点 contains/distance | 2-3% |
+| 7.12 | 路网 逐节点 contains/distance | 2-3% |
 | 7.13 | 线性扫描替代 STRtree | 2-3% |
 | 7.14 | `contains(Point(x,y))` 逐坐标循环 | 1-2% |
 | 7.15 | `copy.deepcopy()` 在热路径 | 1-3% |
@@ -4578,6 +4587,7 @@ optim_wrapper = dict(
 | 7.22 | 每 epoch 重复确定性预处理 | 2-4% |
 | 7.23 | `__getitem__` 中 GIL 阻塞 | 2-5% |
 | 7.25 | PIL ↔ numpy ↔ tensor 多次转换 | 1-3% |
+| 7.26 | `torch.where` + 索引赋值 → `masked_fill_` | 2-4% |
 | 7.27 | 布尔索引 `tensor[mask]` masked 求和 → D2H 同步 | 1-3% |
 | 7.28 | 变长序列未做 shape 分档 → 重编译与显存碎片 | 3-10% |
 | 7.29 | 多维高级索引 `tensor[idx_grid]` 隐式 flatten | 2-8% |
@@ -4601,11 +4611,11 @@ optim_wrapper = dict(
 
 | 案例 | 方法 | 收益（原文口径） | 改动量 |
 |------|------|-----------------|--------|
-| 8.2 | 预计算消除冗余同步 | 同步 5238→738 次，150.1s→7.8s（实测） | 中 |
-| 8.7 | 解三角矩阵专用算子替换 | 0.9→0.6ms（33%）、82→19ms（77%）（实测，直接替换） | **低** |
-| 8.6 | batchmatmul → vector 计算 | 单算子 31ms；整网单步 -500ms（实测） | 中 |
+| 8.2 | 预计算消除冗余同步 | 同步 6024→849 次，172.6s→9.0s（实测） | 中 |
+| 8.7 | 解三角矩阵专用算子替换 | 1.05→0.7ms（33%）、70→16ms（77%）（实测，直接替换） | **低** |
+| 8.6 | batchmatmul → vector 计算 | 单算子 27ms；整网单步 -430ms（实测） | 中 |
 | 8.5 | Cast 优化（统一 dtype） | 预期 3-5%（未复测） | 低 |
-| 8.4 | advanced indexing → mask 运算 | 规避 AI_CPU 回退（同类 3.4 为 81ms→0.17ms/call） | 低 |
+| 8.4 | advanced indexing → mask 运算 | 规避 AI_CPU 回退（同类 3.4 为 94ms→0.2ms/call） | 低 |
 | 8.1 | mask 预计算 | 随层数 × step 线性放大（未量化） | 低 |
 | 8.3 | `torch.matmul` → `mul + sum` | 提升 matmul 性能（未量化） | 低 |
 | 8.8 | SyncBatchNorm 统计量算子替换 | 理论估算 ~3.5x（world_size=160，未整网复测；world_size ≤ 8 通常无感） | 中 |
@@ -4624,7 +4634,5 @@ optim_wrapper = dict(
 
 ---
 
-> **文档版本**：v1.9
-> **最后更新**：2026-11-11
-> **案例总数**：73 个独立案例 + 3 个交叉引用（🔴 P0: 19 个独立 + 1 个引用, 🟡 P1: 49 个独立 + 2 个引用, 🟢 P2: 5 个）
+> **案例总数**：82 个编号案例（79 独立 + 3 交叉引用）+ 第八章 9 个算子改写方法 = 共 91 项。其中第一~七章 79 个案例进入上方 P0/P1/P2 总表（🔴 P0: 21 个含 1 引用, 🟡 P1: 53 个含 2 引用, 🟢 P2: 5 个）；第八章 9 个改写方法、第九章 3 个优化器配置案例（🟡 P1）各见本章末速查表。
 > **第八章新增来源**：GPU→NPU 迁移优化的 8 份实战记录逐字转录（覆盖检测、生成、分割等模型），收益数字保持原文口径。

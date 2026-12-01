@@ -5,7 +5,7 @@
 注入方式: monkey-patch 方法（零侵入，无需修改用户类或替换 Compose）
 日志标签:
   Dataset: [WORKER SLOW] [WORKER TASK DETAIL] [WORKER DATA INFO]
-  Compose: [IO DETAIL] [LD_TRANSFORMS]
+  Compose: [IO DETAIL] [TASK_TRANSFORMS]
 
 使用方式:
   1. 通过 inject_debug_hooks.py 统一注入（推荐）:
@@ -45,7 +45,7 @@ def _get_rank():
 
 
 # ============================================================================
-# Part 1: Compose monkey-patch → [IO DETAIL] [LD_TRANSFORMS]
+# Part 1: Compose monkey-patch → [IO DETAIL] [TASK_TRANSFORMS]
 # ============================================================================
 
 _compose_patched = False
@@ -57,7 +57,7 @@ def patch_compose(compose_cls=None):
     注入方式: monkey-patch（保存原始 __call__ 引用并替换）
     日志标签:
       [IO DETAIL]      单个 transform > 1.0s（最多 30 次）
-      [LD_TRANSFORMS]  pipeline 级汇总（total >= 0.5s）
+      [TASK_TRANSFORMS]  pipeline 级汇总（total >= 0.5s）
 
     Args:
         compose_cls: Compose 类。None 时使用 mmengine.dataset.Compose。
@@ -121,9 +121,9 @@ def patch_compose(compose_cls=None):
                 if total < 0.5:
                     return
                 parts = [f"{n}={dt:.2f}s" for n, dt in summary if dt >= 0.01]
-                print(f"[{pipeline_name.upper().replace('_DATA_PIPELINE', '')}_TRANSFORMS] "
+                print(f"[TASK_TRANSFORMS] "
                       f"rank={rank:2d} pid={pid:6d} idx={idx:5d} "
-                      f"{pipeline_name}_total={total:.2f}s "
+                      f"pipeline={pipeline_name} total={total:.2f}s "
                       f"breakdown=[{' '.join(parts)}]")
             self.print_timing_summary = _print_timing_summary
 
@@ -353,8 +353,8 @@ def _detect_pipeline_names(dataset_instance):
         dict: {
             'io': 'data_pipeline',       # IO pipeline 属性名
             'tasks': {                    # Task pipeline 属性名映射
-                'od_data_pipeline': 'od_data_pipeline',
-                'ld_data_pipeline': 'ld_data_pipeline',
+                'det_data_pipeline': 'det_data_pipeline',
+                'lane_data_pipeline': 'lane_data_pipeline',
                 ...
             },
             'pack': 'data_package_pipeline'  # Pack pipeline 属性名
@@ -371,9 +371,9 @@ def _detect_pipeline_names(dataset_instance):
 
     # 检测 Task pipelines
     task_pipeline_attrs = [
-        'od_data_pipeline', 'ld_data_pipeline',
-        'tl_data_pipeline', 'ts_data_pipeline',
-        'db_data_pipeline', 'task_pipeline',
+        'det_data_pipeline', 'lane_data_pipeline',
+        'map_data_pipeline', 'traj_data_pipeline',
+        'boundary_data_pipeline', 'task_pipeline',
     ]
     for attr in task_pipeline_attrs:
         if hasattr(dataset_instance, attr):
@@ -413,9 +413,9 @@ def _describe_data_complexity(data, max_items=5):
 
     # 提取 anno_labels 中的 shape 信息
     anno = data.get('anno_labels')
-    if isinstance(gt, dict):
+    if isinstance(anno, dict):
         anno_parts = []
-        for k, v in gt.items():
+        for k, v in anno.items():
             try:
                 if hasattr(v, 'shape'):
                     nz = 0

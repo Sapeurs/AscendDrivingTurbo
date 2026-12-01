@@ -62,6 +62,8 @@ WORKER_SLOW_THRESHOLD = float(os.environ.get("DEBUG_WORKER_SLOW_THRESHOLD", "3.0
 _injected = False
 _injected_level = None
 _patch_registry = {}  # {name: (orig_fn, patched_fn)} 用于回滚
+_head_hooks = []      # L3 head forward-hook handles（inject 时登记，rollback 时移除）
+_sbn_handles = []     # SyncBatchNorm forward-hook handles
 
 
 # ============================================================================
@@ -90,33 +92,6 @@ def _get_rank():
 def _register_patch(name, orig_fn, patched_fn):
     """注册 patch 记录，用于回滚"""
     _patch_registry[name] = (orig_fn, patched_fn)
-
-
-def _detect_loop_class():
-    """自动探测训练循环类。
-
-    探测顺序:
-    1. mmengine.runner.loops.TrainLoop（标准 mmengine）
-    2. 用户自定义 Loop（继承 BaseLoop 且包含 train_step 调用）
-    """
-    # 尝试标准 mmengine TrainLoop
-    try:
-        from mmengine.runner import TrainLoop
-        return TrainLoop
-    except ImportError:
-        pass
-
-    # 尝试自定义 Loop
-    try:
-        from mmengine.runner import BaseLoop
-        for cls in BaseLoop.__subclasses__():
-            # 检查是否有 run_iter 方法（训练循环的标志）
-            if hasattr(cls, 'run_iter') and hasattr(cls, 'run_epoch'):
-                return cls
-    except ImportError:
-        pass
-
-    return None
 
 
 def _detect_dataset_classes():
@@ -218,7 +193,8 @@ def _register_sbn_hooks_entry(model):
         model: 训练模型
     """
     from train_loop_debug import register_sbn_hooks
-    register_sbn_hooks(model)
+    global _sbn_handles
+    _sbn_handles.extend(register_sbn_hooks(model))
     print("[DEBUG HOOKS] L1: SBN hooks registered", flush=True)
 
 
@@ -229,7 +205,7 @@ def _register_sbn_hooks_entry(model):
 def _patch_compose():
     """Monkey-patch Compose.__call__，添加 transform 级计时。
 
-    日志标签: [IO DETAIL] [LD_TRANSFORMS]
+    日志标签: [IO DETAIL] [TASK_TRANSFORMS]
     """
     from dataset_debug import patch_compose as _do_patch
     _do_patch()
@@ -256,7 +232,7 @@ def _patch_dataset(dataset_cls=None):
 def _register_head_hooks_entry(model, head_configs=None):
     """为模型 head 注册 forward timing hooks。
 
-    日志标签: [HEAD HOOK] [HEAD TIMING]
+    日志标签: [HEAD HOOK]（数据）、[HEAD_TIMING]（状态）
 
     Args:
         model: 训练模型
@@ -264,6 +240,8 @@ def _register_head_hooks_entry(model, head_configs=None):
     """
     from head_timing_debug import patch_head_timing
     timings, hooks = patch_head_timing(model, head_configs)
+    global _head_hooks
+    _head_hooks.extend(hooks)
     print(f"[DEBUG HOOKS] L3: {len(hooks)//2} head hooks registered", flush=True)
     return timings, hooks
 
@@ -378,22 +356,39 @@ def rollback():
     """回滚所有 monkey-patch，恢复原始函数。
 
     通常在测试完成后调用，确保不影响后续运行。
+    逐一调用各模块的模块级回滚函数（未注入/未提供的自动跳过），
+    移除 forward hook 句柄，最后清理通用注册表。
     """
-    global _injected, _injected_level
+    global _injected, _injected_level, _head_hooks, _sbn_handles
 
-    for name, (orig_fn, patched_fn) in _patch_registry.items():
+    def _try(mod_name, fn_name, *args):
         try:
-            # 尝试恢复
-            if hasattr(orig_fn, '__self__'):
-                # bound method
-                setattr(orig_fn.__self__, orig_fn.__func__.__name__, orig_fn)
-            else:
-                # function or unbound method
-                pass  # 需要知道原始赋值位置
-            print(f"[DEBUG HOOKS] Rolled back: {name}", flush=True)
+            import importlib
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, fn_name, None)
+            if fn is not None:
+                fn(*args)
         except Exception as e:
-            print(f"[DEBUG HOOKS] Rollback failed for {name}: {e}",
+            print(f"[DEBUG HOOKS] Rollback {mod_name}.{fn_name} skipped: {e}",
                   flush=True)
+
+    _try("train_loop_debug", "rollback_train_loop")
+    _try("train_loop_debug", "rollback_queue_monitoring")
+    _try("train_loop_debug", "rollback_dataloader_iter_monitoring")
+    _try("train_step_debug", "rollback_train_step")
+    _try("fetch_worker_debug", "rollback_fetcher")
+    _try("fetch_worker_debug", "rollback_worker_loop")
+    _try("dataset_debug", "rollback_compose")
+    _try("dataset_debug", "rollback_dataset")
+    if _head_hooks:
+        _try("head_timing_debug", "rollback_head_hooks", _head_hooks)
+        _head_hooks = []
+    for _h in _sbn_handles:
+        try:
+            _h.remove()
+        except Exception:
+            pass
+    _sbn_handles = []
 
     _patch_registry.clear()
     _injected = False

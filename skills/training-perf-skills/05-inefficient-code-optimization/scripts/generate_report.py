@@ -4,9 +4,15 @@
 Generate Report - 低效代码优化汇总报告生成脚本
 
 功能:
-  1. 读取基线日志和各方案的统计结果
-  2. 生成 Markdown 格式的汇总对比报告
+  1. 扫描 --results-dir 下的 .json 统计文件（按文件名排序），取第一个含
+     "平均 time (s)" 的文件作为基线，其余文件相对该基线计算收益
+  2. 生成 Markdown 格式的汇总对比报告（收益 > 1% 判为"保留"，否则"低收益"）
   3. 推荐最优方案
+
+注意:
+  --baseline-log 仅原样写入报告头部作为溯源引用，脚本不会解析该文件；
+  真正的基线数值来自 results-dir 中按文件名排序的第一个 JSON
+  （通常由 parse_log.py 产出，如 stats_baseline.json → stats_方案1.json ...）。
 
 用法:
   python generate_report.py \\
@@ -101,8 +107,11 @@ def generate_report(baseline_log, plans, output_path):
 
 def main():
     parser = argparse.ArgumentParser(description="低效代码优化汇总报告生成")
-    parser.add_argument("--baseline-log", required=True, help="基线日志文件路径")
-    parser.add_argument("--results-dir", required=True, help="各方案统计结果目录")
+    parser.add_argument("--baseline-log", required=True,
+                        help="基线日志文件路径（仅写入报告头部作溯源引用，不参与统计；"
+                             "实际基线=results-dir 中按文件名排序的第一个 JSON）")
+    parser.add_argument("--results-dir", required=True,
+                        help="各方案统计结果目录（按文件名排序，第一个 JSON 即基线）")
     parser.add_argument("--output", default="./reports/低效代码优化汇总报告.md", help="输出报告路径")
 
     args = parser.parse_args()

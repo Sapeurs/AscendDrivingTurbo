@@ -1,7 +1,7 @@
 """
 模板：通信与显存优化对比报告
 ==============================
-使用方法: 基于 Phase 4 效果评估结果，填充以下模板生成报告。
+使用方法: 基于 Phase 3 效果评估结果，填充以下模板生成报告。
 集成 Skill 07「step数据对比工具」生成的 Excel 数据。
 """
 
@@ -400,20 +400,20 @@ COMM_MEM_EXECUTION_CONFIRM_TEMPLATE = """
 │ [ ] 1. HCCL_ALGO 不设置，训练 {train_steps} 步，取回日志（log_E1）      │
 │ [ ] 2. HCCL_ALGO=level0:ring;level1:H-D_R，训练 {train_steps} 步，     │
 │      取回日志（log_E2）                                                 │
-│ [ ] 3. 使用 Skill 03 对比 log_E1 vs log_E2                            │
+│ [ ] 3. 使用 Skill 07 对比 log_E1 vs log_E2                            │
 │                                                                      │
 │ === 通信优化 · 实验二：HCCL_INTRA_PCIE_ENABLE 对比 ===                  │
 │ [ ] 4. HCCL_INTRA_PCIE_ENABLE=0，训练 {train_steps} 步，取回日志       │
 │      （log_F1）                                                        │
 │ [ ] 5. HCCL_INTRA_PCIE_ENABLE=1，训练 {train_steps} 步，取回日志       │
 │      （log_F2）                                                        │
-│ [ ] 6. 使用 Skill 03 对比 log_F1 vs log_F2                            │
+│ [ ] 6. 使用 Skill 07 对比 log_F1 vs log_F2                            │
 │                                                                      │
 │ === 通信优化 · 实验三：HCCL_BUFFSIZE 对比 ===                           │
 │ [ ] 7. HCCL_BUFFSIZE=25，训练 {train_steps} 步，取回日志（log_A）       │
 │ [ ] 8. HCCL_BUFFSIZE=128，训练 {train_steps} 步，取回日志（log_B）      │
 │ [ ] 9. HCCL_BUFFSIZE=512，训练 {train_steps} 步，取回日志（log_C）      │
-│ [ ] 10. 使用 Skill 03 对比 log_A / log_B / log_C                      │
+│ [ ] 10. 使用 Skill 07 对比 log_A / log_B / log_C                      │
 │                                                                      │
 │ === 显存优化部分 ===                                                   │
 │ [ ] 11. 设置 DDP 配置（bucket_cap_mb=25）                              │
@@ -423,7 +423,7 @@ COMM_MEM_EXECUTION_CONFIRM_TEMPLATE = """
 │ [ ] 15. 重复步骤 12（bucket_cap_mb=256），取回日志（log_D4）            │
 │ [ ] 16. 叠加显存管理参数（PYTORCH_NPU_ALLOC_CONF 等）                   │
 │ [ ] 17. 启动训练（{train_steps} 步），取回日志（log_mem_opt）           │
-│ [ ] 18. 使用 Skill 03 生成多组对比 Excel                                │
+│ [ ] 18. 使用 Skill 07 生成多组对比 Excel                                │
 │                                                                      │
 │ === 报告生成 ===                                                       │
 │ [ ] 19. 生成通信优化对比报告（含实验一/二/三）                           │

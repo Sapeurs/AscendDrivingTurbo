@@ -225,136 +225,23 @@ def _profiled_mm_ddp_train_step(self, data, optim_wrapper):
 
 # ============================================================================
 # 增强 L1 标签: [FORWARD_HOOK] [BACKWARD_SPLIT] [GRAD_NORM] [BACKWARD_BARRIER]
-# 以下代码需要在 _profiled_mm_ddp_train_step 内按需调用
+#
+# 以上标签为按需启用的扩展诊断，注入思路（详见 SKILL.md §1.3 注入点总览）:
+#   [FORWARD_HOOK]   — 采样步为模型子模块临时注册 forward/pre hook，
+#                      forward 结束后移除并打印 top-N 耗时
+#   [BACKWARD_SPLIT] — backward 前对首个参数 register_post_accumulate_grad_hook，
+#                      以最后一次 hook 时间拆分 autograd 与 allreduce_tail
+#   [GRAD_NORM]      — backward 后、step 前计算全参数梯度 L2 norm，
+#                      与 clip_grad 阈值比较输出 clipped 状态
+#   [BACKWARD_BARRIER] — backward 后 all_gather 各 rank backward 耗时，
+#                        输出 max/min/gap/straggler_rank
+#
+# 日志格式示例:
+#   [FORWARD_HOOK] rank= 0 step=   50 backbone=0.823s neck=0.234s <head_a>=0.456s ...
+#   [BACKWARD_SPLIT] rank= 0 step=   50 autograd=3.210s allreduce_tail=0.010s hook_fired=YES
+#   [GRAD_NORM] rank= 0 step=   50 grad_norm=12.34 threshold=10.0 clipped=YES
+#   [BACKWARD_BARRIER] rank= 0 step=   50 max=4.300s min=3.100s gap=1.200s straggler_rank=3
 # ============================================================================
-
-# ────────────────────────────────────────────────────────────────────────────
-# [FORWARD_HOOK] 模型子模块 forward 耗时（register_forward_hook，零侵入）
-# ────────────────────────────────────────────────────────────────────────────
-# 使用方式: 在 forward 前注册 hook，forward 后移除
-# 注入位置: _profiled_mm_ddp_train_step 中 forward 前后
-#
-# _fwd_hook_timings = {}
-# _fwd_hook_handles = []
-#
-# def _make_fwd_hook(name):
-#     def _hook_fn(module, input, output):
-#         _t = _tmod.time()
-#         _dt = _t - getattr(module, '_fwd_hook_start', _t)
-#         _fwd_hook_timings[name] = _dt
-#     return _hook_fn
-#
-# def _register_fwd_hooks(model):
-#     for name, mod in model.named_modules():
-#         if name and isinstance(mod, torch.nn.Module):
-#             def _pre_hook(module, inputs, _name=name):
-#                 module._fwd_hook_start = _tmod.time()
-#             h = mod.register_forward_hook(_make_fwd_hook(name))
-#             _fwd_hook_handles.append(h)
-#             mod.register_forward_pre_hook(
-#                 lambda m, i, _n=name: setattr(m, '_fwd_hook_start', _tmod.time())
-#             )
-#     return _fwd_hook_handles
-#
-# # 在 forward 前:
-# if _do_log:
-#     _handles = _register_fwd_hooks(self.module)
-# losses = self._run_forward(data, mode='loss')
-# if _do_log:
-#     for h in _handles:
-#         h.remove()
-#     _top5 = sorted(_fwd_hook_timings.items(), key=lambda x: -x[1])[:5]
-#     _timing_str = " ".join(f"{n}={t:.3f}s" for n, t in _top5)
-#     print(f"[FORWARD_HOOK] rank={_rank:2d} step={_step_cnt:5d} {_timing_str}")
-#
-# 日志格式:
-# [FORWARD_HOOK] rank= 0 step=   50 backbone=0.823s neck=0.234s det_head=0.456s ...
-
-# ────────────────────────────────────────────────────────────────────────────
-# [BACKWARD_SPLIT] autograd vs allreduce_tail 拆分
-# （register_post_accumulate_grad_hook，零侵入）
-# ────────────────────────────────────────────────────────────────────────────
-# 使用方式: backward 前注册 post_accumulate_grad_hook，backward 后读取时间
-# 注入位置: optim_wrapper.backward() 前后
-#
-# _bkwd_start = _tmod.time()
-# _bkwd_last_hook_time = [0.0]
-# _bkwd_hook_fired = [False]
-# _hook = None
-# try:
-#     _first_p = next(self.module.parameters())
-#     def _bwd_hook_fn(_grad):
-#         _bkwd_last_hook_time[0] = _tmod.time()
-#         _bkwd_hook_fired[0] = True
-#     _hook = _first_p.register_post_accumulate_grad_hook(_bwd_hook_fn)
-# except StopIteration:
-#     pass
-#
-# optim_wrapper.backward(_scaled_loss)
-#
-# if _hook is not None:
-#     _hook.remove()
-# _sync()
-# _bkwd_sync_end = _tmod.time()
-#
-# _autograd_t = (_bkwd_last_hook_time[0] - _bkwd_start
-#                if _bkwd_hook_fired[0] else _bkwd_sync_end - _bkwd_start)
-# _allreduce_tail_t = (_bkwd_sync_end - _bkwd_last_hook_time[0]
-#                      if _bkwd_hook_fired[0] else 0.0)
-#
-# if _do_log:
-#     print(f"[BACKWARD_SPLIT] rank={_rank:2d} step={_step_cnt:5d} "
-#           f"autograd={_autograd_t:.3f}s allreduce_tail={_allreduce_tail_t:.3f}s "
-#           f"hook_fired={'YES' if _bkwd_hook_fired[0] else 'NO'}")
-
-# ────────────────────────────────────────────────────────────────────────────
-# [GRAD_NORM] 梯度范数监控
-# ────────────────────────────────────────────────────────────────────────────
-# 使用方式: backward() 后、step() 前计算全参数 grad L2 norm
-# 注入位置: optim_wrapper.backward() 之后
-#
-# _grad_norm_val = 0.0
-# _clip_threshold = getattr(optim_wrapper, '_clip_grad_norm', 0.0)
-# try:
-#     _all_grads = [p.grad.data.float().norm(2).item()
-#                   for p in self.module.parameters()
-#                   if p.grad is not None]
-#     _grad_norm_val = sum(g * g for g in _all_grads) ** 0.5
-# except Exception:
-#     _grad_norm_val = -1.0
-#
-# if _do_log:
-#     _clipped = ("YES" if (_clip_threshold > 0 and _grad_norm_val > _clip_threshold)
-#                 else "no")
-#     print(f"[GRAD_NORM] rank={_rank:2d} step={_step_cnt:5d} "
-#           f"grad_norm={_grad_norm_val:.2f} threshold={_clip_threshold:.1f} "
-#           f"clipped={_clipped}")
-
-# ────────────────────────────────────────────────────────────────────────────
-# [BACKWARD_BARRIER] 跨 rank backward 耗时均衡性检测
-# ────────────────────────────────────────────────────────────────────────────
-# 使用方式: backward 后 all_gather 各 rank 的 backward 耗时
-# 注入位置: backward 完成后，logging block 内
-#
-# if _do_log and dst.is_available() and dst.is_initialized():
-#     try:
-#         _bkwd_t_tensor = torch.tensor([_bkwd_t], dtype=torch.float32,
-#                                        device='npu' if NPU_AVAILABLE else 'cpu')
-#         _all_bkwd = [torch.zeros(1, dtype=torch.float32,
-#                                   device='npu' if NPU_AVAILABLE else 'cpu')
-#                      for _ in range(dst.get_world_size())]
-#         dst.all_gather(_all_bkwd, _bkwd_t_tensor)
-#         _all_bkwd_vals = [t.item() for t in _all_bkwd]
-#         _max_bkwd = max(_all_bkwd_vals)
-#         _min_bkwd = min(_all_bkwd_vals)
-#         _straggler_rank = _all_bkwd_vals.index(_max_bkwd)
-#         if _max_bkwd - _min_bkwd > 0.5:
-#             print(f"[BACKWARD_BARRIER] rank={_rank:2d} step={_step_cnt:5d} "
-#                   f"max={_max_bkwd:.3f}s min={_min_bkwd:.3f}s "
-#                   f"gap={_max_bkwd - _min_bkwd:.3f}s "
-#                   f"straggler_rank={_straggler_rank}")
-#     except Exception as e:
-#         print(f"[BACKWARD_BARRIER ERROR] {e}")
 
 
 # ============================================================================
