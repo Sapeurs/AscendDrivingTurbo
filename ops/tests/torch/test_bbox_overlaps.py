@@ -3,7 +3,8 @@ import numpy as np
 import torch
 from torch_npu.testing.testcase import TestCase, run_tests
  
-import ad_driving
+from ad_driving.ops.npu_bbox_overlaps import _bbox_overlaps_differentiable
+import ad_driving._C
  
 DEVICE = f'npu:{os.environ.get("NPU_TEST_DEVICE", "0")}'
  
@@ -287,7 +288,204 @@ class TestBboxOverlaps(TestCase):
                 self.assertEqual(res.shape, expected_shape)
                 self.assertEqual(res.numel(), 0)
                 self.assertEqual(res.device.type, 'npu')
- 
- 
+
+
+def _bbox_overlaps_grad_reference(bboxes1, bboxes2, grad_out, mode='iou', is_aligned=True, eps=1e-6):
+    """Pure-PyTorch reference for bbox_overlaps backward."""
+    b1 = bboxes1.detach().clone().requires_grad_(True)
+    b2 = bboxes2.detach().clone().requires_grad_(True)
+
+    mode_dict = {"iou": 0, "iof": 1, "giou": 2}
+    mode_flag = mode_dict.get(mode, 0)
+
+    result = _bbox_overlaps_differentiable(b1, b2, mode_flag, is_aligned, eps)
+    grad_b1, grad_b2 = torch.autograd.grad(
+        outputs=result,
+        inputs=(b1, b2),
+        grad_outputs=grad_out.reshape(result.shape),
+        retain_graph=False,
+        create_graph=False,
+        allow_unused=True,
+    )
+    if grad_b1 is None:
+        grad_b1 = torch.zeros_like(bboxes1)
+    if grad_b2 is None:
+        grad_b2 = torch.zeros_like(bboxes2)
+    return grad_b1, grad_b2
+
+
+def _prepare_boxes_for_npu_grad(bboxes1, bboxes2, is_aligned):
+    """Convert (B, M, 4) / (B, N, 4) boxes to (4, K) layout used by NPU grad op."""
+    B = bboxes1.size(0)
+    M = bboxes1.size(1)
+    N = bboxes2.size(1)
+
+    if is_aligned:
+        processed_a = bboxes1.permute(2, 0, 1).contiguous().reshape(4, -1)
+        processed_b = bboxes2.permute(2, 0, 1).contiguous().reshape(4, -1)
+    else:
+        boxes_a_expand = bboxes1.unsqueeze(2).expand(B, M, N, 4).contiguous()
+        boxes_b_expand = bboxes2.unsqueeze(1).expand(B, M, N, 4).contiguous()
+        processed_a = boxes_a_expand.permute(3, 0, 1, 2).contiguous().reshape(4, -1)
+        processed_b = boxes_b_expand.permute(3, 0, 1, 2).contiguous().reshape(4, -1)
+
+    return processed_a, processed_b
+
+
+def _restore_grads_from_npu(grad_a, grad_b, bboxes1, bboxes2, is_aligned):
+    """Convert (4, K) grads back to (B, M, 4) / (B, N, 4) layout."""
+    B = bboxes1.size(0)
+    M = bboxes1.size(1)
+    N = bboxes2.size(1)
+
+    if is_aligned:
+        grad_b1 = grad_a.permute(1, 0).reshape(B, M, 4)
+        grad_b2 = grad_b.permute(1, 0).reshape(B, N, 4)
+    else:
+        grad_b1_full = grad_a.permute(1, 0).reshape(B, M, N, 4)
+        grad_b2_full = grad_b.permute(1, 0).reshape(B, M, N, 4)
+        grad_b1 = grad_b1_full.sum(dim=2)
+        grad_b2 = grad_b2_full.sum(dim=1)
+
+    return grad_b1, grad_b2
+
+
+class TestBboxOverlapsGrad(TestCase):
+    def setUp(self):
+        super().setUp()
+        torch.npu.set_device(DEVICE)
+
+    def tearDown(self):
+        torch.npu.empty_cache()
+        super().tearDown()
+
+    def _run_grad_test(self, bboxes1, bboxes2, mode, is_aligned, eps=1e-6, rtol=1e-3, atol=1e-3):
+        """Compare NPU grad op against PyTorch autograd reference."""
+        mode_dict = {"iou": 0, "iof": 1, "giou": 2}
+        mode_flag = mode_dict[mode]
+
+        bboxes1_np = bboxes1.to(DEVICE)
+        bboxes2_np = bboxes2.to(DEVICE)
+
+        forward_out = gen_driving_outputs(bboxes1_np, bboxes2_np, mode=mode, is_aligned=is_aligned)
+        grad_out = torch.ones_like(forward_out)
+
+        ref_grad_b1, ref_grad_b2 = _bbox_overlaps_grad_reference(
+            bboxes1_np, bboxes2_np, grad_out, mode=mode, is_aligned=is_aligned, eps=eps
+        )
+
+        boxes_a_4k, boxes_b_4k = _prepare_boxes_for_npu_grad(bboxes1_np, bboxes2_np, is_aligned)
+        grad_out_flat = grad_out.reshape(-1).contiguous()
+
+        npu_grad_a, npu_grad_b = ad_driving._C.npu_bbox_overlaps_backward(
+            boxes_a_4k, boxes_b_4k, grad_out_flat, mode_flag, is_aligned, eps
+        )
+
+        npu_grad_b1, npu_grad_b2 = _restore_grads_from_npu(
+            npu_grad_a, npu_grad_b, bboxes1_np, bboxes2_np, is_aligned
+        )
+
+        self.assertRtolEqual(ref_grad_b1.cpu(), npu_grad_b1.cpu(), rtol, atol)
+        self.assertRtolEqual(ref_grad_b2.cpu(), npu_grad_b2.cpu(), rtol, atol)
+
+    def test_grad_iou_aligned(self):
+        for M in [2, 16, 100]:
+            with self.subTest(M=M):
+                bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [M, 4], np.float32)
+                bboxes1 = bboxes1.reshape(1, M, 4)
+                bboxes2 = bboxes2.reshape(1, M, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode='iou', is_aligned=True)
+
+    def test_grad_iof_aligned(self):
+        for M in [2, 16, 100]:
+            with self.subTest(M=M):
+                bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [M, 4], np.float32)
+                bboxes1 = bboxes1.reshape(1, M, 4)
+                bboxes2 = bboxes2.reshape(1, M, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode='iof', is_aligned=True)
+
+    def test_grad_giou_aligned(self):
+        for M in [2, 16, 100]:
+            with self.subTest(M=M):
+                bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [M, 4], np.float32)
+                bboxes1 = bboxes1.reshape(1, M, 4)
+                bboxes2 = bboxes2.reshape(1, M, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode='giou', is_aligned=True)
+
+    def test_grad_iou_not_aligned(self):
+        for M, N in [(2, 3), (4, 6), (10, 8)]:
+            with self.subTest(M=M, N=N):
+                bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [N, 4], np.float32)
+                bboxes1 = bboxes1.reshape(1, M, 4)
+                bboxes2 = bboxes2.reshape(1, N, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode='iou', is_aligned=False)
+
+    def test_grad_giou_not_aligned(self):
+        for M, N in [(2, 3), (4, 6)]:
+            with self.subTest(M=M, N=N):
+                bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [N, 4], np.float32)
+                bboxes1 = bboxes1.reshape(1, M, 4)
+                bboxes2 = bboxes2.reshape(1, N, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode='giou', is_aligned=False)
+
+    def test_grad_batch_aligned(self):
+        B, M = 4, 16
+        bboxes1, bboxes2 = gen_inputs_random_step_mn([B * M, 4], [B * M, 4], np.float32)
+        bboxes1 = bboxes1.reshape(B, M, 4)
+        bboxes2 = bboxes2.reshape(B, M, 4)
+        self._run_grad_test(bboxes1, bboxes2, mode='iou', is_aligned=True)
+        self._run_grad_test(bboxes1, bboxes2, mode='giou', is_aligned=True)
+
+    def test_grad_boundary_cases(self):
+        """Test gradient for boundary cases: identical, disjoint, contained."""
+        boundary_cases = [
+            ([[0.0, 0.0, 10.0, 10.0]], [[0.0, 0.0, 10.0, 10.0]], 'iou', True, "identical_iou"),
+            ([[0.0, 0.0, 10.0, 10.0]], [[5.0, 5.0, 15.0, 15.0]], 'iou', True, "partial_iou"),
+            ([[0.0, 0.0, 20.0, 20.0]], [[5.0, 5.0, 10.0, 10.0]], 'iou', True, "contained_iou"),
+            ([[0.0, 0.0, 10.0, 10.0]], [[0.0, 0.0, 10.0, 10.0]], 'giou', True, "identical_giou"),
+            ([[0.0, 0.0, 10.0, 10.0]], [[5.0, 5.0, 15.0, 15.0]], 'giou', True, "partial_giou"),
+            ([[0.0, 0.0, 20.0, 20.0]], [[5.0, 5.0, 10.0, 10.0]], 'giou', True, "contained_giou"),
+            ([[0.0, 0.0, 10.0, 10.0]], [[20.0, 20.0, 30.0, 30.0]], 'iou', True, "disjoint_iou"),
+            ([[0.0, 0.0, 10.0, 10.0]], [[0.0, 0.0, 10.0, 10.0]], 'iof', True, "identical_iof"),
+        ]
+        for b1_data, b2_data, mode, is_aligned, tag in boundary_cases:
+            with self.subTest(case=tag, mode=mode):
+                bboxes1 = torch.tensor(b1_data, dtype=torch.float32).reshape(1, -1, 4)
+                bboxes2 = torch.tensor(b2_data, dtype=torch.float32).reshape(1, -1, 4)
+                self._run_grad_test(bboxes1, bboxes2, mode=mode, is_aligned=is_aligned, rtol=1e-2, atol=1e-2)
+
+    def test_grad_random_grad_out(self):
+        """Test with random grad_out values instead of ones."""
+        M = 16
+        bboxes1, bboxes2 = gen_inputs_random_step_mn([M, 4], [M, 4], np.float32)
+        bboxes1 = bboxes1.reshape(1, M, 4).to(DEVICE)
+        bboxes2 = bboxes2.reshape(1, M, 4).to(DEVICE)
+
+        for mode in ['iou', 'iof', 'giou']:
+            with self.subTest(mode=mode):
+                mode_dict = {"iou": 0, "iof": 1, "giou": 2}
+                mode_flag = mode_dict[mode]
+
+                forward_out = gen_driving_outputs(bboxes1, bboxes2, mode=mode, is_aligned=True)
+                grad_out = torch.randn_like(forward_out)
+
+                ref_grad_b1, ref_grad_b2 = _bbox_overlaps_grad_reference(
+                    bboxes1, bboxes2, grad_out, mode=mode, is_aligned=True
+                )
+
+                boxes_a_4k, boxes_b_4k = _prepare_boxes_for_npu_grad(bboxes1, bboxes2, True)
+                grad_out_flat = grad_out.reshape(-1).contiguous()
+
+                npu_grad_a, npu_grad_b = ad_driving._C.npu_bbox_overlaps_backward(
+                    boxes_a_4k, boxes_b_4k, grad_out_flat, mode_flag, True, 1e-6
+                )
+                npu_grad_b1, npu_grad_b2 = _restore_grads_from_npu(
+                    npu_grad_a, npu_grad_b, bboxes1, bboxes2, True
+                )
+
+                self.assertRtolEqual(ref_grad_b1.cpu(), npu_grad_b1.cpu(), 1e-3, 1e-3)
+                self.assertRtolEqual(ref_grad_b2.cpu(), npu_grad_b2.cpu(), 1e-3, 1e-3)
+
+
 if __name__ == '__main__':
     run_tests()
