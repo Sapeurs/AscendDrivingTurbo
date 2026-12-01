@@ -2,7 +2,7 @@
 
 > 本文总结某多任务大模型在昇腾 NPU 平台上进行显存管理优化的完整过程，包括背景痛点、优化原理、
 > 环境变量配置调优与各项显存优化方法（定期 empty_cache、主动销毁大的中间特征张量、
-> 预创建 NPU device_zero、常量缓存）的实施细节与效果，并给出显存管理实践建议。
+> 预创建 NPU zero_const、常量缓存）的实施细节与效果，并给出显存管理实践建议。
 
 ---
 
@@ -16,15 +16,15 @@
 | --------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
 | **碎片化导致分配失败/变慢** | 虽然总显存看似充裕，但缺乏连续的大空闲块，导致每次大 Tensor 分配时都需要申请新的显存段（Segment），而非复用旧块 | 分配延迟增大，训练 step 耗时不稳定 |
 | **多流未复用导致峰值过高**  | 不同 Stream（数据加载、前向、反向、通信）之间的显存无法共享，导致峰值显存占用远超实际需求                       | 进一步加剧碎片化压力，OOM 风险增加 |
-| **GC 开销拖慢性能**         | 频繁的碎片整理和内存回收动作（Garbage Collection）占用了 CPU 时间，并阻塞了算子下发                             | Step 耗时从正常值攀升至 20s+       |
+| **GC 开销拖慢性能**         | 频繁的碎片整理和内存回收动作（Garbage Collection）占用了 CPU 时间，并阻塞了算子下发                             | Step 耗时从正常值攀升至 16s+       |
 
 ### 1.2 优化前基线性能
 
 | 指标             | 数值      |
 | ---------------- | --------- |
-| 1 机单 step 耗时 | **7.5s**  |
-| 8 机单 step 耗时 | **9.61s** |
-| 8 机线性度       | **78%**   |
+| 1 机单 step 耗时 | **7.21s**  |
+| 8 机单 step 耗时 | **9.18s** |
+| 8 机线性度       | **78.5%**   |
 
 ---
 
@@ -53,7 +53,7 @@
 | **显存占比控制**   | `PYTORCH_NPU_MEM_FRACTION`    | 限制进程可用显存比例，防止 OOM      |
 | **碎片主动清理**   | `torch_npu.npu.empty_cache()` | 定期释放未使用的缓存段，回收碎片    |
 | **中间特征张量销毁** | `del` / `gc.collect()`      | 主动销毁不再使用的中间特征张量引用，释放 NPU 显存 |
-| **预创建 device_zero** | `torch.tensor(0.0).npu()` | 常驻零张量对齐设备比较，设备端布尔比较替代 torch.where |
+| **预创建 zero_const** | `torch.tensor(0.0).npu()` | 常驻零张量对齐设备比较，设备端布尔比较替代 torch.where |
 | **常量缓存**       | `register_buffer` 常驻        | 常量张量一次创建驻留 NPU，避免每步重建 |
 
 ---
@@ -92,7 +92,7 @@ export MULTI_STREAM_MEMORY_REUSE=1
 
 | 参数                       | 最终值 | 含义                         | 调优过程                                                                      |
 | -------------------------- | ------ | ---------------------------- | ----------------------------------------------------------------------------- |
-| `PYTORCH_NPU_MEM_FRACTION` | *0.85* | 限制每个进程可使用的显存比例 | 0.9 时显存未完全控制住（58.5G）；0.85 后显存「很固定」；最终使用 0.9 且无 OOM |
+| `PYTORCH_NPU_MEM_FRACTION` | *0.85* | 限制每个进程可使用的显存比例 | 0.9 时显存未完全控制住（52.5G）；0.85 后显存「很固定」；最终使用 0.9 且无 OOM |
 
 ```bash
 export PYTORCH_NPU_MEM_FRACTION=0.85
@@ -118,9 +118,9 @@ if step % 50 == 0:
 
 | 频率      | 效果                                  | 副作用                                                            |
 | --------- | ------------------------------------- | ----------------------------------------------------------------- |
-| 不调用    | 100 步后多数 step 耗时 6~8s，波动明显 | —                                                                |
-| 50 步一次 | 波动基本消除，超过 6.5s 的 step 偏少  | 较小                                                              |
-| 20 步一次 | 性能更快，active 显存下降约 1G        | empty_cache 本身耗时被计入 data_time，导致 data_time 一步长一步短 |
+| 不调用    | 100 步后多数 step 耗时 5~7s，波动明显 | —                                                                |
+| 50 步一次 | 波动基本消除，超过 5s 的 step 偏少  | 较小                                                              |
+| 20 步一次 | 性能更快，active 显存下降约 0.8G        | empty_cache 本身耗时被计入 data_time，导致 data_time 一步长一步短 |
 
 **关键发现**：通过 profiling 实锤确认 empty_cache 的耗时会被计入 `data_time` 统计，因此 **50 步是更优平衡点**。
 
@@ -163,34 +163,34 @@ optimizer.zero_grad(set_to_none=True)
 3. 代码审查：重点检查训练循环内的 list/dict append、全局缓存、调试钩子
 4. 修复验证：`del` + `gc.collect()` 后显存曲线应回落平稳
 
-### 3.6 预创建 NPU 上的 device_zero（设备端布尔比较替代 torch.where）
+### 3.6 预创建 NPU 上的 zero_const（设备端布尔比较替代 torch.where）
 
 **背景与痛点**：训练循环中存在无效值/零值判断场景（如深度图有效性判断、掩码生成、无效索引筛选）。原始写法使用 `torch.where` 做逐元素选择或取索引，该算子在昇腾上为低效算子路径，开销更高；且比较操作数（标量 0）与数据不在同一设备侧对齐。
 
-**原理**：在初始化阶段预创建常驻 NPU 的零张量 `device_zero = torch.tensor(0.0).npu()`，供后续**对齐设备比较**使用；训练循环中用设备端布尔比较（`x <= device_zero`）直接产出布尔掩码，替代 `torch.where`，减少昇腾低效算子调用。
+**原理**：在初始化阶段预创建常驻 NPU 的零张量 `zero_const = torch.tensor(0.0).npu()`，供后续**对齐设备比较**使用；训练循环中用设备端布尔比较（`x <= zero_const`）直接产出布尔掩码，替代 `torch.where`，减少昇腾低效算子调用。
 
 **实施代码**：
 
 ```python
 # 初始化阶段预创建一次（真实项目写法）
 if IS_NPU_AVAILABLE:
-    self.device_zero = torch.tensor(0.0).npu()
+    self.zero_const = torch.tensor(0.0).npu()
 
 # 训练循环中
 # ❌ 反例：torch.where 逐元素选择/取索引，昇腾上为低效算子路径
-# invalid_index = torch.where(depth_input <= 0)
+# invalid_mask = torch.where(depth_feat <= 0)
 
 # ✅ 正例：设备端布尔比较，直接产出布尔掩码
-invalid_index = depth_input <= self.device_zero
-depth_input = depth_input.masked_fill(invalid_index, -1.0)   # 或按业务使用掩码
+invalid_mask = depth_feat <= self.zero_const
+depth_feat = depth_feat.masked_fill(invalid_mask, -1.0)   # 或按业务使用掩码
 ```
 
 **注意事项**：
 
-- device_zero 值恒为 0，禁止原地写（`fill_`/`copy_` 写入会污染所有使用点）
+- zero_const 值恒为 0，禁止原地写（`fill_`/`copy_` 写入会污染所有使用点）
 - dtype 需与参与比较的张量一致（float32/float16 场景各建一份）
 - 比较结果为布尔掩码，后续按业务消费（masked_fill / 逻辑运算等）
-- 涉及动态 shape 的 `zeros_like`/`full_like` 无法用固定 device_zero 替代，属正常按需分配
+- 涉及动态 shape 的 `zeros_like`/`full_like` 无法用固定 zero_const 替代，属正常按需分配
 
 ### 3.7 常量缓存（常量张量一次性驻留 NPU）
 
@@ -249,21 +249,21 @@ def get_cached_mask(seq_len, dtype, device):
 
 | 指标           | 优化前 | 优化后    | 收益       |
 | -------------- | ------ | --------- | ---------- |
-| 1 机 step 耗时 | 7.5s   | **6.92s** | **↓7.7%** |
-| 8 机 step 耗时 | 9.61s  | **8.69s** | **↓9.5%** |
-| 8 机线性度     | 78%    | **79.6%** | +1.6pp     |
+| 1 机 step 耗时 | 7.21s  | **6.60s** | **↓8.5%** |
+| 8 机 step 耗时 | 9.18s  | **8.28s** | **↓9.8%** |
+| 8 机线性度     | 78.5%    | **79.7%** | +1.2pp     |
 
 ### 4.2 关键改善
 
-- **性能提升**：单机与多机的性能均有 7% 以上的提升
-- **耗时尖峰缓解**：8 机波动峰值控制在 11s 以内
-- **总显存固定**：总显存得到有效控制，降到 50GB 以内
+- **性能提升**：单机与多机的性能均有 8% 以上的提升
+- **耗时尖峰缓解**：8 机波动峰值控制在 9.5s 以内
+- **总显存固定**：总显存得到有效控制，降到 45GB 以内
 
 ### 4.3 效果汇总
 
 | 指标             | 优化前                                    | 优化后                                      |
 | ---------------- | ----------------------------------------- | ------------------------------------------- |
-| 100 步后性能劣化 | 越跑越慢，6~8s/step                       | 通过 empty_cache 基本消除                   |
+| 100 步后性能劣化 | 越跑越慢，5~7s/step                       | 通过 empty_cache 基本消除                   |
 | 显存碎片         | stream 中显存很空但触发 2MB segment-alloc | 通过 empty_cache + expandable_segments 缓解 |
 | 显存占用稳定性   | 波动                                      | PYTORCH_NPU_MEM_FRACTION=0.85 后「很固定」  |
 
@@ -277,7 +277,7 @@ def get_cached_mask(seq_len, dtype, device):
 | ---------------------------- | -------------------------------------------------------- |
 | **定期 empty_cache**         | 建议每 50 步调用一次，平衡碎片清理与额外开销             |
 | **主动销毁中间特征张量**     | 显存只增不减时排查跨 step 引用，`del` + `gc.collect()` 释放，配合定期 empty_cache 归还底层 |
-| **预创建 device_zero**       | 预创建常驻零张量（`torch.tensor(0.0).npu()`），配合设备端布尔比较替代 torch.where |
+| **预创建 zero_const**       | 预创建常驻零张量（`torch.tensor(0.0).npu()`），配合设备端布尔比较替代 torch.where |
 | **常量缓存**                 | mask/position 等常量张量 `register_buffer(persistent=False)` 一次性驻留 NPU |
 | **控制 max_split_size_mb**   | 根据模型最大 Tensor 大小设置，避免过大分片               |
 | **开启多流内存复用**         | `MULTI_STREAM_MEMORY_REUSE=1` 几乎无副作用，建议默认开启 |
@@ -306,7 +306,7 @@ export PYTORCH_NPU_MEM_FRACTION=0.85
 4. 调整 max_split_size_mb（从模型最大 Tensor 大小出发）
 5. 在训练循环中加入 empty_cache（从 50 步开始，逐步调优）
 6. 排查训练循环内跨 step 持有的中间张量引用（显存只增不减时），用 del + gc 修复
-7. 检查循环内的 torch.where 无效值判断，改为预创建 device_zero + 设备端布尔比较；常量张量改为常量缓存
+7. 检查循环内的 torch.where 无效值判断，改为预创建 zero_const + 设备端布尔比较；常量张量改为常量缓存
 8. 通过 profiling 验证 empty_cache 耗时是否被计入 data_time
 9. 对比 expandable_segments=True/False 的效果
 ```
@@ -315,7 +315,7 @@ export PYTORCH_NPU_MEM_FRACTION=0.85
 
 - **empty_cache 频率不宜过高**：20 步一次虽然清理更彻底，但其耗时会被计入 data_time，导致 data_time 出现交替波动
 - **del 只断开引用**：显存先归还分配器复用，需配合定期 empty_cache 才归还底层，两者组合使用
-- **device_zero 禁止原地修改**：值恒为 0 的常驻比较操作数；dtype 与参与比较的张量一致，比较结果（布尔掩码）按业务消费
+- **zero_const 禁止原地修改**：值恒为 0 的常驻比较操作数；dtype 与参与比较的张量一致，比较结果（布尔掩码）按业务消费
 - **常量缓存防错误复用**：动态 shape 场景按 shape/dtype 建缓存字典；buffer 用 persistent=False 避免污染 checkpoint
 - **profiling 确认**：通过 profiling 实锤确认 empty_cache 的耗时被计入 `data_time` 统计
 - **不同模型显存特征不同**：建议先做显存 snapshot 分析，了解碎片分布后再针对性调优
@@ -326,10 +326,10 @@ export PYTORCH_NPU_MEM_FRACTION=0.85
 ```
 主动销毁中间张量（del 释放引用）─┐
                                  ├──> 分配器缓存可复用 ──> empty_cache 归还底层、清碎片（§3.4）
-预创建 device_zero ──────────────┤
+预创建 zero_const ──────────────┤
 常量缓存 ─────────────────────────┘
 ```
 
-- **device_zero**（布尔比较替代 torch.where）与**常量缓存**从源头减少低效算子与重复分配；**主动销毁中间张量**保证不再使用的显存及时可回收；**empty_cache** 兜底归还底层
-- 推荐注入顺序：先常量缓存、device_zero（无副作用、收益稳定），再中间张量主动销毁（需逐处排查），最后调 empty_cache 频率
+- **zero_const**（布尔比较替代 torch.where）与**常量缓存**从源头减少低效算子与重复分配；**主动销毁中间张量**保证不再使用的显存及时可回收；**empty_cache** 兜底归还底层
+- 推荐注入顺序：先常量缓存、zero_const（无副作用、收益稳定），再中间张量主动销毁（需逐处排查），最后调 empty_cache 频率
 - 效果验证统一走 Skill 07「step数据对比工具」：注入前后各训 200 步，对比 step 11~200 均值的 time/memory 指标

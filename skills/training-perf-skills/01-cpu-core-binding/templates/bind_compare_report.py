@@ -215,7 +215,7 @@ EXECUTION_CONFIRM_TEMPLATE = """
 │ [ ] 4. 注入 DEBUG 日志（集成 Skill 01）                                 │
 │ [ ] 5. 启动训练（至 {train_steps} 步）                                  │
 │ [ ] 6. 取回训练日志到本地                                               │
-│ [ ] 7. 生成绑核效果对比报告（集成 Skill 03）                              │
+│ [ ] 7. 生成绑核效果对比报告（集成 Skill 07）                              │
 │                                                                      │
 │ 绑核方案: {bind_scheme}                                               │
 │   - 预留核心: {reserved_cpu_count}                                     │

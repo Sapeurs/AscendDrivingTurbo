@@ -101,6 +101,8 @@ def register_sbn_hooks(model):
 # ============================================================================
 
 _queue_monitor_enabled = False
+_orig_queue_put = None
+_orig_queue_get = None
 
 
 def enable_queue_monitoring():
@@ -111,7 +113,7 @@ def enable_queue_monitoring():
     日志标签: [QUEUE PUT SLOW] [QUEUE GET SLOW]
     幂等: 只启用一次。
     """
-    global _queue_monitor_enabled
+    global _queue_monitor_enabled, _orig_queue_put, _orig_queue_get
     if _queue_monitor_enabled:
         return
     _queue_monitor_enabled = True
@@ -119,19 +121,19 @@ def enable_queue_monitoring():
     import multiprocessing.queues
     import os as _os
 
-    _orig_put = multiprocessing.queues.Queue.put
-    _orig_get = multiprocessing.queues.Queue.get
+    _orig_queue_put = multiprocessing.queues.Queue.put
+    _orig_queue_get = multiprocessing.queues.Queue.get
 
     def _timed_put(q_self, obj, block=True, timeout=None):
         _t = time.time()
-        _orig_put(q_self, obj, block, timeout)
+        _orig_queue_put(q_self, obj, block, timeout)
         _e = time.time() - _t
         if _e > 0.5:
             print(f"[QUEUE PUT SLOW] pid={_os.getpid()} blocked={_e:.2f}s")
 
     def _timed_get(q_self, block=True, timeout=None):
         _t = time.time()
-        _r = _orig_get(q_self, block, timeout)
+        _r = _orig_queue_get(q_self, block, timeout)
         _e = time.time() - _t
         if _e > 0.5:
             print(f"[QUEUE GET SLOW] pid={_os.getpid()} blocked={_e:.2f}s")
@@ -141,11 +143,26 @@ def enable_queue_monitoring():
     multiprocessing.queues.Queue.get = _timed_get
 
 
+def rollback_queue_monitoring():
+    """回滚 Queue put/get 的 monkey-patch"""
+    global _queue_monitor_enabled, _orig_queue_put, _orig_queue_get
+    if not _queue_monitor_enabled or _orig_queue_put is None:
+        return
+    import multiprocessing.queues
+    multiprocessing.queues.Queue.put = _orig_queue_put
+    multiprocessing.queues.Queue.get = _orig_queue_get
+    _queue_monitor_enabled = False
+    _orig_queue_put = _orig_queue_get = None
+    print("[QUEUE MONITOR] Rolled back", flush=True)
+
+
 # ============================================================================
 # 3. DataLoader 迭代器监控 → [DL GET_DATA BLOCKED] [DL NEXT_DATA]（monkey-patch）
 # ============================================================================
 
 _dataloader_iter_patched = False
+_orig_dl_next_data = None
+_orig_dl_get_data = None
 
 
 def enable_dataloader_iter_monitoring():
@@ -157,19 +174,19 @@ def enable_dataloader_iter_monitoring():
       [DL NEXT_DATA] (next_time > 3s or gap > 8s)
     幂等: 只 patch 一次。
     """
-    global _dataloader_iter_patched
+    global _dataloader_iter_patched, _orig_dl_next_data, _orig_dl_get_data
     if _dataloader_iter_patched:
         return
     _dataloader_iter_patched = True
 
     from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
-    _orig_next_data = _MultiProcessingDataLoaderIter._next_data
-    _orig_get_data = _MultiProcessingDataLoaderIter._get_data
+    _orig_dl_next_data = _MultiProcessingDataLoaderIter._next_data
+    _orig_dl_get_data = _MultiProcessingDataLoaderIter._get_data
 
     def _patched_get_data(self_iter):
         _t0 = time.time()
-        result = _orig_get_data(self_iter)
+        result = _orig_dl_get_data(self_iter)
         _wait = time.time() - _t0
         _rcvd = getattr(self_iter, '_rcvd_idx', -1)
         _send = getattr(self_iter, '_send_idx', -1)
@@ -190,7 +207,7 @@ def enable_dataloader_iter_monitoring():
 
     def _patched_next_data(self_iter):
         _t0 = time.time()
-        data = _orig_next_data(self_iter)
+        data = _orig_dl_next_data(self_iter)
         _total = time.time() - _t0
         _rcvd = self_iter._rcvd_idx - 1
         _send = self_iter._send_idx
@@ -202,9 +219,9 @@ def enable_dataloader_iter_monitoring():
         except Exception:
             qs = -1
         rank = _get_rank()
-        _prev = getattr(self_iter, '_mf_last_next_time', 0)
+        _prev = getattr(self_iter, '_dbg_last_next_time', 0)
         _gap = time.time() - _prev if _prev > 0 else 0
-        self_iter._mf_last_next_time = time.time()
+        self_iter._dbg_last_next_time = time.time()
 
         if _total > 3.0 or _gap > 8.0:
             print(
@@ -217,6 +234,19 @@ def enable_dataloader_iter_monitoring():
 
     _MultiProcessingDataLoaderIter._next_data = _patched_next_data
     _MultiProcessingDataLoaderIter._get_data = _patched_get_data
+
+
+def rollback_dataloader_iter_monitoring():
+    """回滚 _MultiProcessingDataLoaderIter 的 monkey-patch"""
+    global _dataloader_iter_patched, _orig_dl_next_data, _orig_dl_get_data
+    if not _dataloader_iter_patched or _orig_dl_next_data is None:
+        return
+    from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
+    _MultiProcessingDataLoaderIter._next_data = _orig_dl_next_data
+    _MultiProcessingDataLoaderIter._get_data = _orig_dl_get_data
+    _dataloader_iter_patched = False
+    _orig_dl_next_data = _orig_dl_get_data = None
+    print("[DL MONITOR] Rolled back", flush=True)
 
 
 # ============================================================================
@@ -280,7 +310,7 @@ def patch_train_loop(loop_cls=None):
               "Skipping patch.", flush=True)
         return False
 
-    if getattr(loop_cls, '_mf_diag_patched', False):
+    if getattr(loop_cls, '_dbg_patched', False):
         return True  # 已 patch
 
     # 保存原始方法
@@ -491,7 +521,7 @@ def patch_train_loop(loop_cls=None):
     # 应用 monkey-patch
     loop_cls.run_epoch = _patched_run_epoch
     loop_cls.run_iter = _patched_run_iter
-    loop_cls._mf_diag_patched = True
+    loop_cls._dbg_patched = True
 
     print(f"[TRAIN_LOOP] Patched {loop_cls.__name__}.run_epoch/run_iter",
           flush=True)
@@ -509,7 +539,7 @@ def rollback_train_loop():
         _loop_class_patched.run_epoch = _orig_run_epoch
     if _orig_run_iter is not None:
         _loop_class_patched.run_iter = _orig_run_iter
-    _loop_class_patched._mf_diag_patched = False
+    _loop_class_patched._dbg_patched = False
 
     print(f"[TRAIN_LOOP] Rolled back {_loop_class_patched.__name__}",
           flush=True)

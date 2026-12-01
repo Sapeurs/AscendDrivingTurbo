@@ -1,0 +1,27 @@
+# Data fetcher config - one BASE plus one section per environment.
+# Selected with `cloud_identifier` (LOCAL / OBS / ...), exactly like the
+# production `DefaultDataFetcherConfig`.
+BASE:
+  GET_FRAME_MAX_RETRIES: 2          # unexpected-error retries; single bad frame still resamples
+  GET_FRAME_MAX_THREADS: 8          # columns of one frame are fetched concurrently
+  DATA_TAKE_ERROR_THRESHOLD: 0.05   # fuse: >5% failures stops training
+  FUSE_MIN_SAMPLES: 1000            # production default; tests lower it
+  FETCH_DATA_TIME_THRESHOLD_MS: 800 # slow-fetch warning threshold
+  PREFETCH_THREADS: 4
+  PREFETCH_CACHE_MB: 64
+  OBJECT_READ_TIMEOUT_S: 30
+  OBJECT_MAX_RETRIES: 2
+  LOG:
+    CONSOLE_LOG_LEVEL: INFO
+
+LOCAL:
+  BACKEND: local
+  ROOT: /data/edge_fetch/demo_local_cache/edge
+
+OBS:
+  BACKEND: obs
+  ENDPOINT: https://obs.<region>.myhuaweicloud.com
+  BUCKET: my-bucket
+  PREFIX: edge_fetch_demo/v1
+  # Path is relative to the host root, mounted read-only into the container.
+  SECRETS_FILE: /data/edge_fetch/.secrets/obs.yaml

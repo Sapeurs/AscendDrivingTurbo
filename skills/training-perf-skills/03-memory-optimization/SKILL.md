@@ -7,7 +7,7 @@ name: memory-optimize
 description: >
   显存优化 Skill。通过调整显存管理参数（PYTORCH_NPU_ALLOC_CONF、MULTI_STREAM_MEMORY_REUSE、
   TASK_QUEUE_ENABLE、PYTORCH_NPU_MEM_FRACTION 等）及各项显存优化方法
-  （定期 empty_cache、主动销毁大的中间特征张量释放 NPU 显存、预创建 NPU device_zero、
+  （定期 empty_cache、主动销毁大的中间特征张量释放 NPU 显存、预创建 NPU zero_const、
   常量缓存），优化昇腾 NPU 分布式训练的显存利用率和碎片问题，集成 Skill 07 生成对比报告。
   
   **适用范围**: 仅针对昇腾 NPU 训练优化，不适用于 GPU 训练。
@@ -16,7 +16,7 @@ description: >
   **注意**: DDP 参数验证（bucket_cap_mb、static_graph、gradient_as_bucket_view）已迁移至 Skill 04「通信优化」。
 
   当用户提出"显存优化"、"显存碎片"、"PYTORCH_NPU_ALLOC_CONF"、"常量缓存"、
-  "device_zero" 或提及"memory-optimize"时，使用当前 skill。
+  "zero_const" 或提及"memory-optimize"时，使用当前 skill。
 keywords:
   - 显存优化
   - 显存碎片
@@ -26,7 +26,7 @@ keywords:
   - PYTORCH_NPU_MEM_FRACTION
   - empty_cache
   - 中间特征张量释放
-  - device_zero
+  - zero_const
   - 常量缓存
   - memory-optimize
 triggers:
@@ -37,7 +37,7 @@ triggers:
   - empty_cache
   - 中间特征张量释放
   - 释放NPU显存
-  - device_zero
+  - zero_const
   - 常量缓存
   - memory-optimize
   - memory optimization
@@ -54,14 +54,13 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 # 显存优化
 
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -69,9 +68,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -165,7 +161,7 @@ supported_agents:
 > - `PYTORCH_NPU_MEM_FRACTION` — 显存占比控制
 > - `empty_cache` 频率优化
 > - `中间特征张量释放` — 主动销毁大的中间特征张量，释放 NPU 显存
-> - `device_zero 预创建` — 常驻零张量对齐设备比较，设备端布尔比较替代 torch.where
+> - `zero_const 预创建` — 常驻零张量对齐设备比较，设备端布尔比较替代 torch.where
 > - `常量缓存` — 常量张量一次性驻留 NPU，避免每步重建
 >
 > 如需 DDP 参数调优，请参阅 Skill 04「通信优化」。
@@ -178,7 +174,7 @@ supported_agents:
 - "PYTORCH_NPU_ALLOC_CONF"、"MULTI_STREAM_MEMORY_REUSE"
 - "显存管理"、"empty_cache"、"定期empty_cache"
 - "中间特征张量释放"、"释放NPU显存"
-- "device_zero"、"常量缓存"
+- "zero_const"、"常量缓存"
 
 ## 与其他 Skill 的关系
 
@@ -188,7 +184,7 @@ Skill 06「训练DEBUG日志框架」
   └─ Phase 4 效果评估中提供日志解析基础
 
 Skill 07「step数据对比工具」
-  └─ Phase 3 效果评估中调用本 Skill 生成 Excel 对比报表
+  └─ 本 Skill Phase 3 效果评估时调用其生成 Excel 对比报表
   └─ 提取 step 11~200 均值，用于量化优化效果
   └─ 本 Skill 将 Excel 路径附在分析报告中
 
@@ -298,24 +294,24 @@ optimizer.zero_grad(set_to_none=True)
 - 作用：大的中间张量被 Python 变量/容器（缓存列表、调试变量、闭包）跨 step 持有时不会被回收，会持续占用 NPU 显存；`del` 断开引用后显存归还分配器复用，配合定期 `empty_cache()` 进一步归还底层
 - 症状：显存占用随 step 单调增长（只增不减）时优先排查此问题
 
-**预创建 NPU 上的 device_zero**（设备端布尔比较替代 torch.where，需在代码中注入）:
+**预创建 NPU 上的 zero_const**（设备端布尔比较替代 torch.where，需在代码中注入）:
 
 ```python
 # 初始化阶段预创建一次，常驻 NPU，供后续对齐设备比较使用
 if IS_NPU_AVAILABLE:
-    device_zero = torch.tensor(0.0).npu()
+    zero_const = torch.tensor(0.0).npu()
 
 # 训练循环中用设备端布尔比较替代 torch.where
 # ❌ 反例：torch.where 逐元素选择/取索引，昇腾上为低效算子路径
-# invalid_index = torch.where(depth_input <= 0)
+# invalid_mask = torch.where(depth_feat <= 0)
 
 # ✅ 正例：比较操作数与数据同侧对齐，直接产出布尔掩码
-invalid_index = depth_input <= device_zero
-depth_input = depth_input.masked_fill(invalid_index, -1.0)
+invalid_mask = depth_feat <= zero_const
+depth_feat = depth_feat.masked_fill(invalid_mask, -1.0)
 ```
 
-- 作用：预创建常驻 NPU 的零张量作为比较操作数，使无效值判断走设备端布尔比较（`<= device_zero`），替代昇腾上开销更高的 `torch.where` 逐元素选择
-- 注意：device_zero 值恒为 0，禁止原地修改；dtype 与参与比较的张量一致
+- 作用：预创建常驻 NPU 的零张量作为比较操作数，使无效值判断走设备端布尔比较（`<= zero_const`），替代昇腾上开销更高的 `torch.where` 逐元素选择
+- 注意：zero_const 值恒为 0，禁止原地修改；dtype 与参与比较的张量一致
 
 **常量缓存**（常量张量一次性驻留 NPU，需在代码中注入）:
 
@@ -331,14 +327,14 @@ attn_mask = self.attn_mask_const
 - 作用：消除每步重复的分配/计算/H2D 拷贝，降低显存频繁申请/释放（churn），从而减少碎片
 - 注意：动态 shape 场景需按 shape/dtype 建缓存字典，避免错误复用
 
-> 以上各项显存优化方法（定期 empty_cache、中间特征张量主动销毁、预创建 device_zero、常量缓存）
+> 以上各项显存优化方法（定期 empty_cache、中间特征张量主动销毁、预创建 zero_const、常量缓存）
 > 的详细原理、排查方法、项目实践案例与组合使用建议，
 > 详见 reference/memory-management-optimization-summary.md（§3.4~§3.7、§5）。
 
 #### 2.3 显存优化执行步骤
 
 1. **按显存管理参数配置环境变量**
-2. **落实 §2.2 的各项显存优化方法（empty_cache 频率 / 中间特征张量销毁 / device_zero / 常量缓存）**
+2. **落实 §2.2 的各项显存优化方法（empty_cache 频率 / 中间特征张量销毁 / zero_const / 常量缓存）**
 3. **每组配置训练 200 步，取回日志**
 4. **使用 Skill 07 生成对比 Excel**
 5. **提取 step 11~200 均值**
@@ -381,7 +377,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <baseline_log> <log_mem_opt>
 | 耗时波动大 | 调整 empty_cache 频率（20/50/100 步） |
 | 显存占用过高 | 调整 garbage_collection_threshold |
 | 显存随 step 单调增长 | 主动销毁大的中间特征张量（del + gc.collect） |
-| 循环内 torch.where 判断 / 重复创建常量 | 预创建 device_zero（布尔比较）/ 常量缓存 |
+| 循环内 torch.where 判断 / 重复创建常量 | 预创建 zero_const（布尔比较）/ 常量缓存 |
 
 #### 4.2 输出最终推荐配置
 
@@ -482,7 +478,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log1> <log2> -o output.xlsx
 | 2 | 设置显存管理参数（PYTORCH_NPU_ALLOC_CONF 等） | 优化显存利用 |
 | 3 | 训练 200 步，取回日志 | 日志文件 log_mem_opt |
 | 4 | 使用 Skill 07 对比 log_baseline vs log_mem_opt | 评估显存管理效果 |
-| 5 | 应用各项显存优化方法（定期 empty_cache、销毁中间特征张量、device_zero 预创建、常量缓存），训练 200 步，取回日志 | 日志文件 log_code_opt |
+| 5 | 应用各项显存优化方法（定期 empty_cache、销毁中间特征张量、zero_const 预创建、常量缓存），训练 200 步，取回日志 | 日志文件 log_code_opt |
 | 6 | 使用 Skill 07 对比 log_mem_opt vs log_code_opt | 评估各项显存优化方法的效果 |
 | 7 | 生成显存优化对比报告 | 报告文件 |
 
@@ -504,7 +500,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log1> <log2> -o output.xlsx
 - **garbage_collection_threshold**: 控制显存回收阈值，过低会增加 GC 开销
 - **expandable_segments**: 在 NPU 上建议关闭（False），避免内存碎片
 - **中间特征张量释放**: `del` 只断开引用，显存先归还分配器复用；需配合定期 empty_cache 才归还底层，两者组合使用
-- **device_zero 预创建**: 值恒为 0 的常驻比较操作数，禁止原地修改；dtype 与参与比较的张量一致，比较结果（布尔掩码）按业务消费（如 masked_fill）
+- **zero_const 预创建**: 值恒为 0 的常驻比较操作数，禁止原地修改；dtype 与参与比较的张量一致，比较结果（布尔掩码）按业务消费（如 masked_fill）
 - **常量缓存**: 动态 shape 场景按 shape/dtype 建缓存字典，避免错误复用；buffer 用 persistent=False 避免污染 checkpoint
 - **DDP 参数验证**: bucket_cap_mb、static_graph 等 DDP 参数已迁移至 Skill 04「通信优化」
 
@@ -520,7 +516,7 @@ python ${SKILL07_DIR}/scripts/parse_training_log.py <log1> <log2> -o output.xlsx
 2. Phase 2 显存优化:
    - 基线训练（1 组 × 200 步）
    - 显存管理参数优化（1 组 × 200 步）
-   - 各项显存优化方法（定期 empty_cache / 中间特征张量释放 / device_zero 预创建 / 常量缓存，1 组 × 200 步）
+   - 各项显存优化方法（定期 empty_cache / 中间特征张量释放 / zero_const 预创建 / 常量缓存，1 组 × 200 步）
 3. Phase 3: 使用 Skill 07 生成对比 Excel，评估效果
 4. Phase 4: 输出最优配置组合和汇总报告
 

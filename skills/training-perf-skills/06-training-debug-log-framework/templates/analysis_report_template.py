@@ -151,7 +151,7 @@ REPORT_TEMPLATE = """
 
 ### 2.4 Pipeline/Transform 层分析
 
-#### [LD_TRANSFORMS] 分解（如有）
+#### [TASK_TRANSFORMS] 分解（如有）
 
 | Transform | 平均耗时 | 最大耗时 | 调用次数 |
 |-----------|----------|----------|----------|

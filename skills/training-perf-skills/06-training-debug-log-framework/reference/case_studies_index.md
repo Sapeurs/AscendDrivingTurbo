@@ -1,41 +1,13 @@
 # 参考文档索引 & 历史案例库
 
-> 本文件为 L3 资源层索引，记录历史分析案例（001-017 号文档）的关键经验。
+> 本文件为 L3 资源层索引，沉淀历史分析案例的关键经验。
 > 仅在需要参考历史案例时加载，避免占用上下文窗口。
 
 ---
 
-## 一、历史案例索引
+## 一、核心经验总结
 
-| 编号 | 标题 | 核心内容 | 关键经验 |
-|------|------|----------|----------|
-| 001 | 30步周期性train_total波动根因分析 | 提出 SOAP precondition 30步周期假设；设计第一轮日志方案 | 假设驱动的分析方法：先假设→加日志验证→推翻/确认 |
-| 002 | 模型训练每30步周期性冲高根因分析 | 进一步验证 SOAP 假设，扩展分析范围 | 周期性冲高不一定来自优化器 |
-| 003 | 8机128die周期性冲高根因分析 | 多机场景下的冲高分析 | 多机 vs 单机对比是有效的定界手段 |
-| 004 | P0日志加插修改明细 | 第一轮日志注入的完整代码 diff | monkey-patch 模式、采样步控制、rank 0 打印 |
-| 005 | 8机vs1机baseline耗时差异分析 | 8机比1机慢 +2.9s 的初步分析 | forward 差异 +0.7s，backward 差异 +1.7s |
-| 006 | 1机AdamW训练冲高根因分析 | **推翻 SOAP 假设**：AdamW 也有冲高 | 假设推翻是正常流程，不浪费 |
-| 007 | 第二轮加插日志方案 | 6 个新日志标签的设计与实现 | forward_hook、comm_hook、grad_norm、backward_split |
-| 008 | 1机加插日志验证分析 | 1机 16Die 验证结果 | 100% backward 冲高来自 autograd，allreduce_tail≈0 |
-| 009 | 1机vs8机全量日志对比分析 | 全量对比分析 | DDP allreduce 通信不是瓶颈（四次确认） |
-| 009-S1 | 冲高根因拆解 | 样本复杂度波动假设 | forward 冲高的时间聚集性（38% gap≤3 内再次出现） |
-| 010 | 下一轮训练修改清单 | 修改计划 | 从日志分析到代码修改的过渡 |
-| 011 | 基于MOD_DIAG新日志的对比分析 | 模型类型变更导致工具受限 | NPU 不支持 forward_hook 异步流水线 |
-| 012 | FORWARD_HOOK适配修改总结 | hook 方案失败总结 | NPU 环境的 hook 限制 |
-| 013 | NPU ACLNN内核缓存周期性刷新分析 | ACLNN cache miss 假设 | 环境变量调优方法 |
-| 013-R1 | 周期性冲高修正分析 | 修正分析 | 假设迭代修正的流程 |
-| 014 | ACLNN_PRINT_LEVEL性能影响分析 | 日志级别对性能的影响 | ASCEND_GLOBAL_LOG_LEVEL 不可用（30s+/step） |
-| 015 | ACLNN_Event日志验证分析 | 进一步验证 | LOSS_CLAMP/SKIP_STEP 机制设计 |
-| 016 | 第二轮验证总结 | SKIP_STEP 阻断 69% 训练的问题 | 跨 rank all_reduce(MAX) 的副作用 |
-| 017 | 001-016综合总结 | 16 篇文档的综合总结 | 8 次假设推翻、3 大核心问题、唯一有效路径 |
-| 38 | 训练日志关键标签字段说明手册 | 所有 DEBUG 日志标签的完整说明 | 字段含义、触发条件、诊断技巧 |
-| 39 | 训练性能瓶颈快速定界指南 | 性能定界决策树 | 5 层下钻、8 个必看日志、5 种结论模板 |
-
----
-
-## 二、核心经验总结
-
-### 2.1 日志迭代方法论
+### 1.1 日志迭代方法论
 
 ```
 第 1 轮: 粗粒度定界
@@ -51,14 +23,14 @@
 
 第 3 轮: 函数级定位
   → 基于第 2 轮结论，精确定位到函数/transform
-  → [LD_TRANSFORMS] → [PARSE_LABEL] → filter_process
+  → [TASK_TRANSFORMS] → [PARSE_LABEL] → label_filter
 
 第 N 轮: 验证优化效果
   → 修改代码后重新训练
   → 对比优化前后的相同指标
 ```
 
-### 2.2 假设驱动分析流程
+### 1.2 假设驱动分析流程
 
 ```
 观察现象（如: 30步周期性冲高）
@@ -75,35 +47,35 @@
 ```
 
 **关键教训**:
-- 001-006: SOAP 假设 → 被 AdamW 实验推翻
-- 013-016: ACLNN cache miss 假设 → 被环境变量实验推翻
-- 015-016: 高 loss 导致 backward 冲高 → 被低 loss 也冲高的数据推翻
+- SOAP precondition 周期假设 → 被 AdamW 对照实验推翻
+- ACLNN cache miss 假设 → 被环境变量调优实验推翻
+- 高 loss 导致 backward 冲高假设 → 被"低 loss 也冲高"的数据推翻
 - **每次推翻都缩小了搜索空间，不是浪费**
 
-### 2.3 NPU 环境特殊经验
+### 1.3 NPU 环境特殊经验
 
 | 经验 | 详情 |
 |------|------|
 | forward_hook 受限 | NPU 异步流水线不兼容 register_forward_hook，会导致同步超时 |
 | register_comm_hook 不支持 | NPU 不支持 DDP comm_hook 替换 |
-| ACLNN 日志级别 | `ASCEND_GLOBAL_LOG_LEVEL=1` 会导致 30s+/step，不可用 |
+| ACLNN 日志级别 | `ASCEND_GLOBAL_LOG_LEVEL=1` 会导致 25s+/step，不可用 |
 | ACLNN_CACHE_LIMIT | 增大缓存对 forward 冲高频率无影响 |
-| SKIP_STEP 跨 rank 副作用 | `all_reduce(MAX)` 取 16 卡最高 loss，导致所有卡都 skip |
+| SKIP_STEP 跨 rank 副作用 | `all_reduce(MAX)` 取多卡最高 loss，导致所有卡都 skip |
 
-### 2.4 反复确认的结论
+### 1.4 反复确认的结论
 
-| 结论 | 确认次数 | 文档 |
-|------|----------|------|
-| DDP allreduce 通信不是瓶颈 | 4 次 | 008/009/011/012 |
-| allreduce_tail ≈ 0（与 autograd 完全重叠） | 4 次 | 008/009/011/012 |
-| clip_grad 不是冲高源 | 2 次 | 008/016 |
-| sync_after = 0（NPU 异步尾巴不是问题） | 2 次 | 006/008 |
+| 结论 | 说明 |
+|------|------|
+| DDP allreduce 通信不是瓶颈 | 多轮实验反复确认 |
+| allreduce_tail ≈ 0（与 autograd 完全重叠） | 多轮实验反复确认 |
+| clip_grad 不是冲高源 | 两轮实验确认 |
+| sync_after = 0（NPU 异步尾巴不是问题） | 两轮实验确认 |
 
 ---
 
-## 三、关键代码修改模式
+## 二、关键代码修改模式
 
-### 3.1 monkey-patch 模式（推荐）
+### 2.1 monkey-patch 模式（推荐）
 
 ```python
 # 保存原始方法
@@ -122,7 +94,7 @@ def _patched_method(self, *args, **kwargs):
 SomeClass.some_method = _patched_method
 ```
 
-### 3.2 采样步控制模式
+### 2.2 采样步控制模式
 
 ```python
 # 计数器
@@ -138,7 +110,7 @@ if rank == 0 and _do_log:
     print(f"[TAG] ...")
 ```
 
-### 3.3 自适应 sync 模式
+### 2.3 自适应 sync 模式
 
 ```python
 _sync = (torch.npu.synchronize
@@ -148,7 +120,7 @@ _sync = (torch.npu.synchronize
                else (lambda: None)))
 ```
 
-### 3.4 异常保护模式
+### 2.4 异常保护模式
 
 ```python
 try:
@@ -162,38 +134,38 @@ except Exception:
 
 ---
 
-## 四、队列耗尽定界案例
+## 三、队列耗尽定界案例
 
-> 队列耗尽是训练中常见的性能问题，但根因可能不同。本章通过两个典型案例，
+> 队列耗尽是训练中常见的性能问题，但根因可能不同。本章通过典型案例，
 > 展示如何利用 Skill 06 的日志体系定界**队列写入不及** vs **训练计算慢导致队列饱和**。
 
 ---
 
-### 4.1 队列监控日志标签
+### 3.1 队列监控日志标签
 
 在进行定界分析前，先了解队列相关的日志标签：
 
 | 日志标签 | 触发条件 | 关键字段 | 作用 |
 |---------|---------|---------|------|
-| `[QUEUE_DEPTH]` | 每个采样步 | `EXHAUSTED=True/False`, `qsize`, `capacity` | **检测队列是否耗尽** |
-| `[PREFETCH HEALTH]` | epoch 结束时 | `health=OK/STARVED/EXHAUSTED`, `starve_steps`, `exhausted_steps` | **判断队列健康状态** |
-| `[QUEUE PUT SLOW]` | `put 耗时 > 0.5s` | `blocked=耗时`, `qsize`, `capacity` | Worker 写入队列慢 |
-| `[QUEUE GET SLOW]` | `get 耗时 > 阈值` | `blocked=耗时`, `qsize` | 主进程从队列读取慢 |
-| `[QUEUE STATE]` | 周期性打印 | `qsize`, `capacity`, `usage_pct` | 队列状态快照 |
-| `[QUEUE TREND]` | 周期性打印 | `trend=INCREASING/STABLE/DECREASING` | 队列趋势 |
-| `[DL GET_DATA BLOCKED]` | `等待时间 > 3s` | `wait=等待时间`, `qsize=0` | DataLoader 因队列空而阻塞 |
+| `[QUEUE_DEPTH]` | `data_load > 0.5s` | `EXHAUSTED=True/False`, `qsize`, `pending`, `nw`, `pf` | **检测队列是否耗尽** |
+| `[PREFETCH HEALTH]` | 每 5 步 | `health=OK/LOW/STARVED`, `fill`, `starve_total`, `pf_max` | **判断队列健康状态** |
+| `[QUEUE PUT SLOW]` | `put 耗时 > 0.5s` | `pid`, `blocked` | Worker 写入队列慢 |
+| `[QUEUE GET SLOW]` | `get 耗时 > 0.5s` | `pid`, `blocked` | 主进程从队列读取慢 |
+| `[QUEUE STATE]` | 每 20 步 | `rcvd`, `send`, `pending`, `outstanding`, `nw`, `pf`, `active_workers` | 队列状态快照 |
+| `[QUEUE TREND]` | 每 20 步 | `step_range`, `pending_min/max/avg`, `trend=drain/stable` | 队列趋势 |
+| `[DL GET_DATA BLOCKED]` | `等待时间 > 3s` | `wait`, `rcvd`, `send`, `pending`, `outstanding`, `qsize=0` | DataLoader 因队列空而阻塞 |
 
 **队列耗尽时的典型日志输出**：
 
 ```
-[QUEUE_DEPTH] rank=0 step=100 qsize=0 capacity=20 usage_pct=0% EXHAUSTED=True
-[PREFETCH HEALTH] rank=0 epoch=1 health=STARVED starve_steps=15 exhausted_steps=20 total_steps=100
-[DL GET_DATA BLOCKED] rank=0 rcvd=100 wait=5.2s qsize=0 workers_alive=8
+[QUEUE_DEPTH] rank= 0 step=  100 data_load=2.20s qsize=0 pending=0 EXHAUSTED=True rcvd=100 send=108 outstanding=8 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[1, 1, 1, 1, 1, 1, 1, 1]
+[PREFETCH HEALTH] rank= 0 step=  100 nw=8 pf=2 pf_max=16 | pending[min=0 max=2 avg=0.4] qsize[min=0 max=1 avg=0.2] fill=2% health=STARVED starve_total=15/100
+[DL GET_DATA BLOCKED] rank= 0 wait=5.90s rcvd=100 send=108 pending=8 outstanding=8 qsize=0
 ```
 
 ---
 
-### 4.2 定界决策树
+### 3.2 定界决策树
 
 ```
 第一层：看 [STEP] 日志
@@ -216,14 +188,14 @@ except Exception:
       └─ 看 [TRAIN_STEP_PROFILE]
           ├─ forward/backward 高 → 训练计算慢
           └─ 队列状态
-              ├─ [QUEUE_DEPTH] qsize=capacity → 队列满（案例 B）
+              ├─ [QUEUE_DEPTH] qsize 接近 nw×pf 且 pending 打满 → 队列满（案例 B）
               │   └─ [QUEUE PUT SLOW] blocked 高 → 主进程消费不及时
               └─ [QUEUE_DEPTH] qsize=0 → 队列空（但 train 高？矛盾，需重新分析）
 ```
 
 ---
 
-### 4.3 案例 A：队列写入不及导致耗尽（Worker 生产不足）
+### 3.3 案例 A：队列写入不及导致耗尽（Worker 生产不足）
 
 #### 场景描述
 
@@ -233,35 +205,35 @@ except Exception:
 
 ```
 # 队列状态：耗尽
-[QUEUE_DEPTH] rank=0 step=100 qsize=0 capacity=20 usage_pct=0% EXHAUSTED=True
-[QUEUE_DEPTH] rank=0 step=101 qsize=0 capacity=20 usage_pct=0% EXHAUSTED=True
-[QUEUE_DEPTH] rank=0 step=102 qsize=1 capacity=20 usage_pct=5% EXHAUSTED=True
+[QUEUE_DEPTH] rank= 0 step=  100 data_load=2.20s qsize=0 pending=0 EXHAUSTED=True rcvd=100 send=108 outstanding=8 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[1, 1, 1, 1, 1, 1, 1, 1]
+[QUEUE_DEPTH] rank= 0 step=  101 data_load=1.80s qsize=1 pending=0 EXHAUSTED=True rcvd=101 send=109 outstanding=8 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[1, 1, 1, 1, 1, 1, 1, 1]
+[QUEUE_DEPTH] rank= 0 step=  102 data_load=2.60s qsize=0 pending=1 EXHAUSTED=True rcvd=102 send=110 outstanding=8 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[1, 1, 1, 1, 1, 1, 1, 1]
 
 # 队列健康状态：饥饿
-[PREFETCH HEALTH] rank=0 epoch=1 health=STARVED starve_steps=15 exhausted_steps=20 total_steps=100
+[PREFETCH HEALTH] rank= 0 step=  100 nw=8 pf=2 pf_max=16 | pending[min=0 max=2 avg=0.4] qsize[min=0 max=1 avg=0.2] fill=2% health=STARVED starve_total=15/100
 
 # DataLoader 阻塞
-[DL GET_DATA BLOCKED] rank=0 rcvd=100 wait=5.2s qsize=0 workers_alive=8
-[DL GET_DATA BLOCKED] rank=0 rcvd=101 wait=4.8s qsize=0 workers_alive=8
+[DL GET_DATA BLOCKED] rank= 0 wait=5.90s rcvd=100 send=108 pending=8 outstanding=8 qsize=0
+[DL GET_DATA BLOCKED] rank= 0 wait=5.40s rcvd=101 send=109 pending=8 outstanding=8 qsize=0
 
 # Worker 状态：忙碌（fetch 高，idle 低）
-[WORKER DIAG] worker_pid=12345 fetch=2.5s idx_wait=0.1s idle=0.1s put=0.3s
-[WORKER DIAG] worker_pid=12346 fetch=2.8s idx_wait=0.2s idle=0.1s put=0.3s
-[WORKER DIAG] worker_pid=12347 fetch=2.3s idx_wait=0.1s idle=0.2s put=0.3s
+[WORKER DIAG] lr=0 wid=1 pid=12345 iter=  100 idx=  1234 pf_idx=2 idx_wait=0.100s fetch=2.200s put=0.300s total=2.600s idle=0.100s
+[WORKER DIAG] lr=0 wid=2 pid=12346 iter=  100 idx=  1235 pf_idx=2 idx_wait=0.200s fetch=2.500s put=0.300s total=3.000s idle=0.100s
+[WORKER DIAG] lr=0 wid=3 pid=12347 iter=  100 idx=  1236 pf_idx=2 idx_wait=0.100s fetch=2.000s put=0.300s total=2.400s idle=0.200s
 
 # Worker 慢日志：数据处理慢
-[WORKER SLOW] worker_pid=12345 total=2.8s pio=0.2s task=2.5s getinfo=0.1s pack=0.0s
-[WORKER SLOW] worker_pid=12346 total=3.1s pio=0.3s task=2.7s getinfo=0.1s pack=0.0s
+[WORKER SLOW] rank=0 pid=12345 idx= 1234 getinfo=0.10s pio=0.20s task=2.20s pack=0.00s total=2.50s
+[WORKER SLOW] rank=0 pid=12346 idx= 1235 getinfo=0.10s pio=0.30s task=2.40s pack=0.00s total=2.80s
 
-# Worker 任务明细：具体 pipeline 慢
-[WORKER TASK DETAIL] worker_pid=12345 task=2.5s ld_data_pipeline=2.3s other_pipeline=0.2s
-[WORKER TASK DETAIL] worker_pid=12346 task=2.7s ld_data_pipeline=2.5s other_pipeline=0.2s
+# Worker 任务明细：具体处理环节慢
+[WORKER TASK DETAIL] rank=0 pid=12345 idx=1234 task=2.20s breakdown=[load_image=0.30s normalize=0.10s augment=1.80s]
+[WORKER TASK DETAIL] rank=0 pid=12346 idx=1235 task=2.40s breakdown=[load_image=0.40s normalize=0.10s augment=1.90s]
 
 # Pipeline 级耗时
-[LD_TRANSFORMS] worker_pid=12345 total=2.3s load_image=0.3s normalize=0.1s augment=1.8s
+[TASK_TRANSFORMS] rank= 0 pid= 12345 idx= 1234 pipeline=lane_data total=2.20s breakdown=[load_image=0.30s normalize=0.10s augment=1.80s]
 
 # Transform 级耗时
-[IO DETAIL] worker_pid=12345 transform=augment time=1.8s
+[IO DETAIL] pid=12345 transform=PhotoMetricDistortion time=1.50s
 ```
 
 #### 定界分析
@@ -273,28 +245,28 @@ except Exception:
    - `[PREFETCH HEALTH] health=STARVED` → 队列饥饿
 
 2. **确认 Worker 状态**
-   - `[WORKER DIAG] fetch=2.5s, idle=0.1s` → Worker 在忙（fetch 高），不是闲置
+   - `[WORKER DIAG] fetch=2.2s, idle=0.1s` → Worker 在忙（fetch 高），不是闲置
    - `[WORKER DIAG] put=0.3s` → 写入队列本身不慢
 
 3. **确认 Worker 慢在数据处理**
-   - `[WORKER SLOW] task=2.5s, pio=0.2s` → task 远大于 pio，说明是计算密集
-   - `[WORKER TASK DETAIL] ld_data_pipeline=2.3s` → 具体是 ld_data_pipeline 慢
+   - `[WORKER SLOW] task=2.2s, pio=0.2s` → task 远大于 pio，说明是计算密集
+   - `[WORKER TASK DETAIL] lane_data_pipeline=2.0s` → 具体是 lane_data_pipeline 慢
 
 4. **下钻到具体 transform**
-   - `[LD_TRANSFORMS] augment=1.8s` → augment transform 慢
-   - `[IO DETAIL] transform=augment time=1.8s` → 确认是 augment 这个 transform
+   - `[TASK_TRANSFORMS] augment=1.5s` → augment transform 慢
+   - `[IO DETAIL] transform=augment time=1.5s` → 确认是 augment 这个 transform
 
 #### 结论
 
-**根因**：Worker 数据处理慢（具体是 augment transform 耗时 1.8s），生产速度跟不上消费速度，导致队列耗尽。
+**根因**：Worker 数据处理慢（具体是 augment transform 耗时 1.5s），生产速度跟不上消费速度，导致队列耗尽。
 
 **证据链**：
 ```
 队列耗尽 (EXHAUSTED=True)
-  + Worker 忙碌 (fetch=2.5s, idle=0.1s)
-  + Worker 数据处理慢 (task=2.5s >> pio=0.2s)
-  + 具体 pipeline 慢 (ld_data_pipeline=2.3s)
-  + 具体 transform 慢 (augment=1.8s)
+  + Worker 忙碌 (fetch=2.2s, idle=0.1s)
+  + Worker 数据处理慢 (task=2.2s >> pio=0.2s)
+  + 具体 pipeline 慢 (lane_data_pipeline=2.0s)
+  + 具体 transform 慢 (augment=1.5s)
   → 根因：augment transform 计算密集，Worker 生产不足
 ```
 
@@ -306,7 +278,7 @@ except Exception:
 
 ---
 
-### 4.4 案例 B：训练计算慢导致队列饱和（主进程消费不及时）
+### 3.4 案例 B：训练计算慢导致队列饱和（主进程消费不及时）
 
 #### 场景描述
 
@@ -316,32 +288,32 @@ except Exception:
 
 ```
 # 队列状态：满但不是空
-[QUEUE_DEPTH] rank=0 step=100 qsize=20 capacity=20 usage_pct=100% EXHAUSTED=False
-[QUEUE_DEPTH] rank=0 step=101 qsize=20 capacity=20 usage_pct=100% EXHAUSTED=False
-[QUEUE_DEPTH] rank=0 step=102 qsize=19 capacity=20 usage_pct=95% EXHAUSTED=False
+[QUEUE_DEPTH] rank= 0 step=  100 data_load=0.05s qsize=16 pending=16 EXHAUSTED=False rcvd=84 send=100 outstanding=16 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[2, 2, 2, 2, 2, 2, 2, 2]
+[QUEUE_DEPTH] rank= 0 step=  101 data_load=0.04s qsize=16 pending=15 EXHAUSTED=False rcvd=85 send=100 outstanding=15 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[2, 2, 2, 2, 2, 2, 2, 1]
+[QUEUE_DEPTH] rank= 0 step=  102 data_load=0.06s qsize=15 pending=16 EXHAUSTED=False rcvd=84 send=100 outstanding=16 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[2, 2, 2, 2, 2, 2, 2, 2]
 
 # 队列健康状态：正常（不饥饿）
-[PREFETCH HEALTH] rank=0 epoch=1 health=OK starve_steps=0 exhausted_steps=0 total_steps=100
+[PREFETCH HEALTH] rank= 0 step=  100 nw=8 pf=2 pf_max=16 | pending[min=12 max=16 avg=15.2] qsize[min=10 max=16 avg=14.1] fill=95% health=OK starve_total=0/100
 
 # 队列写入慢（因为队列满）
-[QUEUE PUT SLOW] worker_pid=12345 blocked=1.2s qsize=20 capacity=20
-[QUEUE PUT SLOW] worker_pid=12346 blocked=1.5s qsize=20 capacity=20
+[QUEUE PUT SLOW] pid=12345 blocked=1.40s
+[QUEUE PUT SLOW] pid=12346 blocked=1.80s
 
 # 训练计算慢
-[TRAIN_STEP_PROFILE] rank=0 step=100 preproc=0.05s forward=3.5s parse_loss=0.1s backward=4.2s opt_step=0.2s zero_grad=0.05s total=8.1s
-[TRAIN_STEP_PROFILE] rank=0 step=101 preproc=0.05s forward=3.8s parse_loss=0.1s backward=4.5s opt_step=0.2s zero_grad=0.05s total=8.7s
+[TRAIN_STEP_PROFILE] rank=0 step=100 preproc=0.05s forward=4.00s parse_loss=0.10s backward=4.90s opt_step=0.20s zero_grad=0.05s total=9.30s
+[TRAIN_STEP_PROFILE] rank=0 step=101 preproc=0.05s forward=4.20s parse_loss=0.10s backward=5.10s opt_step=0.20s zero_grad=0.05s total=9.70s
 
 # Step 分解：train 远大于 data_load
-[STEP] rank=0 step=100 data_load=0.08s train=8.0s after=0.05s total=8.2s gpu_idle=0.0s
-[STEP] rank=0 step=101 data_load=0.10s train=8.5s after=0.05s total=8.7s gpu_idle=0.0s
+[STEP] rank= 0 step=  100 iter=  100 epoch=1 before=0.050s train=8.80s after=0.050s total=8.90s data_load=0.090s gpu_idle=0.020s sync_after=0.010s
+[STEP] rank= 0 step=  101 iter=  101 epoch=1 before=0.050s train=9.30s after=0.050s total=9.40s data_load=0.110s gpu_idle=0.020s sync_after=0.010s
 
 # Worker 状态：闲置等待（idle 高）
-[WORKER DIAG] worker_pid=12345 fetch=0.3s idx_wait=0.1s idle=5.2s put=1.2s
-[WORKER DIAG] worker_pid=12346 fetch=0.3s idx_wait=0.1s idle=5.5s put=1.5s
-[WORKER DIAG] worker_pid=12347 fetch=0.3s idx_wait=0.2s idle=4.8s put=1.1s
+[WORKER DIAG] lr=0 wid=1 pid=12345 iter=  100 idx=  1234 pf_idx=2 idx_wait=0.100s fetch=0.300s put=1.400s total=1.800s idle=5.900s
+[WORKER DIAG] lr=0 wid=2 pid=12346 iter=  100 idx=  1235 pf_idx=2 idx_wait=0.100s fetch=0.300s put=1.800s total=2.200s idle=6.300s
+[WORKER DIAG] lr=0 wid=3 pid=12347 iter=  100 idx=  1236 pf_idx=2 idx_wait=0.200s fetch=0.200s put=1.300s total=1.700s idle=5.400s
 
-# Forward 子模块耗时
-[FORWARD_HOOK] rank=0 step=100 top5_modules: backbone=1.2s neck=0.5s head1=0.8s head2=0.7s head3=0.3s
+# Forward 子模块耗时（预留标签：目标工程有对应埋点时出现）
+[FORWARD_HOOK] rank=0 step=100 top5_modules: backbone=1.40s neck=0.50s head1=0.90s head2=0.80s head3=0.30s
 ```
 
 #### 定界分析
@@ -353,30 +325,30 @@ except Exception:
    - `[PREFETCH HEALTH] health=OK, starve_steps=0` → 队列不饥饿
 
 2. **确认队列写入被阻塞**
-   - `[QUEUE PUT SLOW] blocked=1.2s, qsize=20, capacity=20` → Worker 写入慢（因为队列满）
+   - `[QUEUE PUT SLOW] blocked=1.4s, qsize=20, capacity=20` → Worker 写入慢（因为队列满）
 
 3. **确认训练计算慢**
-   - `[TRAIN_STEP_PROFILE] forward=3.5s, backward=4.2s` → 训练计算慢
-   - `[STEP] data_load=0.08s, train=8.0s` → train 远大于 data_load（100 倍）
+   - `[TRAIN_STEP_PROFILE] forward=4.0s, backward=4.9s` → 训练计算慢
+   - `[STEP] data_load=0.09s, train=8.8s` → train 远大于 data_load（约百倍）
 
 4. **确认 Worker 闲置**
-   - `[WORKER DIAG] fetch=0.3s, idle=5.2s` → Worker 数据处理快（fetch 低），但闲置等待（idle 高）
-   - `[WORKER DIAG] put=1.2s` → 写入队列被阻塞（因为队列满）
+   - `[WORKER DIAG] fetch=0.3s, idle=5.9s` → Worker 数据处理快（fetch 低），但闲置等待（idle 高）
+   - `[WORKER DIAG] put=1.4s` → 写入队列被阻塞（因为队列满）
 
 5. **下钻到具体子模块**
-   - `[FORWARD_HOOK] backbone=1.2s, head1=0.8s, head2=0.7s` → backbone 和 head 计算量大
+   - `[FORWARD_HOOK] backbone=1.4s, head1=0.9s, head2=0.8s` → backbone 和 head 计算量大
 
 #### 结论
 
-**根因**：训练计算慢（forward=3.5s, backward=4.2s），主进程消费不及时，队列饱和后 Worker 被阻塞。
+**根因**：训练计算慢（forward=4.0s, backward=4.9s），主进程消费不及时，队列饱和后 Worker 被阻塞。
 
 **证据链**：
 ```
 队列满 (qsize=capacity=20)
   + 队列不饥饿 (health=OK, starve_steps=0)
-  + 队列写入被阻塞 (QUEUE PUT SLOW blocked=1.2s)
-  + 训练计算慢 (forward=3.5s, backward=4.2s, train=8.0s >> data_load=0.08s)
-  + Worker 闲置等待 (idle=5.2s, fetch=0.3s)
+  + 队列写入被阻塞 (QUEUE PUT SLOW blocked=1.4s)
+  + 训练计算慢 (forward=4.0s, backward=4.9s, train=8.8s >> data_load=0.09s)
+  + Worker 闲置等待 (idle=5.9s, fetch=0.3s)
   → 根因：训练计算慢，主进程消费不及时，队列饱和
 ```
 
@@ -388,7 +360,7 @@ except Exception:
 
 ---
 
-### 4.5 案例 C：DDP Barrier 反向阻塞（特殊场景）
+### 3.5 案例 C：DDP Barrier 反向阻塞（特殊场景）
 
 #### 场景描述
 
@@ -398,27 +370,27 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
 
 ```
 # 队列状态：有数据，不耗尽
-[QUEUE_DEPTH] rank=0 step=100 qsize=10 capacity=20 usage_pct=50% EXHAUSTED=False
-[QUEUE_DEPTH] rank=0 step=101 qsize=12 capacity=20 usage_pct=60% EXHAUSTED=False
+[QUEUE_DEPTH] rank= 0 step=  100 data_load=0.05s qsize=10 pending=12 EXHAUSTED=False rcvd=88 send=100 outstanding=12 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[2, 2, 2, 2, 2, 2, 1, 1]
+[QUEUE_DEPTH] rank= 0 step=  101 data_load=0.04s qsize=12 pending=10 EXHAUSTED=False rcvd=90 send=100 outstanding=10 nw=8 pf=2 active_workers=8/8 tasks_per_worker=[2, 2, 2, 2, 1, 1, 1, 1]
 
 # 队列健康状态：正常
-[PREFETCH HEALTH] rank=0 epoch=1 health=OK starve_steps=0 exhausted_steps=0 total_steps=100
+[PREFETCH HEALTH] rank= 0 step=  100 nw=8 pf=2 pf_max=16 | pending[min=8 max=14 avg=11.3] qsize[min=8 max=14 avg=11.0] fill=71% health=OK starve_total=0/100
 
 # Worker 状态：大量闲置
-[WORKER DIAG] worker_pid=12345 fetch=0.3s idx_wait=0.1s idle=25.0s put=0.1s
-[WORKER DIAG] worker_pid=12346 fetch=0.3s idx_wait=0.1s idle=28.0s put=0.1s
-[WORKER DIAG] worker_pid=12347 fetch=0.3s idx_wait=0.2s idle=22.0s put=0.1s
+[WORKER DIAG] lr=0 wid=1 pid=12345 iter=  100 idx=  1234 pf_idx=2 idx_wait=0.100s fetch=0.300s put=0.100s total=0.500s idle=30.000s
+[WORKER DIAG] lr=0 wid=2 pid=12346 iter=  100 idx=  1235 pf_idx=2 idx_wait=0.100s fetch=0.300s put=0.100s total=0.500s idle=33.000s
+[WORKER DIAG] lr=0 wid=3 pid=12347 iter=  100 idx=  1236 pf_idx=2 idx_wait=0.200s fetch=0.200s put=0.100s total=0.500s idle=26.000s
 
 # 跨 rank 不均衡
-[CROSS-RANK SPIKE] rank=0 step=100 times=[15.2, 12.1, 8.5, 9.0, 10.2, 11.5, 8.8, 9.5] max=15.2 min=8.1 avg=10.6 ratio=1.88
-[CROSS-RANK SPIKE] rank=0 step=101 times=[16.0, 12.5, 8.8, 9.2, 10.5, 11.8, 9.0, 9.8] max=16.0 min=8.5 avg=10.9 ratio=1.88
+[CROSS-RANK SPIKE] step=100 times=[18.2, 14.5, 10.2, 10.8, 12.2, 13.8, 10.6, 11.4] max=18.20s min=10.20s ratio=1.78x
+[CROSS-RANK SPIKE] step=101 times=[19.2, 15.0, 10.6, 11.0, 12.6, 14.2, 10.8, 11.8] max=19.20s min=10.60s ratio=1.81x
 
 # Step 分解：train 高
-[STEP] rank=0 step=100 data_load=0.1s train=15.0s after=0.1s total=15.3s gpu_idle=0.0s
+[STEP] rank= 0 step=  100 iter=  100 epoch=1 before=0.100s train=17.00s after=0.100s total=17.30s data_load=0.100s gpu_idle=0.020s sync_after=0.010s
 
-# Backward 跨 rank 不均衡
-[BACKWARD_BARRIER] rank=0 step=100 max=5.2s min=3.8s gap=1.4s straggler_rank=0
-[BACKWARD_BARRIER] rank=0 step=101 max=5.5s min=4.0s gap=1.5s straggler_rank=0
+# Backward 跨 rank 不均衡（预留标签：目标工程有对应埋点时出现）
+[BACKWARD_BARRIER] rank=0 step=100 max=5.9s min=4.2s gap=1.7s straggler_rank=0
+[BACKWARD_BARRIER] rank=0 step=101 max=6.3s min=4.5s gap=1.8s straggler_rank=0
 ```
 
 #### 定界分析
@@ -430,13 +402,13 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
    - `[PREFETCH HEALTH] health=OK` → 队列健康
 
 2. **确认 Worker 大量闲置**
-   - `[WORKER DIAG] idle=25.0s` → Worker 大量闲置
+   - `[WORKER DIAG] idle=30.0s` → Worker 大量闲置
    - `[WORKER DIAG] fetch=0.3s` → Worker 数据处理快（不是数据处理慢）
    - `[WORKER DIAG] put=0.1s` → 写入队列快（不是队列背压）
 
 3. **确认跨 rank 不均衡**
-   - `[CROSS-RANK SPIKE] ratio=1.88` → 跨 rank 不均衡
-   - `[BACKWARD_BARRIER] gap=1.4s, straggler_rank=0` → backward 有 straggler rank
+   - `[CROSS-RANK SPIKE] ratio=1.78` → 跨 rank 不均衡
+   - `[BACKWARD_BARRIER] gap=1.7s, straggler_rank=0` → backward 有 straggler rank
 
 4. **推断根因**
    - Worker 完成数据处理后等待主进程消费
@@ -450,9 +422,9 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
 **证据链**：
 ```
 队列有数据且健康 (qsize=10, health=OK)
-  + Worker 大量闲置 (idle=25.0s, fetch=0.3s)
-  + 跨 rank 不均衡 (CROSS-RANK SPIKE ratio=1.88)
-  + Backward 有 straggler (BACKWARD_BARRIER gap=1.4s, straggler_rank=0)
+  + Worker 大量闲置 (idle=30.0s, fetch=0.3s)
+  + 跨 rank 不均衡 (CROSS-RANK SPIKE ratio=1.78)
+  + Backward 有 straggler (BACKWARD_BARRIER gap=1.7s, straggler_rank=0)
   → 根因：DDP barrier 反向阻塞，非数据侧问题
 ```
 
@@ -467,7 +439,7 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
 
 ---
 
-### 4.6 三种队列问题场景对比
+### 3.6 三种队列问题场景对比
 
 | 场景 | 队列状态 | Worker 状态 | 训练计算 | 根因 | 优化方向 |
 |------|---------|------------|---------|------|---------|
@@ -477,7 +449,7 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
 
 ---
 
-### 4.7 定界要点总结
+### 3.7 定界要点总结
 
 **关键原则**：
 
@@ -491,7 +463,7 @@ Worker 大量闲置，但队列有数据且健康。表面看像是数据侧问�
    - 需要结合 `[CROSS-RANK SPIKE]` 和 `[BACKWARD_BARRIER]` 判断
 
 3. **队列满 ≠ 队列健康**
-   - 队列满（`qsize=capacity`）但 `health=OK` 说明是训练计算慢
+   - 队列满（`qsize` 接近 `nw×pf`）但 `health=OK` 说明是训练计算慢
    - 队列满且 `health=STARVED` 说明是间歇性饥饿
 
 4. **组合分析是关键**

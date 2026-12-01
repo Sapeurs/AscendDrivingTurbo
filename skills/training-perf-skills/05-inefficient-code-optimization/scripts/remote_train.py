@@ -76,7 +76,8 @@ def ssh_exec(ssh_info, cmd, timeout=30):
 def ssh_exec_background(ssh_info, cmd):
     """在远程后台执行命令（nohup），返回 PID"""
     # 使用 nohup 后台运行，重定向输出到日志
-    background_cmd = f"nohup {cmd} > /dev/null 2>&1 & echo $!"
+    import shlex
+    background_cmd = f"nohup bash -c {shlex.quote(cmd)} > /dev/null 2>&1 & echo $!"
     ssh_cmd = build_ssh_cmd(ssh_info) + [background_cmd]
     try:
         result = subprocess.run(

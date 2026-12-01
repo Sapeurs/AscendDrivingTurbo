@@ -163,7 +163,6 @@ def patch_worker_loop():
     ):
         """增强版 _worker_loop，添加诊断计时"""
         import os as _os
-        import signal
 
         _local_rank = int(_os.environ.get("LOCAL_RANK", 0))
         _iter_count = 0
@@ -176,22 +175,11 @@ def patch_worker_loop():
         _slow_iters = 0
         _pid = _os.getpid()
 
-        # 调用原始 worker loop 的初始化逻辑
         try:
             # PyTorch >= 1.12
             MP_STATUS_CHECK_INTERVAL = _worker_module.MP_STATUS_CHECK_INTERVAL
         except AttributeError:
             MP_STATUS_CHECK_INTERVAL = 5.0
-
-        # 初始化（与原始 _worker_loop 相同）
-        try:
-            if init_fn is not None:
-                init_fn(worker_id)
-            fetcher = _worker_module._dataset_kind_map[
-                _worker_module._MapDatasetFetcher.__module__
-            ] if False else None
-        except Exception:
-            pass
 
         # 创建 fetcher（复用 PyTorch 内部逻辑）
         try:
@@ -201,10 +189,10 @@ def patch_worker_loop():
         except Exception:
             fetcher = None
 
-        if watchdog is not None:
+        # Worker 初始化（与原始 _worker_loop 行为一致）
+        if init_fn is not None:
             try:
-                signal.signal(signal.SIGUSR1,
-                              _worker_module._worker_result_handler)
+                init_fn(worker_id)
             except Exception:
                 pass
 

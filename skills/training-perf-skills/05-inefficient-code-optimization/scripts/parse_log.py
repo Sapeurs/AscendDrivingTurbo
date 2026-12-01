@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Parse Log - 训练日志解析脚本（封装 Skill 03 的 parse_training_log.py）
+Parse Log - 训练日志解析脚本（封装 Skill 07 的 parse_training_log.py）
 
 功能:
-  1. 调用 Skill 03 的 parse_training_log.py 生成对比 Excel
+  1. 调用 Skill 07 的 parse_training_log.py 生成对比 Excel
   2. 提取 step 11~200 的平均单步耗时
   3. 输出 JSON 格式的统计结果
 
 用法:
   python parse_log.py --log <log_file> [--baseline <baseline_log>] \\
-    --skill03-dir <skill03_path> --output <output.json> \\
+    --skill07-dir <skill07_path> --output <output.json> \\
     --skip 10 --max-step 200
 """
 
@@ -21,11 +21,11 @@ import subprocess
 import sys
 
 
-def find_skill03_script(skill03_dir):
-    """查找 Skill 03 的 parse_training_log.py 脚本"""
+def find_skill07_script(skill07_dir):
+    """查找 Skill 07 的 parse_training_log.py 脚本"""
     candidates = [
-        os.path.join(skill03_dir, "scripts", "parse_training_log.py"),
-        os.path.join(skill03_dir, "scripts", "parse_training_log.py"),  # 兼容旧布局
+        os.path.join(skill07_dir, "scripts", "parse_training_log.py"),
+        os.path.join(skill07_dir, "parse_training_log.py"),  # 兼容扁平布局
     ]
     for c in candidates:
         if os.path.isfile(c):
@@ -33,8 +33,8 @@ def find_skill03_script(skill03_dir):
     return None
 
 
-def run_skill03(script, log1, log2, output_xlsx, skip=10, max_step=200):
-    """调用 Skill 03 生成对比 Excel"""
+def run_skill07(script, log1, log2, output_xlsx, skip=10, max_step=200):
+    """调用 Skill 07 生成对比 Excel"""
     cmd = [
         sys.executable, script,
         log1, log2,
@@ -45,7 +45,7 @@ def run_skill03(script, log1, log2, output_xlsx, skip=10, max_step=200):
     print(f"[INFO] 执行: {' '.join(cmd)}")
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if result.returncode != 0:
-        print(f"[ERROR] Skill 03 执行失败: {result.stderr}")
+        print(f"[ERROR] Skill 07 执行失败: {result.stderr}")
         return False
     print(f"[INFO] Excel 已生成: {output_xlsx}")
     return True
@@ -81,10 +81,10 @@ def extract_stats_from_excel(output_xlsx):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="训练日志解析（封装 Skill 03）")
+    parser = argparse.ArgumentParser(description="训练日志解析（封装 Skill 07）")
     parser.add_argument("--log", required=True, help="训练日志文件路径")
     parser.add_argument("--baseline", default=None, help="基线日志文件路径（可选）")
-    parser.add_argument("--skill03-dir", required=True, help="Skill 03 目录路径")
+    parser.add_argument("--skill07-dir", required=True, help="Skill 07 目录路径")
     parser.add_argument("--output", default="./log_stats.json", help="输出 JSON 文件路径")
     parser.add_argument("--excel-output", default=None, help="Excel 输出路径")
     parser.add_argument("--skip", type=int, default=10, help="跳过前 N 步预热")
@@ -92,10 +92,10 @@ def main():
 
     args = parser.parse_args()
 
-    # 查找 Skill 03 脚本
-    script = find_skill03_script(args.skill03_dir)
+    # 查找 Skill 07 脚本
+    script = find_skill07_script(args.skill07_dir)
     if not script:
-        print(f"[ERROR] 未找到 Skill 03 脚本: {args.skill03_dir}")
+        print(f"[ERROR] 未找到 Skill 07 脚本: {args.skill07_dir}")
         sys.exit(1)
 
     # 确定 Excel 输出路径
@@ -107,8 +107,8 @@ def main():
     # 确定对比日志
     log2 = args.baseline if args.baseline else args.log
 
-    # 执行 Skill 03
-    success = run_skill03(script, args.log, log2, excel_output, args.skip, args.max_step)
+    # 执行 Skill 07
+    success = run_skill07(script, args.log, log2, excel_output, args.skip, args.max_step)
     if not success:
         sys.exit(1)
 

@@ -46,26 +46,10 @@ model = dict(
 )
 
 # === 说明 ===
-# 1. PassthroughDataPreprocessor 的注册：
-#    在模型文件（如 project/models/xxx/xxx.py）中：
-#
-#    if NPU_AVAILABLE:
-#        @MODELS.register_module()
-#        class PassthroughDataPreprocessor(nn.Module):
-#            def forward(self, data: dict, training: bool = False):
-#                return data
-#
-# 2. async_prefetch 的实现：
-#    在训练 Loop 文件（如 engine/loops/train_loop.py）中：
-#    - __init__ 中初始化 ThreadPoolExecutor、BaseDataPreprocessor、NPU Stream
-#    - npu_run_epoch 中实现异步预取逻辑
-#
+# 1. PassthroughDataPreprocessor 的注册与实现：见 templates/passthrough_data_preprocessor.py
+# 2. 异步预取 Loop 的实现：见 templates/async_prefetch_loop.py
+#    （__init__ 中初始化线程池 / 真实预处理器 / NPU Stream，run_epoch 中流水化预取）
 # 3. 模型训练入口（mmengine 约定为 forward_train，或重写的 forward/loss）的适配：
-#    在模型文件中，消费预取线程搬好的元数据（键名以步骤 0 诊断 + 循环侧
-#    cast_metadata 配置为准，以下为占位示意）：
-#
-#    if NPU_AVAILABLE and "<预取产物键>" in data:
-#        data["<原消费键>"] = data["<预取产物键>"]   # plain dict，铁律 7
-#    else:
-#        # GPU 模式 / 预取未启用：原有的同步处理逻辑（fallback）
-#        ...
+#    消费预取线程搬好的元数据，键名以步骤 0 诊断 + 循环侧配置为准；
+#    进入模型 kwargs 的容器一律 plain dict（见 SKILL.md §11.4 铁律 7）
+

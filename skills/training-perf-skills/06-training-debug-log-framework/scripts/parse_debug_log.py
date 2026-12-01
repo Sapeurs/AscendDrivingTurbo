@@ -81,7 +81,7 @@ TAG_PATTERNS = {
         r'nw=(\d+)\s+pf=(\d+)\s+pf_max=(\d+)\s+\|\s+'
         r'pending\[min=(\d+)\s+max=(\d+)\s+avg=([\d.]+)\]\s+'
         r'qsize\[min=(-?\d+)\s+max=(-?\d+)\s+avg=([\d.-]+)\]\s+'
-        r'fill=(\d+)%\s+health=(\w+)\s+starve_total=(\d+)/(\d+)'
+        r'fill=(-?\d+)%\s+health=(\w+)\s+starve_total=(\d+)/(\d+)'
     ),
     'QUEUE_DEPTH': re.compile(
         r'\[QUEUE_DEPTH\]\s+rank=\s*(\d+)\s+step=\s*(\d+)\s+'
@@ -105,7 +105,7 @@ TAG_PATTERNS = {
     ),
     'WORKER_DIAG': re.compile(
         r'\[WORKER DIAG\]\s+lr=(\d+)\s+wid=(\d+)\s+pid=\s*(\d+)\s+'
-        r'iter=\s*(\d+)\s+idx=\s*(\d+)\s+nw=(\d+)\s+pf_idx=\s*(\d+)\s+'
+        r'iter=\s*(\d+)\s+idx=\s*(\d+)\s+pf_idx=\s*(\d+)\s+'
         r'idx_wait=([\d.]+)s\s+fetch=([\d.]+)s\s+put=([\d.]+)s\s+'
         r'total=([\d.]+)s\s+idle=([\d.]+)s'
     ),

@@ -5,10 +5,9 @@
 name: training-perf-tuning
 description: |
   智驾大模型训练性能调优 — 总控 Skill。
-  整合 8 个原子 Skill（训练DEBUG日志框架、CPU绑核、step数据对比、显存优化、通信优化、低效代码优化、数据预处理优化、Loss反向图一致性检测），
+  整合 9 个原子 Skill（训练DEBUG日志框架、CPU绑核、step数据对比、显存优化、通信优化、低效代码优化、数据预处理优化、Tensor合并优化、边拉边取数据改造），
   提供从环境探测到 iterative 优化的端到端解决方案。
   支持单项优化，也支持按推荐顺序组合执行全流程调优。
-  当训练出现 HCCL 超时/卡死时，优先调度 Skill 08 进行断图检测。
   当用户提出"训练调优"、"性能优化全流程"、"训练性能调优"、"端到端优化"、
   "training-perf-tuning"时，使用当前 skill。
   
@@ -24,6 +23,8 @@ keywords:
   - training-perf-tuning
   - 全流程调优
   - 组合优化
+  - Tensor 合并优化
+  - 边拉边取改造
 triggers:
   - 训练调优
   - 性能优化全流程
@@ -31,6 +32,8 @@ triggers:
   - 全流程调优
   - 组合优化
   - 智驾大模型训练优化
+  - Tensor 合并优化
+  - 边拉边取改造
   - training-perf-tuning
 metadata:
   category: orchestration
@@ -42,25 +45,24 @@ metadata:
     - skill-05  # 低效代码优化
     - skill-06  # 训练DEBUG日志框架
     - skill-07  # step数据对比工具
-    - skill-08  # Loss反向图一致性检测
+    - skill-08  # Tensor合并优化
+    - skill-09  # 边拉边取数据改造
 supported_agents:
   claude_code: ".claude/skills/<name>/SKILL.md（原生格式）"
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 # 智驾大模型训练性能调优 — 总控 Skill
 
-> **端到端解决方案**：整合 7 个原子 Skill，覆盖从环境探测、绑核配置、显存通信调优、
-> 代码反模式扫描、数据预处理异步化到迭代验证的完整链路。支持单项执行，也支持按推荐顺序组合使用。
+> **端到端解决方案**：整合 9 个原子 Skill，覆盖从环境探测、绑核配置、显存通信调优、
+> 代码反模式扫描、数据预处理异步化、小 Tensor 合并、数据边拉边取到迭代验证的完整链路。支持单项执行，也支持按推荐顺序组合使用。
 
 ---
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
-
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent                  | 格式        | 路径                             | 状态      |
 | ---------------------- | ----------- | -------------------------------- | --------- |
@@ -68,9 +70,6 @@ supported_agents:
 | Cursor                 | .mdc        | `.cursor/rules/<name>.mdc`       | ✅ 已适配 |
 | OpenAI Codex           | AGENTS.md   | `AGENTS.md`                      | ✅ 已适配 |
 | Cline / Roo Code       | .clinerules | `.clinerules/<name>.md`          | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -117,6 +116,8 @@ supported_agents:
 | Skill 04 通信优化 | Phase 1-4 | ❌/⏳/✅ | 0-100% | step 11-200 均值 | Z% | — |
 | Skill 05 低效代码 | Phase 1-6 | ❌/⏳/✅ | 0-100% | step 11-200 均值 | W% | — |
 | Skill 02 数据预处理 | Phase 1-6 | ❌/⏳/✅ | 0-100% | step 11-200 均值 | V% | — |
+| Skill 08 Tensor合并 | Phase 1-5 | ❌/⏳/✅ | 0-100% | step 11-200 均值 | U% | — |
+| Skill 09 边拉边取 | 改造 1-6 步 | ❌/⏳/✅ | 0-100% | 验收报告 / data_time | T% | — |
 | 综合报告 | — | ❌/⏳/✅ | 0-100% | — | Total% | 需等待所有 Skill 完成 |
 ```
 
@@ -137,6 +138,8 @@ supported_agents:
 | Skill 04 已完成 | □ | 通信优化已完成，数据已提取 |
 | Skill 05 已完成 | □ | 低效代码优化已完成，数据已提取 |
 | Skill 02 已完成（可选） | □ | 数据预处理优化已完成，数据已提取 |
+| Skill 08 已完成（可选） | □ | Tensor 合并优化已完成，数据已提取 |
+| Skill 09 已完成（可选） | □ | 边拉边取改造已完成，验收报告全 PASS |
 | 所有原子 Skill 数据已汇总 | □ | 对比表格已填写完整 |
 | 最优配置组合已确定 | □ | 基于完整数据得出结论 |
 
@@ -159,17 +162,25 @@ supported_agents:
 本 Skill 是 **编排层**，不直接执行具体优化操作，而是：
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│                              总控 Skill「训练性能调优」                                                  │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐│
-│  │ Skill 01 │ │ Skill 02 │ │ Skill 03 │ │ Skill 04 │ │ Skill 05 │ │ Skill 06 │ │ Skill 07 │ │ Skill 08 ││
-│  │ CPU绑核  │ │ 数据预处理│ │ 显存优化 │ │ 通信优化 │ │ 低效代码 │ │ DEBUG日志│ │ step对比 │ │ 断图检测 ││
-│  │          │ │          │ │          │ │          │ │          │ │          │ │          │ │          ││
-│  └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘│
-│  绑核配置    异步H2D     DDP桶/显存  HCCL调优    代码扫描    DEBUG日志   数据对比    断图检测       │
-│  多方案对比   预取重叠    碎片管理    通信缓冲    训练验证    性能分析    Excel报表    HCCL超时定位  │
-│  效果评估    NoneDP      参数联动    多机线性    迭代修复    迭代优化    趋势图表    rank不一致   │
-└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│                              总控 Skill「训练性能调优」                                  │
+│                                                                                        │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐                     │
+│  │ Skill 01 │ │ Skill 02 │ │ Skill 03 │ │ Skill 04 │ │ Skill 05 │                     │
+│  │ CPU绑核  │ │ 数据预处理│ │ 显存优化 │ │ 通信优化 │ │ 低效代码 │                     │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘                     │
+│   绑核配置    异步H2D     DDP桶/显存   HCCL调优     代码扫描                           │
+│   多方案对比  预取重叠     碎片管理     通信缓冲     训练验证                           │
+│   效果评估  Passthrough  参数联动     多机线性     迭代修复                           │
+│                                                                                        │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐                                  │
+│  │ Skill 06 │ │ Skill 07 │ │ Skill 08 │ │ Skill 09 │                                  │
+│  │ DEBUG日志│ │ step对比 │ │ Tensor合并│ │ 边拉边取 │                                  │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────┘                                  │
+│   DEBUG注入   数据对比    小Tensor拼大  索引/本体分离                                  │
+│   性能分析    Excel报表   调度开销优化  按需拉取                                       │
+│   迭代优化    趋势图表    迭代验证      重采样/熔断                                    │
+└──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 1.2 原子 Skill 概览
@@ -180,11 +191,12 @@ supported_agents:
 | 01 | CPU绑核           | `01-cpu-core-binding/`           | 环境探测 → 绑核配置 → 训练验证 → 效果评估 → 迭代优化        | 环境基础。绑核是所有后续优化的前提，收益大，成本低（仅配置环境变量+脚本）                              | NPU 训练 CPU 资源争抢、线性度差 |
 | 02 | 数据预处理优化    | `02-data-preprocessing-optimization/`    | PassthroughDataPreprocessor + async_prefetch → H2D 与训练计算重叠     | 异步化改造。将数据预处理（H2D 传输）放到异步线程+独立 Stream，与训练计算重叠，消除数据搬运瓶颈         | 数据搬运瓶颈、H2D 延迟高        |
 | 03 | 显存优化          | `03-memory-optimization/`          | DDP bucket_cap_mb + static_graph + 显存管理参数调优 → 效果对比 | 参数调优。在绑核基础上调整 DDP bucket/显存参数，收益显著（显存碎片减少，梯度同步效率提升），无代码改动 | 显存碎片化、DDP 梯度同步效率低  |
-| 04 | 通信优化          | `04-communication-optimization/`          | HCCL 通信参数调优（HCCL_BUFFSIZE、HCCL_ALGO 等）→ 效果对比     | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 5-10pp），无代码改动              | 多机通信瓶颈、跨机延迟高        |
-| 05 | 低效代码优化      | `05-inefficient-code-optimization/`      | 62 个案例扫描 → 优化方案 → SSH 远程训练验证 → 迭代对比       | 代码扫描。先用 62 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                     | 代码级性能反模式排查与修复      |
+| 04 | 通信优化          | `04-communication-optimization/`          | HCCL 通信参数调优（HCCL_BUFFSIZE、HCCL_ALGO 等）→ 效果对比     | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 4-9pp），无代码改动              | 多机通信瓶颈、跨机延迟高        |
+| 05 | 低效代码优化      | `05-inefficient-code-optimization/`      | 82 个案例扫描 → 优化方案 → SSH 远程训练验证 → 迭代对比       | 代码扫描。先用 82 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                     | 代码级性能反模式排查与修复      |
 | 06 | 训练DEBUG日志框架 | `06-training-debug-log-framework/` | 注入 DEBUG 日志 → 远程训练 → 性能瓶颈分析 → 代码优化迭代     | 精确定位。对 Stage 5 发现的热点区域注入 DEBUG 日志，获取函数级/算子级耗时数据，确认优化方向            | 需要精确定位性能瓶颈时          |
 | 07 | step数据对比工具  | `07-step-data-comparison-tool/`  | 解析训练日志 → 提取 step 级耗时 → 生成 Excel 对比报表         | 量化对比优化前后效果                                                                                   | 量化对比优化前后效果            |
-| 08 | Loss反向图一致性检测 | `08-loss-graph-consistency-check/` | 代码扫描 → 工具集成 → 训练检测 → 根因定位 → 修复建议     | 断图诊断。检测各 rank 间 loss 反向图不一致（断图/前向缺失），定位 HCCL 超时/训练卡死根因            | HCCL超时、训练卡死、rank分支不一致 |
+| 08 | Tensor合并优化    | `08-tensor-merge-optimization/` | 代码扫描 → 小 Tensor 拼大 Tensor → SSH 远程训练验证 → 迭代对比 | 调度开销优化。把同步内多个小 Tensor 拼接为大 Tensor 一次送算，减少 Kernel Launch 与算子调度开销       | 算子碎小、Cube 利用率低、Free Time 高 |
+| 09 | 边拉边取数据改造  | `09-data-fetcher-tool/` | 工程审计 → 数据访问抽象 → 索引/本体分离 → 配置凭据外置 → 可观测与验收 | 数据 IO 改造。训练节点只保留轻量索引，帧级数据按需从对象存储拉取，消除全量落盘等待                    | 数据规模超单机本地盘、需从对象存储随机按帧采样 |
 
 ### 1.3 使用方式
 
@@ -220,31 +232,39 @@ CPU绑核  →  数据预处理  →  显存优化      →  通信优化      �
                                                                      
 环境基础     异步H2D       DDP桶/显存    HCCL调优        代码扫描        精确定位       代码修复
              预取重叠      碎片管理      通信缓冲        不改代码                      \+ 训练验证
+
+（可选编排）
+  · Skill 09 边拉边取  —— 数据规模超单机本地盘时作为前置/并行项，先于或并行于 Stage 2 实施
+  · Skill 08 Tensor合并 —— 与 Stage 5+7 同期实施，聚焦小算子调度开销，复用 Skill 05 的扫描与训练验证框架
 ```
 
 
 | 阶段        | Skill                     | 理由                                                                                                       |
 | ----------- | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Stage 1** | Skill 01-cpu-core-binding          | 环境基础。绑核是所有后续优化的前提，收益大（8机线性度可从 57% 提升到 80%+），成本低（仅配置环境变量+脚本） |
+| **Stage 1** | Skill 01-cpu-core-binding          | 环境基础。绑核是所有后续优化的前提，收益大（8机线性度可从 57.7% 提升到 78%+），成本低（仅配置环境变量+脚本） |
 | **Stage 2** | Skill 02-data-preprocessing-optimization   | 异步化改造。将数据预处理（H2D 传输）放到异步线程+独立 Stream，与训练计算重叠，消除数据搬运瓶颈             |
 | **Stage 3** | Skill 03-memory-optimization         | 参数调优。在绑核基础上调整 DDP bucket/显存参数，收益显著（显存碎片减少，梯度同步效率提升），无代码改动     |
-| **Stage 4** | Skill 04-communication-optimization         | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 5-10pp），无代码改动                  |
-| **Stage 5** | Skill 05 低效代码**排查** | 代码扫描。先用 62 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                         |
+| **Stage 4** | Skill 04-communication-optimization         | 通信调优。调整 HCCL 参数优化多机通信效率，收益显著（多机线性度再提升 4-9pp），无代码改动                  |
+| **Stage 5** | Skill 05 低效代码**排查** | 代码扫描。先用 82 个案例的排查清单扫描代码，生成问题清单和优先级排序，**不改代码**                         |
 | **Stage 6** | Skill 06 DEBUG日志        | 精确定位。对 Stage 5 发现的热点区域注入 DEBUG 日志，获取函数级/算子级耗时数据，确认优化方向                |
 | **Stage 7** | Skill 05 低效代码**优化** | 代码修复 + 训练验证。按 Stage 5 的优先级逐个修复，通过 SSH 远程训练验证收益，迭代选出最优方案              |
+| **可选前置** | Skill 09-data-fetcher-tool | 数据 IO 改造。数据集规模超单机本地盘、数据已在对象存储时，按"边拉边取"改造消除全量落盘等待；与 Stage 2 相互独立、可并行 |
+| **与 Stage 5+7 并行** | Skill 08-tensor-merge-optimization | 调度开销改造。把同步内多个小 Tensor 拼接为大 Tensor 一次送算，扫描方法与训练验证复用 Skill 05 框架 |
 
 ### 2.2 预期累计收益
 
 
 | 阶段      | 优化项           | 单机预期收益 | 8机预期收益 | 累计（8机）                |
 | --------- | ---------------- | ------------ | ----------- | -------------------------- |
-| 基线      | —               | 9.30s        | 16.24s      | —                         |
-| Stage 1   | CPU绑核          | ~40%         | ~65% 线性度 | 线性度 57% → 80%+         |
-| Stage 2   | 数据预处理异步化 | ~5-15%       | ~5-15%      | step 再降 5-15%            |
-| Stage 3   | 显存优化         | ~5%          | ~6%         | 显存碎片减少，梯度同步提升 |
-| Stage 4   | 通信优化         | ~3%          | ~4%         | 线性度 80% → 85%+         |
-| Stage 5+7 | 低效代码         | ~8%          | ~8%         | step 再降 8%+              |
-| **合计**  | **全流程**       | **~55%**     | **~60%**    | **16.24s → ~6.5s**        |
+| 基线      | —               | 8.95s        | 15.52s      | —                         |
+| Stage 1   | CPU绑核          | ~19%         | ~41% step 降 | 线性度 57.7% → 78.5%        |
+| Stage 2   | 数据预处理异步化 | ~4-13%       | ~4-13%      | step 再降 4-13%            |
+| Stage 3   | 显存优化         | ~4-6%          | ~5-7%         | 显存碎片减少，梯度同步提升 |
+| Stage 4   | 通信优化         | ~2-4%          | ~4%         | 线性度 78.5% → 83%+         |
+| Stage 5+7 | 低效代码         | ~7-9%          | ~7-9%         | step 再降 7-9%              |
+| 并行可选  | Tensor 合并      | ~2-6%          | ~2-6%         | 调度开销下降（与低效代码叠加计） |
+| 前置可选  | 边拉边取         | 启动时间/磁盘占用下降 | 同左   | 消除全量落盘等待（不计入 step 收益） |
+| **合计**  | **全流程**       | **~53%**     | **~60%**    | **15.52s → ~6.2s**        |
 
 > 以上为某多任务模型在昇腾 910B 上的实测参考值，实际收益因模型而异。
 
@@ -353,7 +373,7 @@ else:
 总控 Skill 在调用原子 Skill 时，将缓存参数注入上下文：
 
 ```
-总控 → Skill 02:
+总控 → Skill 01:
   "SSH: train-user@10.0.0.100:30693 (pem: /path/to/keypair-train.pem)
    代码路径: /home/train-user/your_project/
    训练命令: bash tools/train.sh configs/your_model.py 8
@@ -361,14 +381,14 @@ else:
    统计区间: step 11~200
    请执行 CPU 绑核优化。"
 
-总控 → Skill 01:
+总控 → Skill 04:
   "SSH/代码/训练命令: [同上，从缓存读取]
-   当前基线 step 耗时: 9.25s (Stage 1 绑核后)
-   请执行 CPU 绑核优化。"
+   当前基线 step 耗时: 9.18s (Stage 1 绑核后)
+   请执行通信优化。"
 
 总控 → Skill 02:
   "SSH/代码/训练命令: [同上，从缓存读取]
-   当前基线 step 耗时: 8.69s (Stage 2 显存优化后)
+   当前基线 step 耗时: 7.61s (代码修复后)
    请执行数据预处理优化。"
 ```
 
@@ -504,7 +524,7 @@ Step 0 完成后，Agent 展示初步分析并请用户选择需要的输出：
 | **输出 1** | 初步分析报告         | 框架匹配、适用性评估、优化方案列表、各方案预计收益 | 否              | Skill 05 扫描     |
 | **输出 2** | 代码修改             | 实际修改代码（绑核配置/数据预处理/低效代码修复等） | 否              | Skill 02/04/05/06 |
 | **输出 3** | 迭代训练验证         | 修改代码 → 训练 → 收集日志（Agent 或用户执行）   | 是              | 全部 Skill        |
-| **输出 4** | 性能统计与方案对比   | 解析训练日志，生成 step 级统计、对比 Excel、趋势图 | 需要日志        | Skill 03          |
+| **输出 4** | 性能统计与方案对比   | 解析训练日志，生成 step 级统计、对比 Excel、趋势图 | 需要日志        | Skill 07          |
 | **输出 5** | 最终优化方案结论报告 | 汇总所有优化方案，输出完整验证对比和最终推荐       | 需要 1-4 的结果 | 总控 Skill        |
 
 **用户选择示例**：
@@ -539,13 +559,13 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 **执行内容**：
 
 1. 基于 Step 0 的框架检测结果
-2. 调用 Skill 05 的 Phase 2（代码扫描）— 基于 62 个案例的排查清单扫描
+2. 调用 Skill 05 的 Phase 2（代码扫描）— 基于 82 个案例的排查清单扫描
 3. 评估各优化维度的适用性和预计收益：
 
 
 | 优化维度         | 适用性                              | 预计收益            | 优先级 |
 | ---------------- | ----------------------------------- | ------------------- | ------ |
-| CPU 绑核         | ✅ 适用 / ⚠️ 部分适用 / ❌ 不适用 | 8机线性度 57%→80%+ | P0     |
+| CPU 绑核         | ✅ 适用 / ⚠️ 部分适用 / ❌ 不适用 | 8机线性度 57.7%→78%+ | P0     |
 | 显存优化         | ✅ / ⚠️ / ❌                      | step 再降 5-6%      | P1     |
 | 通信优化         | ✅ / ⚠️ / ❌                      | step 再降 3-4%      | P1     |
 | 低效代码         | ✅ / ⚠️ / ❌                      | step 再降 5-8%      | P1     |
@@ -803,9 +823,10 @@ Agent: 好的，将依次执行：输出1（初步分析）→ 输出2（代码�
 | "帮我验证这个优化的效果" | Skill 05 Phase 4 + Skill 07 | 远程训练 + 对比                       |
 | "帮我加 DEBUG 日志"      | Skill 06                    | 注入日志 + 分析                       |
 | "帮我对比两份训练日志"   | Skill 07                    | 生成 Excel 对比报表                   |
-| "HCCL 超时怎么排查"      | Skill 08                    | 断图检测 + 根因定位                   |
-| "训练卡死了"             | Skill 08                    | 断图检测（排除断图后再查其他原因）    |
-| "各 rank loss 不一致"    | Skill 08                    | 代码扫描 + 工具集成 + 训练检测        |
+| "帮我做 Tensor 合并"       | Skill 08                    | 扫描合并点 + 训练验证 + 迭代对比      |
+| "调度开销大/算子碎小怎么优化" | Skill 08                    | 小 Tensor 拼大 + Cube 利用率分析      |
+| "帮我改造数据边拉边取"     | Skill 09                    | 六步改造法 + 验收报告                 |
+| "训练数据不想全量落盘"     | Skill 09                    | 索引/本体分离 + 按需拉取              |
 
 ---
 
@@ -825,14 +846,17 @@ python skill/00-training-perf-orchestration/scripts/export_skills.py \
 ```
 training_perf_tuning_skills/
 ├── 00-training-perf-orchestration/
-│   └── SKILL.md
+│   ├── SKILL.md
+│   └── scripts/
 ├── 01-cpu-core-binding/
 │   ├── SKILL.md
 │   ├── reference/
 │   └── templates/
 ├── 02-data-preprocessing-optimization/
 │   ├── SKILL.md
-│   └── reference/
+│   ├── reference/
+│   ├── scripts/
+│   └── templates/
 ├── 03-memory-optimization/
 │   ├── SKILL.md
 │   ├── reference/
@@ -843,18 +867,26 @@ training_perf_tuning_skills/
 │   └── templates/
 ├── 05-inefficient-code-optimization/
 │   ├── SKILL.md
-│   └── reference/
+│   ├── reference/
+│   ├── scripts/
+│   └── templates/
 ├── 06-training-debug-log-framework/
 │   ├── SKILL.md
-│   ├── references/
+│   ├── reference/
+│   ├── scripts/
 │   └── templates/
-└── 07-step-data-comparison-tool/
+├── 07-step-data-comparison-tool/
+│   ├── SKILL.md
+│   ├── README.md
+│   └── scripts/
+├── 08-tensor-merge-optimization/
+│   ├── SKILL.md
+│   ├── reference/
+│   └── templates/
+└── 09-data-fetcher-tool/
     ├── SKILL.md
-    ├── README.md
-    └── scripts/
-└── 08-loss-graph-consistency-check/
-    ├── SKILL.md
-    ├── reference/
+    ├── references/
+    ├── scripts/
     └── templates/
 ```
 
@@ -878,8 +910,11 @@ cp -r skill/01-cpu-core-binding/ /target/skill/
 # 只需要日志对比工具
 cp -r skill/07-step-data-comparison-tool/ /anywhere/
 
-# 只需要断图检测工具
-cp -r skill/08-loss-graph-consistency-check/ /target/skill/
+# 只需要 Tensor 合并优化
+cp -r skill/08-tensor-merge-optimization/ /target/skill/
+
+# 只需要边拉边取改造
+cp -r skill/09-data-fetcher-tool/ /target/skill/
 ```
 
 ---
@@ -911,16 +946,17 @@ cp -r skill/08-loss-graph-consistency-check/ /target/skill/
      │ DEBUG日志 │         │ 低效代码  │   │
      └─────┬─────┘         └───────────┘   │
            │                                │
-     ┌─────▼─────┐                          │
-     │ Skill 08  │                          │
-     │ 断图检测  │                          │
-     └───────────┘                          │
+     ┌─────▼─────┐   ┌─────────────┐        │
+     │ Skill 08  │   │  Skill 09   │        │
+     │ Tensor合并│   │  边拉边取   │        │
+     └───────────┘   └─────────────┘        │
                                   │         │
            └──────────────────────┼─────────┘
                                   │
-                           Skill 07 被 Skill 01/02/03/04/05/06
+                           Skill 07 被 Skill 01/02/03/04/05/06/08
                            在效果评估阶段调用
-                           Skill 08 被 Skill 06/07 联合使用
+                           Skill 08 与 Skill 05 共享代码扫描框架
+                           Skill 09 独立于算力优化链路，可先行实施
 ```
 
 **核心依赖**：
@@ -930,8 +966,9 @@ cp -r skill/08-loss-graph-consistency-check/ /target/skill/
 - Skill 03-memory-optimization 和 Skill04-communication-optimization 可独立执行，也可组合使用
 - Skill 05-inefficient-code-optimization为 **独立扫描工具**，不依赖其他 Skill，可随时执行
 - Skill 06 是 **诊断基础**，Skill 01/02/03/04/05 可选前置使用
-- Skill 07 是 **基础工具**，被其他 6 个 Skill 在"效果评估"阶段调用
-- Skill 08 是 **断图诊断工具**，当 HCCL 超时/训练卡死时优先调度，可与 Skill 06/07 联合使用
+- Skill 07 是 **基础工具**，被其他 Skill 在"效果评估"阶段调用
+- Skill 08 是 **Tensor 合并优化**，与 Skill 05 共享扫描框架，聚焦"调度开销"维度
+- Skill 09 是 **数据 IO 改造（边拉边取）**，独立于算力优化链路，数据规模超单机本地盘时优先实施
 
 ---
 
@@ -986,7 +1023,7 @@ Agent:
 3. [输出 1] 初步分析报告
    → 代码扫描发现 5 个 P0 + 8 个 P1 案例
    → 评估: 绑核(P0)、通信(P1)、代码修复(P1)、异步化(P2)
-   → 预计全流程收益: ~60%（16.24s → ~6.5s）
+   → 预计全流程收益: ~60%（15.52s → ~6.2s）
 
 4. ⚠️ 请用户确认 → 用户: "确认，继续"
 
@@ -1000,21 +1037,21 @@ Agent:
 6. ⚠️ 请用户确认 → 用户: "确认修改"
 
 7. [输出 3] 迭代训练验证
-   → 基线训练 200 步: 16.24s
-   → 方案 1（绑核）: 9.25s（线性度 57%→80%）
-   → 方案 2（+通信显存）: 8.69s（线性度 80%→84%）
-   → 方案 3（+代码修复）: 7.98s（↓8.2%）
-   → 方案 4（+异步化）: 6.53s（↓18.2%）
+   → 基线训练 200 步: 15.52s
+   → 方案 1（绑核）: 9.18s（线性度 57.7%→78.5%）
+   → 方案 2（+通信显存）: 8.27s（线性度 78.5%→82%）
+   → 方案 3（+代码修复）: 7.61s（↓8.0%）
+   → 方案 4（+异步化）: 6.21s（↓18.4%）
 
 8. [输出 4] 性能统计对比
    → 生成 4 份对比 Excel
    → step 11~200 均值对比:
-     基线 16.24s → 绑核 9.25s → 通信 8.69s → 代码 7.98s → 异步化 6.53s
+     基线 15.52s → 绑核 9.18s → 通信 8.27s → 代码 7.61s → 异步化 6.21s
 
 9. ⚠️ 请用户确认 → 用户: "确认数据"
 
 10. [输出 5] 最终优化报告
-    → 全流程: 16.24s → 6.53s（↓60%），线性度 57% → 84%
+    → 全流程: 15.52s → 6.21s（↓60%），线性度 57.7% → 82%
     → 推荐方案: 全部 4 项组合
     → 最终配置已生成
 ```
@@ -1124,7 +1161,7 @@ Agent:
    │ Mode:    A（Agent 自主执行）              │
    │ Outputs: 1+2+3+4+5                      │
    │ Progress: 输出 1-2 已完成                │
-   │ Baseline: 8.69s (after 输出2)            │
+   │ Baseline: 8.27s (after 输出2)            │
    └─────────────────────────────────────────┘
 3. 询问: "是否继续使用此会话？"
    → 用户: "确认"
@@ -1176,5 +1213,5 @@ Agent:
 | Skill 导出脚本 | `scripts/export_skills.py`   | ✅ 已有 | 从远端导出 Skill 资源时           |
 | 会话管理脚本   | `scripts/session_manager.py` | ✅ 已有 | Phase 0 初始化/恢复会话缓存时     |
 
-> **说明**：Skill 00 作为总控 Skill，主要通过调用子 Skill（01-07）的脚本来执行具体任务。
+> **说明**：Skill 00 作为总控 Skill，主要通过调用子 Skill（01-09）的脚本来执行具体任务。
 > 子 Skill 的 L3 资源通过各自的 SKILL.md 索引加载，不在本层重复索引。

@@ -3,8 +3,8 @@
 """
 智驾大模型训练性能调优 — Skill 一键导出工具
 
-将全部 Skill（总控 + 5 个原子 Skill）打包为 zip 文件，
-方便分发到其他项目或机器。
+将全部 Skill（总控 + 各编号原子 Skill）打包为 zip 文件，
+方便分发到其他项目或机器。Skill 目录通过"两位数字前缀"自动扫描，新增 Skill 无需改本脚本。
 
 用法:
   python export_skills.py [--output OUTPUT_ZIP] [--skill-dir SKILL_DIR]
@@ -17,6 +17,7 @@
 
 import argparse
 import os
+import re
 import sys
 import zipfile
 import tempfile
@@ -24,17 +25,12 @@ import shutil
 from datetime import datetime
 
 
-# 要打包的 Skill 目录（按编号排序）
-SKILL_DIRS = [
-    "00-training-perf-orchestration",
-    "01-cpu-core-binding",
-    "02-data-preprocessing-optimization",
-    "03-memory-optimization",
-    "04-communication-optimization",
-    "05-inefficient-code-optimization",
-    "06-training-debug-log-framework",
-    "07-step-data-comparison-tool",
-]
+def discover_skill_dirs(skill_dir):
+    """扫描 Skill 根目录下所有两位数字前缀的子目录（00 总控 + 各原子 Skill）。"""
+    return sorted(
+        d for d in os.listdir(skill_dir)
+        if re.match(r"^\d{2}-", d) and os.path.isdir(os.path.join(skill_dir, d))
+    )
 
 # 排除的文件/目录模式
 EXCLUDE_PATTERNS = [
@@ -61,20 +57,8 @@ def export_skills(skill_dir, output_path):
         print(f"ERROR: Skill 目录不存在: {skill_dir}")
         sys.exit(1)
 
-    # 检查各 Skill 目录是否存在
-    found_skills = []
-    missing_skills = []
-    for sd in SKILL_DIRS:
-        full_path = os.path.join(skill_dir, sd)
-        if os.path.isdir(full_path):
-            found_skills.append(sd)
-        else:
-            missing_skills.append(sd)
-
-    if missing_skills:
-        print(f"WARNING: 以下 Skill 目录未找到（将跳过）:")
-        for ms in missing_skills:
-            print(f"  - {ms}")
+    # 扫描待打包的 Skill 目录
+    found_skills = discover_skill_dirs(skill_dir)
 
     if not found_skills:
         print("ERROR: 没有找到任何 Skill 目录")

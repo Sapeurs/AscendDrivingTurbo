@@ -79,15 +79,15 @@ def generate_report(baseline_log, plans, output_path):
         lines.append(f"- **方案**: {best_plan}")
         lines.append(f"- **step 11~200 均值**: {best_time:.3f}s")
         lines.append(f"- **收益**: ↓{overall_benefit:.1f}%")
-        lines.append(f"- **建议**: {'✅ 强烈建议实施' if overall_benefit > 5 else '⚠️ 根据项目情况决定'}")
+        lines.append(f"- **建议**: {'✅ 强烈建议实施' if overall_benefit > 10 else '⚠️ 根据项目情况决定'}")
         lines.append("")
 
     # 收益评估
     lines.append("## 是否有必要修改？\n")
     lines.append("| 收益范围 | 建议 |")
     lines.append("|---------|------|")
-    lines.append("| > 5% | ✅ 建议修改 |")
-    lines.append("| 2-5% | ⚠️ 根据项目时间安排 |")
+    lines.append("| > 10% | ✅ 强烈建议修改 |")
+    lines.append("| 5-10% | ⚠️ 建议修改 |")
     lines.append("| < 2% | ❌ 暂不建议 |")
     lines.append("")
 

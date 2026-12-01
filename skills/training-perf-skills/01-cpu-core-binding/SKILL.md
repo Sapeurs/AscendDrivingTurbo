@@ -75,7 +75,6 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 
 # CPU 绑核优化 — 操作手册
@@ -94,7 +93,7 @@ supported_agents:
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -102,9 +101,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -1140,9 +1136,9 @@ export TRAIN_PORT=29505                     # 训练端口
 
 | 指标 | 未绑核 | 绑核后 | 提升 |
 |------|--------|--------|------|
-| 1 机单 step 耗时 | 9.3s | 7.5s | -19% |
-| 8 机单 step 耗时 | 16.2s | 9.6s | -41% |
-| 8 机线性度 | 57% | 78% | +21pp |
+| 1 机单 step 耗时 | 8.953s | 7.21s | -19.5% |
+| 8 机单 step 耗时 | 15.52s | 9.18s | -40.8% |
+| 8 机线性度 | 57.7% | 78.5% | +20.8pp |
 
 推荐核分配比例（无 root 权限）：
 

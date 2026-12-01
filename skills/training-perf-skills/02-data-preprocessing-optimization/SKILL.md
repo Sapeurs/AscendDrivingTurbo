@@ -50,7 +50,6 @@ supported_agents:
   cursor: ".cursor/rules/<name>.mdc（YAML frontmatter + Markdown）"
   codex: "AGENTS.md（项目根目录，纯 Markdown）"
   cline: ".clinerules/<name>.md（YAML frontmatter + Markdown）"
-  regenerate: "python workdir/skill/convert_skills.py"
 ---
 
 # 数据预处理优化 Skill
@@ -62,7 +61,7 @@ supported_agents:
 
 ## 多 Agent 兼容
 
-本 Skill 支持多种 AI 编码 Agent 导入使用。通过 `workdir/skill/convert_skills.py` 自动生成适配格式：
+本 Skill 支持多种 AI 编码 Agent 导入使用。按目标 Agent 的格式约定放置即可，推荐路径如下：
 
 | Agent | 格式 | 路径 | 状态 |
 |-------|------|------|------|
@@ -70,9 +69,6 @@ supported_agents:
 | Cursor | .mdc | `.cursor/rules/<name>.mdc` | ✅ 已适配 |
 | OpenAI Codex | AGENTS.md | `AGENTS.md` | ✅ 已适配 |
 | Cline / Roo Code | .clinerules | `.clinerules/<name>.md` | ✅ 已适配 |
-
-> **重新生成**: `python workdir/skill/convert_skills.py`
-> **清除生成**: `python workdir/skill/convert_skills.py --clean`
 
 ---
 
@@ -174,7 +170,7 @@ supported_agents:
 
 | 能力 | 说明 |
 |------|------|
-| ✅ 代码扫描与分析 | 检测框架类型、识别串行预处理瓶颈、定位 5 个关键修改点 |
+| ✅ 代码扫描与分析 | 检测框架类型、识别串行预处理瓶颈、定位 5 个关键修改点（收敛为 4 个文件角色） |
 | ✅ 扫描报告 | 生成框架匹配结果、优化点列表、验证点清单、可选 DEBUG 日志建议 |
 | ✅ 代码修改 | 按方案修改源代码（PassthroughDataPreprocessor 注册、config、init、async_prefetch、训练入口适配） |
 | ✅ 远程训练 | 通过 SSH 在 NPU 环境执行训练，支持步数监控与自动终止（默认 200 步） |
@@ -371,7 +367,7 @@ grep -rn "class.*TrainLoop\|run_epoch\|npu_run_epoch" <code_path> --include="*.p
 | mmengine + 自定义预处理器 | 已有 `data_preprocessor` 配置 | 需评估现有预处理器是否可替换 |
 | 非 mmengine | 自定义训练循环 | 仅做 async_prefetch 改造，无需 PassthroughDataPreprocessor |
 
-#### 2.2 5 个关键修改点识别
+#### 2.2 5 个关键修改点识别（对应 4 个文件角色，见 `reference/modification-guide.md`）
 
 对 mmengine 框架，需要识别以下 5 个修改点：
 
@@ -843,7 +839,8 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 ## 是否有必要修改？
 - 收益 > 10%: ✅ 强烈建议修改
 - 收益 5-10%: ⚠️ 建议修改
-- 收益 < 5%: ❌ 暂不建议修改（瓶颈可能不在数据搬运）
+- 收益 2-5%: 🕐 根据项目时间安排
+- 收益 < 2%: ❌ 暂不建议修改（瓶颈可能不在数据搬运）
 
 ## 进一步建议
 - 异步预取是**必要但非充分**的优化，必须配合独立线程 + PassthroughDataPreprocessor，
@@ -864,7 +861,7 @@ python ${SKILL_DIR}/scripts/generate_report.py \
 2. **给出后续建议**：
    - 是否需要 8 机验证（如仅做了 1 机）
    - 是否需要更长时间（如 1000 步）的验证
-   - 是否需要与其他 Skill（02/04/05）联合优化
+   - 是否需要与其他 Skill（04/05）联合优化
    - profiling 验证建议
 3. **等待用户确认** 是否执行新一轮优化
 
