@@ -19,6 +19,7 @@ Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import torch
 from torch.autograd import Function
 
+import mx_driving._C
 import ad_driving._C
 
 # Same materialization limit as the forward C++ op (BBoxOverlaps.cpp) to guard
@@ -159,7 +160,7 @@ class BboxOverlapsFunction(Function):
 
         bboxes1_reshaped = bboxes1.reshape(-1, m, 4)
         bboxes2_reshaped = bboxes2.reshape(-1, n, 4)
-        res = ad_driving._C.npu_bbox_overlaps(bboxes1_reshaped, bboxes2_reshaped, mode_flag, is_aligned, eps)
+        res = mx_driving._C.npu_bbox_overlaps(bboxes1_reshaped, bboxes2_reshaped, mode_flag, is_aligned, eps)
 
         if is_aligned:
             target_shape = list(batch_shape) + [m]

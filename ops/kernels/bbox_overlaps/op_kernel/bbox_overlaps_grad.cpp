@@ -257,6 +257,11 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
             AscendC::Sub(overlapCoef, recUnion, dIouDAreaFactor, length);
         }
 
+        // Tie rule: when a coordinate of boxes_a equals boxes_b exactly (e.g. identical boxes),
+        // torch.max/min autograd in the reference splits the gradient of that tie evenly, so both
+        // boxes get half of the overlap/enclose term. Each side first takes the full term on a
+        // non-strict comparison (win-or-tie), then 0.5 is moved back to the other side on a tie.
+
         CompareScalar(mask2, w, static_cast<float>(0.0), AscendC::CMPMODE::GT, length);
 
         Compare(mask, x1a, x1b, AscendC::CMPMODE::GE, length);
@@ -264,6 +269,12 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, x1a, x1b, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, h, length);
         AscendC::Sub(tmp2, y1a, y2a, length);
         LocalTensor<T> dIouDx1a = gradALocal;
@@ -272,11 +283,17 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         AscendC::Add(dIouDx1a, dIouDx1a, tmp2, length);
         AscendC::Mul(dIouDx1a, dIouDx1a, gradOutLocal, length);
 
-        Compare(mask, x1b, x1a, AscendC::CMPMODE::GT, length);
+        Compare(mask, x1b, x1a, AscendC::CMPMODE::GE, length);
         Duplicate(tmp, static_cast<T>(-1.0), length);
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, x1b, x1a, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, h, length);
         AscendC::Sub(tmp2, y1b, y2b, length);
         LocalTensor<T> dIouDx1b = gradBLocal;
@@ -295,6 +312,12 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, x2a, x2b, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(-0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, h, length);
         AscendC::Sub(tmp2, y2a, y1a, length);
         LocalTensor<T> dIouDx2a = gradALocal[2 * nAligned_];
@@ -303,11 +326,17 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         AscendC::Add(dIouDx2a, dIouDx2a, tmp2, length);
         AscendC::Mul(dIouDx2a, dIouDx2a, gradOutLocal, length);
 
-        Compare(mask, x2b, x2a, AscendC::CMPMODE::LT, length);
+        Compare(mask, x2b, x2a, AscendC::CMPMODE::LE, length);
         Duplicate(tmp, static_cast<T>(1.0), length);
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, x2b, x2a, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(-0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, h, length);
         AscendC::Sub(tmp2, y2b, y1b, length);
         LocalTensor<T> dIouDx2b = gradBLocal[2 * nAligned_];
@@ -328,6 +357,12 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, y1a, y1b, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, w, length);
         AscendC::Sub(tmp2, x1a, x2a, length);
         LocalTensor<T> dIouDy1a = gradALocal[nAligned_];
@@ -336,11 +371,17 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         AscendC::Add(dIouDy1a, dIouDy1a, tmp2, length);
         AscendC::Mul(dIouDy1a, dIouDy1a, gradOutLocal, length);
 
-        Compare(mask, y1b, y1a, AscendC::CMPMODE::GT, length);
+        Compare(mask, y1b, y1a, AscendC::CMPMODE::GE, length);
         Duplicate(tmp, static_cast<T>(-1.0), length);
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, y1b, y1a, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, w, length);
         AscendC::Sub(tmp2, x1b, x2b, length);
         LocalTensor<T> dIouDy1b = gradBLocal[nAligned_];
@@ -359,6 +400,12 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, y2a, y2b, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(-0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, w, length);
         AscendC::Sub(tmp2, x2a, x1a, length);
         LocalTensor<T> dIouDy2a = gradALocal[3 * nAligned_];
@@ -367,11 +414,17 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
         AscendC::Add(dIouDy2a, dIouDy2a, tmp2, length);
         AscendC::Mul(dIouDy2a, dIouDy2a, gradOutLocal, length);
 
-        Compare(mask, y2b, y2a, AscendC::CMPMODE::LT, length);
+        Compare(mask, y2b, y2a, AscendC::CMPMODE::LE, length);
         Duplicate(tmp, static_cast<T>(1.0), length);
         And(mask, mask, mask2, length);
         Select(tmp, mask, tmp, static_cast<float>(0.0),
             AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        Compare(mask, y2b, y2a, AscendC::CMPMODE::EQ, length);
+        And(mask, mask, mask2, length);
+        Duplicate(tmp2, static_cast<T>(-0.5), length);
+        Select(tmp2, mask, tmp2, static_cast<float>(0.0),
+            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+        AscendC::Add(tmp, tmp, tmp2, length);
         AscendC::Mul(tmp, tmp, w, length);
         AscendC::Sub(tmp2, x2b, x1b, length);
         LocalTensor<T> dIouDy2b = gradBLocal[3 * nAligned_];
@@ -395,15 +448,27 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, x1a, x1b, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encH, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradALocal, gradALocal, tmp2, length);
 
-            Compare(mask, x1b, x1a, AscendC::CMPMODE::LT, length);
+            Compare(mask, x1b, x1a, AscendC::CMPMODE::LE, length);
             Duplicate(tmp2, static_cast<T>(-1.0), length);
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, x1b, x1a, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encH, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradBLocal, gradBLocal, tmp2, length);
@@ -413,15 +478,27 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, x2a, x2b, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(-0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encH, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradALocal[2 * nAligned_], gradALocal[2 * nAligned_], tmp2, length);
 
-            Compare(mask, x2b, x2a, AscendC::CMPMODE::GT, length);
+            Compare(mask, x2b, x2a, AscendC::CMPMODE::GE, length);
             Duplicate(tmp2, static_cast<T>(1.0), length);
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, x2b, x2a, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(-0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encH, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradBLocal[2 * nAligned_], gradBLocal[2 * nAligned_], tmp2, length);
@@ -433,15 +510,27 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, y1a, y1b, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encW, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradALocal[nAligned_], gradALocal[nAligned_], tmp2, length);
 
-            Compare(mask, y1b, y1a, AscendC::CMPMODE::LT, length);
+            Compare(mask, y1b, y1a, AscendC::CMPMODE::LE, length);
             Duplicate(tmp2, static_cast<T>(-1.0), length);
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, y1b, y1a, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encW, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradBLocal[nAligned_], gradBLocal[nAligned_], tmp2, length);
@@ -451,15 +540,27 @@ template <typename T, int N> class KernelBboxOverlapsGrad {
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, y2a, y2b, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(-0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encW, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradALocal[3 * nAligned_], gradALocal[3 * nAligned_], tmp2, length);
 
-            Compare(mask, y2b, y2a, AscendC::CMPMODE::GT, length);
+            Compare(mask, y2b, y2a, AscendC::CMPMODE::GE, length);
             Duplicate(tmp2, static_cast<T>(1.0), length);
             And(mask, mask, mask2, length);
             Select(tmp2, mask, tmp2, static_cast<float>(0.0),
                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            Compare(mask, y2b, y2a, AscendC::CMPMODE::EQ, length);
+            And(mask, mask, mask2, length);
+            Duplicate(tmp3, static_cast<T>(-0.5), length);
+            Select(tmp3, mask, tmp3, static_cast<float>(0.0),
+                AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, length);
+            AscendC::Add(tmp2, tmp2, tmp3, length);
             AscendC::Mul(tmp2, tmp2, encW, length);
             AscendC::Mul(tmp2, tmp, tmp2, length);
             AscendC::Add(gradBLocal[3 * nAligned_], gradBLocal[3 * nAligned_], tmp2, length);
@@ -536,3 +637,4 @@ extern "C" __global__ __aicore__ void bbox_overlaps_grad(
     op.Init(boxes_a, boxes_b, grad_out, grad_a, grad_b, &tilingData, &pipe);
     op.Process();
 }
+
