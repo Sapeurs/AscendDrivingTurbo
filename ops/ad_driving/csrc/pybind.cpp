@@ -181,4 +181,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_steer_acc_integrate
     m.def("npu_steer_acc_integrate", &npu_steer_acc_integrate, "npu_steer_acc_integrate NPU version",
         py::arg("steer_acc"), py::arg("gt_ts"), py::arg("init_state"), py::arg("gt_loc") = py::none());
+
+    // npu_max_freespace_cal
+    m.def("npu_max_freespace_cal", &npu_max_freespace_cal, "npu_max_freespace_cal NPU version",
+        py::arg("gt"), py::arg("classIds"), py::arg("classWeights"),
+        py::arg("dilate_size"), py::arg("fill_mode") = 0);
 }

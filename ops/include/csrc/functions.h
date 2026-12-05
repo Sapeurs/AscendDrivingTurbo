@@ -266,4 +266,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_relugrad_batchnormgrad(const 
 // -> pred_traj [B, N, 2], v_batch [B, N], ts_mask [B, N]
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_steer_acc_integrate(const at::Tensor& steer_acc,
     const at::Tensor& gt_ts, const at::Tensor& init_state, const c10::optional<at::Tensor>& gt_loc);
+
+// AdDrivingMaxFreespaceCal: 最大可行驶区域权重（freespace 主域 CCL + 权重）
+// gt [B, H, W] INT32 / classIds [8] INT32 / classWeights [9] FLOAT32
+// -> gtOut [B, H, W] INT32, weights [B, H, W] FLOAT32；属性 dilate_size / fill_mode
+std::tuple<at::Tensor, at::Tensor> npu_max_freespace_cal(const at::Tensor& gt,
+    const at::Tensor& classIds, const at::Tensor& classWeights, int64_t dilateSize, int64_t fillMode);
 #endif // CSRC_FUNCTIONS_H_

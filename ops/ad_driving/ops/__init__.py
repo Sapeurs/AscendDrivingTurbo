@@ -59,4 +59,13 @@ from .loss_by_feat import (  # noqa: F401
 loss_by_feat_targets = build_targets_for_loss
 from .relugrad_batchnormgrad import relugrad_batchnormgrad, RelugradBatchnormgradFunction  # noqa: F401
 from .steer_acc_integrate import steer_acc_integrate, sa_predict, SteerAccIntegrateFunction  # noqa: F401
+from .max_freespace_cal import (  # noqa: F401
+    max_freespace_cal,
+    max_freespace_region_weights,
+    op_stage,
+    op_dump_mode,
+    op_impl,
+    set_impl,
+    set_torch_fallback,
+)
 from .nms_rotated import nms_rotated  # noqa: F401
