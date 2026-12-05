@@ -30,7 +30,10 @@
  * 固定 buffer（标量/局部和 staging）与 TPipe 对齐由 UB_RESERVED_BYTES 预留。
  */
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 
 #include <graph/types.h>
 #include <log/log.h>
@@ -42,17 +45,23 @@
 #include "tiling/platform/platform_ascendc.h"
 
 namespace {
-constexpr uint32_t UB_RESERVED_BYTES = 24 * 1024;
+constexpr uint32_t UB_RESERVED_BYTES = 28 * 1024;   // 含跨核栅障 UB（2KB+32B）
 constexpr uint32_t FLOAT_SIZE = 4;
 constexpr uint32_t BYTE_ALIGN_32 = 32;
 constexpr int64_t TILE_ALIGN = 64;            // ReduceSum / 向量对齐
 constexpr int64_t MIN_TILE_ELEMS = 512;
 constexpr int64_t MAX_TILE_ELEMS = 8192;
 constexpr int64_t WS_SLOT = 8;                // workspace 每任务 8 个 float（32B）
+constexpr int64_t BNR_BAR_SLOT = 8;           // 跨核栅障：每核 8 个 int32（32B），追加在 userWs 末尾
 constexpr int64_t MAX_SPLIT = 16;             // 单通道最多拆 16 份
 constexpr int64_t MIN_ELEMS_PER_SPLIT = 256;
 constexpr int64_t MAX_TASKS_PER_CORE = 32;
 constexpr int64_t MAX_BLOCK_COUNT = 4095;     // DataCopyExtParams.blockCount 上限
+// 整块连续（contig）路线：单核内每个元素 4 个 fp32 buffer（data / a 模板 / b 模板 / ReduceSum work），
+// 通道级小 buffer（15 块 × align(C,64) float）预留固定字节
+constexpr uint32_t CONTIG_CHAN_RESERVE_BYTES = 28 * 1024;   // 含跨核栅障 UB（2KB+32B）
+constexpr int64_t CONTIG_MAX_CHAN = 256;      // 15*align(C,64)*4B ≤ 24KB；超过走原路径
+constexpr int64_t CONTIG_MIN_ELEMS = 65536;   // 太小走原路径（启动开销已可忽略）
 constexpr uint32_t MIN_DIM_NUM = 2;
 constexpr uint32_t ATTR_IDX_EPSILON = 0;
 constexpr uint32_t ATTR_IDX_MOMENTUM = 1;
@@ -73,6 +82,19 @@ int64_t GcdI64(int64_t a, int64_t b) {
 
 int64_t AlignUpI64(int64_t x, int64_t a) {
     return (x + a - 1) / a * a;
+}
+
+// 跨核栅障 token：每次调用唯一（进程随机种子 ^ 单调序号 × 黄金比例常数），保证非 0，
+// 且不会与 workspace 中上次调用残留的槽位值相等，避免栅障被误判为已到齐。
+uint32_t MakeSyncToken() {
+    static const uint32_t seed = []() {
+        uint32_t s = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() & 0xffffffffULL);
+        return s | 0x1U;
+    }();
+    static std::atomic<uint32_t> seq{0};
+    uint32_t token = seed ^ (seq.fetch_add(1, std::memory_order_relaxed) * 2654435761U);
+    return token == 0 ? 1U : token;
 }
 
 // 选择单通道拆分份数：优先取能让 cNum*S 被核数整除的最小 S（负载完全均衡），
@@ -183,16 +205,19 @@ static ge::graphStatus TilingForBatchnormRelu(gert::TilingContext *context) {
         tiling.set_tileElems(static_cast<uint32_t>(TILE_ALIGN));
         tiling.set_rowsPerTile(1);
         tiling.set_rowMode(0);
+        tiling.set_contigMode(0);
+        tiling.set_contigRowLen(0);
         tiling.set_splitCore(1);
         tiling.set_totalTasks(0);
         tiling.set_tasksPerCore(0);
         tiling.set_tasksTail(0);
         tiling.set_usedCoreNum(1);
-        tiling.set_userWsFloats(static_cast<uint32_t>(WS_SLOT));
+        tiling.set_userWsFloats(static_cast<uint32_t>(WS_SLOT + BNR_BAR_SLOT));
+        tiling.set_syncToken(MakeSyncToken());
         ADD_TILING_DATA(context, tiling);
         context->SetBlockDim(1);
         context->SetTilingKey(TILING_KEY_DEFAULT);
-        currentWorkspace[0] = sysWorkspaceSize + static_cast<size_t>(WS_SLOT) * FLOAT_SIZE;
+        currentWorkspace[0] = sysWorkspaceSize + static_cast<size_t>((WS_SLOT + BNR_BAR_SLOT) * FLOAT_SIZE);
         return ge::GRAPH_SUCCESS;
     }
 
@@ -219,12 +244,90 @@ static ge::graphStatus TilingForBatchnormRelu(gert::TilingContext *context) {
         rowsPerTile = std::max<int64_t>(rowsPerTile, 1);
     }
 
+    // ---------------- 整块连续（contig）路线 ----------------
+    // 观察：[N, C, inner] 中连续 K 个 N 行（K*C*inner 个元素）在 GM 上完全连续，
+    // 因此当 C*inner 本身是 32B 整数倍时，可整块 1D 搬运，避免 inner=1 时逐元素 4B 事务。
+    int64_t contigRowLen = static_cast<int64_t>(cNum) * static_cast<int64_t>(inner);
+    bool contigMode = false;
+    int64_t contigTileElems = tileElems;
+    // 仅训练态 + fp32（通道级小向量按 fp32 常驻 UB）
+    // inner == 1：a/b 模板按通道直接铺满一行（[C] → [rows, C]）。inner > 1 时行内是
+    // gamma[c] 重复 inner 次，需额外的 inner 重复展开，当前未实现，故先禁用（实测会算错）。
+    if (!rowMode && isTraining && inner == 1 && dtypeSize == FLOAT_SIZE &&
+        static_cast<int64_t>(cNum) <= CONTIG_MAX_CHAN &&
+        static_cast<int64_t>(nNum) * contigRowLen >= CONTIG_MIN_ELEMS &&
+        (contigRowLen * static_cast<int64_t>(dtypeSize)) % BYTE_ALIGN_32 == 0) {
+        // 每元素 4 个 fp32 buffer：data / a 模板 / b 模板 / ReduceSum work
+        int64_t perElemBytesCtg = 4 * static_cast<int64_t>(FLOAT_SIZE);
+        int64_t availCtg = static_cast<int64_t>(ubSize) - static_cast<int64_t>(UB_RESERVED_BYTES) -
+                           static_cast<int64_t>(CONTIG_CHAN_RESERVE_BYTES);
+        if (availCtg > 0) {
+            int64_t t = availCtg / perElemBytesCtg / TILE_ALIGN * TILE_ALIGN;
+            t = std::max<int64_t>(t, TILE_ALIGN);
+            t = std::min<int64_t>(t, MAX_TILE_ELEMS);
+            if (contigRowLen <= t) {
+                contigMode = true;
+                contigTileElems = t;
+            }
+        }
+    }
+    // 调试/对比开关：BNR_CTG_DISABLE=1 时强制回退非 contig 路线（同一份包内做 A/B 测量）
+    const char* ctgDisableEnv = std::getenv("BNR_CTG_DISABLE");
+    if (ctgDisableEnv != nullptr && ctgDisableEnv[0] == '1' && ctgDisableEnv[1] == '\0') {
+        contigMode = false;
+    }
+    if (contigMode) {
+        tileElems = contigTileElems;
+    }
+
     // ---------------- 任务切分 ----------------
     int64_t totalM = static_cast<int64_t>(nNum) * static_cast<int64_t>(inner);
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     if (aivNum == 0) {
         return ge::GRAPH_FAILED;
     }
+
+    if (contigMode) {
+        // contig：按 N 行切核（每核连续一段行，行内是全部通道）
+        // rowsPerTile 取 2 的幂：kernel 用「对半折叠加」做通道列和，级次 = log2(rows)
+        int64_t rowsPerTileCtg = std::max<int64_t>(tileElems / contigRowLen, 1);
+        int64_t pow2Rows = 1;
+        while (pow2Rows * 2 <= rowsPerTileCtg) {
+            pow2Rows *= 2;
+        }
+        rowsPerTileCtg = pow2Rows;
+        int64_t usedCoreNum = std::max<int64_t>(1, std::min<int64_t>(static_cast<int64_t>(aivNum),
+                                                                    static_cast<int64_t>(nNum)));
+        int64_t ctgChanStride = AlignUpI64(contigRowLen, TILE_ALIGN);
+        // workspace：每核 2 段（Σx / Σx²）通道局部和 + 末尾跨核栅障区（每核 32B）
+        int64_t userWsFloats = usedCoreNum * 2 * ctgChanStride + usedCoreNum * BNR_BAR_SLOT;
+
+        tiling.set_nNum(static_cast<uint32_t>(nNum));
+        tiling.set_cNum(static_cast<uint32_t>(cNum));
+        tiling.set_inner(static_cast<uint32_t>(inner));
+        tiling.set_reduceCount(static_cast<uint32_t>(nNum * inner));
+        tiling.set_tileElems(static_cast<uint32_t>(tileElems));
+        tiling.set_rowsPerTile(static_cast<uint32_t>(rowsPerTileCtg));
+        tiling.set_rowMode(0);
+        tiling.set_contigMode(1);
+        tiling.set_contigRowLen(static_cast<uint32_t>(contigRowLen));
+        tiling.set_splitCore(1);
+        tiling.set_totalTasks(static_cast<uint32_t>(usedCoreNum));
+        tiling.set_tasksPerCore(0);
+        tiling.set_tasksTail(0);
+        tiling.set_usedCoreNum(static_cast<uint32_t>(usedCoreNum));
+        tiling.set_userWsFloats(static_cast<uint32_t>(userWsFloats));
+        tiling.set_syncToken(MakeSyncToken());
+        ADD_TILING_DATA(context, tiling);
+
+        context->SetBlockDim(static_cast<uint32_t>(usedCoreNum));
+        // 跨核栅障要求全核同波常驻，声明 batch mode（否则各核可能不同时在跑，栅障会一直等）。
+        context->SetScheduleMode(1);
+        context->SetTilingKey(TILING_KEY_DEFAULT);
+        currentWorkspace[0] = sysWorkspaceSize + static_cast<size_t>(AlignUpI64(userWsFloats * FLOAT_SIZE, 32));
+        return ge::GRAPH_SUCCESS;
+    }
+
     int64_t splitCore = SelectSplit(static_cast<int64_t>(cNum), totalM, aivNum);
     splitCore = std::min<int64_t>(splitCore, static_cast<int64_t>(nNum)); // part 按行切，不能超过 N
     splitCore = std::max<int64_t>(splitCore, 1);
@@ -234,7 +337,7 @@ static ge::graphStatus TilingForBatchnormRelu(gert::TilingContext *context) {
 
     int64_t tasksPerCore = totalTasks / usedCoreNum;
     int64_t tasksTail = totalTasks % usedCoreNum;
-    int64_t userWsFloats = totalTasks * WS_SLOT;
+    int64_t userWsFloats = totalTasks * WS_SLOT + usedCoreNum * BNR_BAR_SLOT;
 
     tiling.set_nNum(static_cast<uint32_t>(nNum));
     tiling.set_cNum(static_cast<uint32_t>(cNum));
@@ -243,15 +346,22 @@ static ge::graphStatus TilingForBatchnormRelu(gert::TilingContext *context) {
     tiling.set_tileElems(static_cast<uint32_t>(tileElems));
     tiling.set_rowsPerTile(static_cast<uint32_t>(rowsPerTile));
     tiling.set_rowMode(rowMode ? 1U : 0U);
+    tiling.set_contigMode(0);
+    tiling.set_contigRowLen(0);
     tiling.set_splitCore(static_cast<uint32_t>(splitCore));
     tiling.set_totalTasks(static_cast<uint32_t>(totalTasks));
     tiling.set_tasksPerCore(static_cast<uint32_t>(tasksPerCore));
     tiling.set_tasksTail(static_cast<uint32_t>(tasksTail));
     tiling.set_usedCoreNum(static_cast<uint32_t>(usedCoreNum));
     tiling.set_userWsFloats(static_cast<uint32_t>(userWsFloats));
+    tiling.set_syncToken(MakeSyncToken());
     ADD_TILING_DATA(context, tiling);
 
     context->SetBlockDim(static_cast<uint32_t>(usedCoreNum));
+    if (splitCore > 1) {
+        // splitCore > 1 时 kernel 在统计与归一化之间有跨核栅障；声明 batch mode 让全核同波常驻。
+        context->SetScheduleMode(1);
+    }
     context->SetTilingKey(TILING_KEY_DEFAULT);
     currentWorkspace[0] = sysWorkspaceSize + static_cast<size_t>(AlignUpI64(userWsFloats * FLOAT_SIZE, 32));
     return ge::GRAPH_SUCCESS;

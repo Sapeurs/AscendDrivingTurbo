@@ -18,7 +18,9 @@ BEGIN_TILING_DATA_DEF(GetValidRatioTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, batchSize);   // B
     TILING_DATA_FIELD_DEF(uint32_t, height);       // H
     TILING_DATA_FIELD_DEF(uint32_t, width);        // W
-    TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);  // min(coreNum, B)
+    TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);  // 实际启用核数 = min(coreNum, B)
+    TILING_DATA_FIELD_DEF(uint32_t, blockBatch);   // 非尾核负责的 batch 数
+    TILING_DATA_FIELD_DEF(uint32_t, lastBatch);    // 尾核负责的 batch 数
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(AdDrivingGetValidRatio, GetValidRatioTilingData)

@@ -13,11 +13,28 @@
  *   valid_ratio_w = valid_W.float() / W
  *   valid_ratio = torch.stack([valid_ratio_w, valid_ratio_h], -1)
  *
- * The op is intentionally scalar on AICore: its output is only (B, 2),
- * and the two "columns" it reduces (first row / first column of the mask)
- * are tiny slices of the input, so scalar GM access is deterministic,
- * exact w.r.t. the PyTorch reference, and dominant bottleneck-free.
+ * The op output is only (B, 2), and the two "columns" it reduces (first row /
+ * first column of the mask) are tiny slices of the input.
+ *
+ * Optimization (profiling-driven): the previous single-block + per-element
+ * scalar `GetValue` reduction was scalar-bound (aiv_scalar ~99%). The new
+ * scheme:
+ *   ① splits batch B across AIV cores (`usedCoreNum = min(coreNum, B)`), each
+ *      core writing a disjoint (B, 2) slice → deterministic, race-free;
+ *   ② vectorizes the first-row reduction (DataCopyPad + Muls/Adds + ReduceSum)
+ *      in the kernel, removing W scalar loads per batch.
+ *   ③ vectorizes the first-column reduction (stride-W across H): a 2D DataCopyPad
+ *      loads the first 8 columns of each row (blockLen=32B, srcStride=(W-8)*4) into
+ *      UB, then a GatherMask mod-8 bitmap extracts column 0, then Muls/Adds +
+ *      ReduceSum(count=H) sums it. Falls back to scalar for W<8 / H<8 / H>4095.
+ *      (A strided sub-32B 2D column load is a documented-broken path in this repo —
+ *      faults.md F1 — so column extraction uses >=32B row-segment loads plus the
+ *      V-pipeline GatherMask deinterleave instead.)
+ * Numerical bit-exactness vs the PyTorch reference is preserved: the mask is a
+ * 0/1 float, so (1 - mask) ∈ {0.0, 1.0} and the sum is an exact float integer
+ * for any summation order; the /W, /H are identical IEEE-754 fp32 divisions.
  */
+#include <algorithm>
 #include "get_valid_ratio_tiling.h"
 #include "ge/utils.h"
 #include "register/op_def_registry.h"
@@ -37,10 +54,22 @@ static ge::graphStatus TilingForGetValidRatio(gert::TilingContext *context)
     uint32_t B = static_cast<uint32_t>(maskShape.GetDim(0));
     uint32_t H = static_cast<uint32_t>(maskShape.GetDim(1));
     uint32_t W = static_cast<uint32_t>(maskShape.GetDim(2));
+    if (B == 0 || H == 0 || W == 0) {
+        return ge::GRAPH_FAILED;
+    }
 
-    // 单 block：本算子输出仅有 (B, 2)，逐 batch 顺序计算并在核内
-    // 攒批后经 MTE3 向量搬写落盘，不依赖多核调度，结果确定。
-    uint32_t usedCoreNum = 1;
+    CHECK_NULLPTR(context->GetPlatformInfo());
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    uint32_t coreNum = ascendcPlatform.GetCoreNumAiv();
+    if (coreNum == 0) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // 按 batch 连续切分：每个 AIV 核处理 [c*blockBatch, (c+1)*blockBatch)，
+    // 尾核负责余量 lastBatch。每个核写 (B,2) 中互不相交的连续段。
+    uint32_t usedCoreNum = std::min(coreNum, B);
+    uint32_t blockBatch = B / usedCoreNum;
+    uint32_t lastBatch = B - (usedCoreNum - 1) * blockBatch;
 
     context->SetBlockDim(usedCoreNum);
     context->SetTilingKey(0);
@@ -49,11 +78,13 @@ static ge::graphStatus TilingForGetValidRatio(gert::TilingContext *context)
     tiling.set_height(H);
     tiling.set_width(W);
     tiling.set_usedCoreNum(usedCoreNum);
+    tiling.set_blockBatch(blockBatch);
+    tiling.set_lastBatch(lastBatch);
     ADD_TILING_DATA(context, tiling);
 
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     CHECK_NULLPTR(currentWorkspace);
-    currentWorkspace[0] = 0; // scalar-only kernel: no workspace
+    currentWorkspace[0] = static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
     return ge::GRAPH_SUCCESS;
 }
 } // namespace optiling

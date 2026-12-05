@@ -29,6 +29,9 @@ valid_ratio = torch.stack([valid_W.float() / W, valid_H.float() / H], -1)
 
 ## 说明
 
-- 单 block 顺序处理所有 batch，输出仅有 `(B, 2)`，核内 scalar 归约后经 MTE3
-  向量搬写落盘，结果与 PyTorch 参考逐位一致。
+- 多核按 batch 切分（`usedCoreNum = min(coreNum, B)`），各核写 `(B, 2)` 中互不相交
+  的连续段，标量写无竞争、确定性；首行归约向量化（DataCopyPad + ReduceSum），
+  首列归约保留标量（跨行 stride=W 无稳定 MTE2 跨步装载先例）。
+- mask 为 0/1 float，`(1-mask)` 求和为精确整数浮点（W/H << 2^24 无舍入），
+  向量树归约与标量顺序求和结果一致，输出与 PyTorch 参考逐位一致。
 - 支持架构：ascend910b / ascend910_93 / ascend950。

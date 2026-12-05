@@ -29,11 +29,18 @@
 
 - **单 kernel、前向-only**：默认路径（`argmax → index_select(常量池)`）对 logits 不可微；
   `use_gumbel_softmax=True` 分支需梯度，保留 eager，不替换。
+- **向量化实现（N 维数据并行）**：`seg` 段间状态递推仍为 O(seg) 标量（本质串行、seg 很小），
+  但输出面沿 N 完全并行：按 `LANE=64`（一个 vector repeat）分块，用 `Gather` 按段号取每点所需的
+  状态表 plane；`sin/cos` 用向量化 Cody-Waite 约减 + Taylor 多项式（与标量版同系数）；分支
+  （clip、`|rau|>eps` 除法保护、时间掩码）用 `Max/Min` + `Cast(CEIL/FLOOR)` 造 0/1 门而无分支；
+  输出 x/y 通过 `Gather` 交织成 `[N,2]` 后一次 `DataCopyPad` 写出。
 - **等价变换**：每 batch 预计算「段起始状态表」，每个时间点按其唯一所属段 O(1) 计算；等价于源实现的
   O(seg) 掩码累加。
-- **同步**：`SetValue(S) → DataCopyPad(MTE3)` 用 `SetFlag/WaitFlag<HardEvent::S_MTE3>`，
-  `DataCopyPad → 下一 batch SetValue` 用 `SetFlag/WaitFlag<HardEvent::MTE3_S>`；不使用 `PipeBarrier<PIPE_ALL>`。
-- **设备数学**：device 无 libc `sin/cos/tan`，自带 Cody-Waite 约减 + Taylor 多项式。
+- **同步**：`V_MTE2`（上一 chunk vector 读完 → 下一 chunk MTE2 覆写输入）、`MTE3_V`（上一 chunk 搬出完成 →
+  下一 chunk vector 覆写输出缓冲）、`V_S`（上一 batch Gather 读完状态表 → 下一 batch 标量重写）、
+  `S_V`（状态表标量写入 → Gather 读取）、`V_MTE3`（Gather 交织完成 → DataCopyPad 搬出）。
+  每核独立处理整 batch，**无跨核 `SyncAll`**。
+- **设备数学**：device 无 libc `sin/cos/tan`，自带 Cody-Waite 约减 + Taylor 多项式（标量/向量双版本）。
 
 ## 目录与命名（遵循仓内 NAMING.md）
 
@@ -50,8 +57,11 @@
 
 ## Tiling 策略
 
-- 任务维度：`B×N` 扁平索引；`usedCores = min(AIV核数, totalElems/4)`，任务连续均分，`tail` 余数前置。
-- UB：状态表 `6*seg` float + 输出 `2N` + `v` + `mask`；输入经 GM 标量读取，无输入 UB。
+- 任务维度：按 **batch 粒度**分配核（`usedCoreNum = min(AIV核数, B)`，每个核处理整 batch，
+  `elemsPerCore = (B/usedCoreNum)*N`、`tailCore=0`）；`B` 不能被核数整除时回退元素均分。
+- UB：状态表 `7*segPad` float（`segPad = align8(seg)`）+ 固定 lane 工作区
+  （`ts / work(34 lane) / predCat / predOut / interIdx / off / int`，`LANE=64`）+（可选）`gt_loc` 两张；
+  `gt_ts/gt_loc` 经 `DataCopyPad` 搬入 UB，`steer_acc/init_state` 在 O(seg) 递推中按需标量读取。
 
 ## Golden / 测试
 

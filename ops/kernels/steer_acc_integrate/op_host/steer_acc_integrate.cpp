@@ -29,7 +29,10 @@ constexpr uint32_t MIN_ELEMS_PER_CORE = 4;
 constexpr uint32_t UB_BLOCK_BYTES = 32;
 constexpr uint32_t FLOAT_BYTES = 4;
 constexpr uint32_t MIN_BUFFER_BYTES = 32;
-constexpr uint32_t STATE_PLANES = 6; // sx, sy, sh, sv, rau, safe_inv_acc
+constexpr uint32_t STATE_PLANES = 7; // sx, sy, sh, sv, rau, safe_inv_acc, a_accl
+// 与 kernel 侧 LANE / WORK_LANES 保持一致：N 维按一个 vector repeat（64 fp32）分块
+constexpr uint32_t KERNEL_LANE = 64;
+constexpr uint32_t KERNEL_WORK_LANES = 34;
 } // namespace
 
 namespace optiling {
@@ -98,20 +101,42 @@ static ge::graphStatus TilingForSteerAccIntegrate(gert::TilingContext *context) 
     uint32_t elemsPerCore = 0;
     uint32_t tailCore = 0;
     if (totalElems > 0) {
-        usedCoreNum = std::min(coreNum, totalElems / MIN_ELEMS_PER_CORE);
+        // P0（核数收敛 + 状态表去重）：按 batch 粒度分配核，每个 batch 恰好由一个核处理。
+        // 旧实现按 MIN_ELEMS_PER_CORE 均分 totalElems，导致 batch=4、seqLen=60 时起 60 核
+        // 处理 240 个时间点（4 点/核），同一 batch 被 15 个核重复 ComputeStateTable；
+        // 改为每核整 batch 后降为 60核→4核，状态表重复 15x→1x。
+        // kernel 的 partition 是元素序 + seqLen 映射 firstBatch/lastBatch，无需改动；
+        // 这里保证 elemsPerCore 是 seqLen 整数倍且 tailCore=0，即每个核内各 cover 整 batch。
+        usedCoreNum = std::min(coreNum, batch);
         if (usedCoreNum == 0) {
             usedCoreNum = 1;
         }
-        usedCoreNum = std::min(usedCoreNum, totalElems);
-        elemsPerCore = totalElems / usedCoreNum;
-        tailCore = totalElems % usedCoreNum;
+        if (batch % usedCoreNum == 0) {
+            // batch 能被核数整除（车辆轨迹 batch 通常 << 核数，恒命中）：整 batch 对齐
+            elemsPerCore = (batch / usedCoreNum) * seqLen;
+            tailCore = 0;
+        } else {
+            // 退化分支（batch > 核数且不能整除）：回退到旧元素均分，保证全覆盖正确，
+            // 代价是保留少量跨核状态表重复（该分支仅为防御，主场景不触发）。
+            usedCoreNum = std::min(coreNum, totalElems / MIN_ELEMS_PER_CORE);
+            if (usedCoreNum == 0) {
+                usedCoreNum = 1;
+            }
+            usedCoreNum = std::min(usedCoreNum, totalElems);
+            elemsPerCore = totalElems / usedCoreNum;
+            tailCore = totalElems % usedCoreNum;
+        }
     }
 
-    // UB 预算：仅需状态表与按核子区间输出缓冲（输入通过 GM 标量读取）。
-    uint32_t stateBytes = AlignUp(STATE_PLANES * seg * FLOAT_BYTES, UB_BLOCK_BYTES);
-    uint32_t predBytes = AlignUp(PRED_TRAJ_LAST_DIM * seqLen * FLOAT_BYTES, UB_BLOCK_BYTES);
-    uint32_t vBytes = AlignUp(seqLen * FLOAT_BYTES, UB_BLOCK_BYTES);
-    uint32_t ubNeed = stateBytes + predBytes + vBytes + vBytes;
+    // UB 预算（与 kernel Init 的 InitBuffer 列表逐项对应）：
+    //   状态表 [STATE_PLANES][segPad] + ts + work + predCat + predOut + interIdx + off + int (+gt_loc 两张)
+    uint32_t segPad = (seg + 7u) & ~7u;
+    uint32_t laneBytes = KERNEL_LANE * FLOAT_BYTES;
+    uint32_t stateBytes = AlignUp(STATE_PLANES * segPad * FLOAT_BYTES, UB_BLOCK_BYTES);
+    uint32_t ubNeed = stateBytes + laneBytes * (1u + KERNEL_WORK_LANES + 2u + 2u + 2u + 1u + 1u);
+    if (hasGtLoc) {
+        ubNeed += laneBytes * 4u;
+    }
     if (ubNeed < MIN_BUFFER_BYTES) {
         ubNeed = MIN_BUFFER_BYTES;
     }
