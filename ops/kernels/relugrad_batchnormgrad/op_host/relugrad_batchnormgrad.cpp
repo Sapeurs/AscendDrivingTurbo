@@ -281,7 +281,8 @@ static ge::graphStatus TilingForRelugradBatchnormgrad(gert::TilingContext *conte
         maskTiles = 0;
         maskSlotFloats = 0;
     } else if (route == ROUTE_CONTIG) {
-        partials = static_cast<size_t>(blocks) * 2 * static_cast<size_t>(cDim);
+        // route2 每核局部和按对齐行距 2*AlignUpI64(cDim,8) 落盘（与 kernel 侧 cDimAlign_ 一致）
+        partials = static_cast<size_t>(blocks) * 2 * static_cast<size_t>(AlignUpI64(cDim, 8));
     } else {
         partials = static_cast<size_t>(totalTasks * WS_SLOT);
         totals = static_cast<size_t>(2 * cDim);

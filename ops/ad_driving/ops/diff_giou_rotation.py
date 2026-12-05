@@ -21,6 +21,9 @@
 - ``pred``  : ``(..., 7)`` FP32，布局 ``x, y, z, l, w, h, yaw``
 - ``target``: ``(..., 7)`` FP32，布局 ``y, x, z, l, w, h, yaw``（``gt_swap_xy=False`` 时视为 ``x, y, ...``）
 - ``mode``  : ``'3D'``（默认）/ ``'BEV'``
+- 连续性    ：非连续输入（slice/reshape 产生的视图）在门面自动 ``.contiguous()``
+  归一后入核；已连续输入零拷贝直通。C++ 门面保留连续性契约作为直调防线。
+
 
 融合策略：前向走 AscendC 融合核（1 次 aclnn 调用），反向复用 eager 实现重算梯度
 （``docs/01_需求分析.md`` §6 的"前向融合 + 反向保 eager"双轨）。
@@ -39,14 +42,30 @@ class DiffGiouRotationFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, pred, target, mode, eps, gt_swap_xy):
+        # 门面兜底（2026-11-30 现场故障回归）：模型侧 slice/reshape 常产生非连续视图
+        # （如 DN IoU 分支 denormalize_bbox(...)[:, :, :7].reshape(-1, 7) 合并前两维
+        # 后行步长仍为原始框宽），而 C++ 门面按契约要求连续输入。此处统一归一后再
+        # 入核；已连续时 .contiguous() 为 no-op，不引入额外拷贝。backward 保存归一
+        # 副本，eager 重算与梯度回传语义不变。
+        #
+        # 注意：autograd.Function.forward 在 no_grad 下执行，.contiguous() 对非连续
+        # 视图会新建副本，副本的 requires_grad 恒为 False；而对已连续张量它返回 self，
+        # requires_grad 得以保留。因此在归一之后再判断 requires_grad 会漏掉非连续
+        # 视图输入，导致未执行 save_for_backward，backward 中 ctx.saved_tensors 为空
+        # （ValueError: not enough values to unpack）。必须在归一之前用原始入参捕获。
+        pred_requires_grad = pred.requires_grad
+        target_requires_grad = target.requires_grad
+
+        pred = pred.contiguous()
+        target = target.contiguous()
         giou = ad_driving._C.npu_diff_giou_rotation(pred, target, mode, eps, gt_swap_xy)
-        if pred.requires_grad or target.requires_grad:
+        if pred_requires_grad or target_requires_grad:
             ctx.save_for_backward(pred, target)
             ctx.mode_int = mode
             ctx.eps = eps
             ctx.gt_swap_xy = gt_swap_xy
-            ctx.pred_requires_grad = pred.requires_grad
-            ctx.target_requires_grad = target.requires_grad
+            ctx.pred_requires_grad = pred_requires_grad
+            ctx.target_requires_grad = target_requires_grad
         return giou
 
     @staticmethod

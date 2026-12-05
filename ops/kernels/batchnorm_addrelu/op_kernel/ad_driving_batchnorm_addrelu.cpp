@@ -419,19 +419,27 @@ class BatchnormAddreluKernel {
         SyncEvent<HardEvent::V_S>(); // 确保 totalSum_/totalSq_ 的向量累加完成
 
         const float invM = 1.0f / static_cast<float>(totalM_);
-        for (int64_t i = 0; i < cp_; ++i) {
-            rowSum_.SetValue(i, totalSum_.GetValue(i) * invM); // mu
-            matA_.SetValue(i, totalSq_.GetValue(i) * invM);    // E[x^2]
-        }
-        // pad 通道置 0，避免把上一轮的残留值带进 Sqrt/Div
+        const int32_t n = static_cast<int32_t>(cpAlign_);
+
+        // P1a：Loop1 向量化（原每通道 2 次标量 SetValue → 2 次向量 Muls）。
+        //   rowSum_ = totalSum_*invM（meanD = Σ(x-ref)/m）；matA_ = totalSq_*invM（E[(x-ref)²]）。
+        //   totalSum_/totalSq_ 的 pad 在 PhaseStats 已清零，全量 cpAlign_ 读取安全，
+        //   且 rowSum_/matA_ 的 pad 由本次 Muls 自然归零（原显式写 0 的 Loop2 可删）。
+        Muls(rowSum_, totalSum_, invM, n);
+        PipeBarrier<PIPE_V>();
+        Muls(matA_, totalSq_, invM, n);
+        PipeBarrier<PIPE_V>();
+        // 下面的末循环（已向量化）会读取 ref_/gamma_/runningMean_/runningVar_ 的 pad 通道，
+        // 它们的 pad 未被初始化，先清零避免把残留值带进逐通道运算（仅 cp_ 通道写出，pad 不落盘）。
         for (int64_t i = cp_; i < cpAlign_; ++i) {
-            rowSum_.SetValue(i, 0.0f);
-            matA_.SetValue(i, 0.0f);
+            ref_.SetValue(i, 0.0f);
+            gamma_.SetValue(i, 0.0f);
+            runningMean_.SetValue(i, 0.0f);
+            runningVar_.SetValue(i, 0.0f);
         }
         PipeBarrier<PIPE_ALL>(); // S -> V
 
         // var = E[x^2] - mu^2; rstd = 1 / sqrt(var + eps)
-        const int32_t n = static_cast<int32_t>(cpAlign_);
         Mul(rowSq_, rowSum_, rowSum_, n);
         PipeBarrier<PIPE_V>();
         Sub(matA_, matA_, rowSq_, n);
@@ -452,24 +460,50 @@ class BatchnormAddreluKernel {
             static_cast<float>(totalM_) / static_cast<float>(totalM_ - 1) : 1.0f;
         const float keep = 1.0f - momentum_;
 
-        for (int64_t i = 0; i < cp_; ++i) {
-            float meanD = rowSum_.GetValue(i);
-            float mu = ref_.GetValue(i) + meanD;
-            float rstd = rowSq_.GetValue(i);
-            float var = totalSq_.GetValue(i) * invM - meanD * meanD;
-            if (var < 0.0f) {
-                var = 0.0f;
-            }
-            float scale = rstd * gamma_.GetValue(i);
+        // P1a：末循环向量化（原每通道 ~12 次标量运算 → 固定 12 次向量运算，覆盖 cpAlign_ 通道）。
+        //   逐项与标量版 bitwise 等价：标量 `*`/`-`/`+` 与向量 Muls/Mul/Sub/Add 同为
+        //   独立 IEEE fp32 运算，且保持逐元素运算顺序：
+        //     mu   = ref + meanD；scale = rstd * gamma；
+        //     var  = totalSq*invM - meanD*meanD（clamp 到 0，等价标量 if(var<0)var=0）；
+        //     running_mean = keep*rm + momentum_*mu；
+        //     running_var  = keep*rv + (momentum_*var)*unbiased（先乘 momentum_ 再 unbiased，
+        //                    与标量左结合 `momentum_ * var * unbiased` 顺序一致）。
+        //   [需上板 A/B] 验证与标量保持一致（理论上 bitwise，理论见注释）。
+        Add(statMean_, ref_, rowSum_, n);              // mu = ref + meanD
+        PipeBarrier<PIPE_V>();
+        Muls(statRstd_, rowSq_, 1.0f, n);              // rstd（x*1.0 精确拷贝）
+        PipeBarrier<PIPE_V>();
+        Mul(scale_, rowSq_, gamma_, n);                // scale = rstd * gamma
+        PipeBarrier<PIPE_V>();
 
-            scale_.SetValue(i, scale);
-            statMean_.SetValue(i, mu);
-            statRstd_.SetValue(i, rstd);
-            statRunningMean_.SetValue(i, keep * runningMean_.GetValue(i) + momentum_ * mu);
-            statRunningVar_.SetValue(i, keep * runningVar_.GetValue(i) + momentum_ * var * unbiased);
-        }
+        Muls(matA_, totalSq_, invM, n);                // matA_ 复用：E[(x-ref)²]
+        PipeBarrier<PIPE_V>();
+        Mul(tmp_, rowSum_, rowSum_, n);                // meanD²
+        PipeBarrier<PIPE_V>();
+        Sub(matA_, matA_, tmp_, n);                    // var = E - meanD²
+        PipeBarrier<PIPE_V>();
+        Maxs(matA_, matA_, 0.0f, n);                   // clamp(var, 0)
+        PipeBarrier<PIPE_V>();
 
-        SyncEvent<HardEvent::S_MTE3>();
+        Muls(statRunningMean_, runningMean_, keep, n); // keep*rm
+        PipeBarrier<PIPE_V>();
+        Muls(tmp_, statMean_, momentum_, n);           // momentum_*mu
+        PipeBarrier<PIPE_V>();
+        Add(statRunningMean_, statRunningMean_, tmp_, n);
+        PipeBarrier<PIPE_V>();
+
+        Muls(statRunningVar_, runningVar_, keep, n);   // keep*rv
+        PipeBarrier<PIPE_V>();
+        Muls(tmp_, matA_, momentum_, n);               // momentum_*var
+        PipeBarrier<PIPE_V>();
+        Muls(tmp_, tmp_, unbiased, n);                 // *unbiased
+        PipeBarrier<PIPE_V>();
+        Add(statRunningVar_, statRunningVar_, tmp_, n);
+        PipeBarrier<PIPE_V>();
+
+        // 统计量缓冲已由上面的向量运算（V 管）写入，MTE3 读取前须等 V 完成
+        // （原标量版用 S_MTE3；向量化后改为 V_MTE3）。
+        SyncEvent<HardEvent::V_MTE3>();
         DataCopyExtParams cp;
         Fill1DCopyParams(cp, static_cast<uint32_t>(cp_ * FLOAT_BYTES));
         DataCopyPad(runningMeanOutGm_[c0_], statRunningMean_, cp);

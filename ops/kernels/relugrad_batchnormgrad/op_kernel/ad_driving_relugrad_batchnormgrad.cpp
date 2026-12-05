@@ -119,6 +119,7 @@ class RelugradBatchnormgradKernel {
         // ---- tile 形状推导 ----
         // route 2：[C, bDim] 一整行连续处理；不满足“整行能放进 UB”时安全回退 route 1
         ctgRow_ = cDim_ * bDim_;
+        cDimAlign_ = AlignUpI64(cDim_, ALIGN_FLOATS);
         bool ctgRowsOk = (ctgRow_ > 0) && (ctgRow_ <= tileElems_) &&
                          ((tileElems_ / MaxI64(ctgRow_, 1)) * cDim_ <= 255);
         if (route_ == ROUTE_CONTIG && !ctgRowsOk) {
@@ -143,6 +144,17 @@ class RelugradBatchnormgradKernel {
             ctgRows_ = MaxI64(tileElems_ / ctgRow_, 1);
             ctgTile_ = ctgRows_ * ctgRow_;
             ctgCnt_ = AlignUpI64(ctgTile_, CMP_ALIGN);
+        }
+        // P1c：accDy/accX 连续排布（accXT_ = accDyT_[accPairStride_]）。行距取“归约行长”，
+        // 使双 ReduceSum 可合并成单次 2D ReduceSum(AR, srcInnerPad=false)。route2 不合并
+        // （ReduceContigSums 本就是 2D），stride 取 tileElems_ 保证两个累加器（含 phase2
+        // 复用 ctgCnt_ 的 BuildDxPatterns）不重叠。
+        if (route_ == ROUTE_CACHED) {
+            accPairStride_ = accLen_;
+        } else if (route_ == ROUTE_CONTIG) {
+            accPairStride_ = tileElems_;
+        } else {
+            accPairStride_ = tileCount_;
         }
 
         int64_t totalElems = aDim_ * cDim_ * bDim_;
@@ -169,8 +181,7 @@ class RelugradBatchnormgradKernel {
         pipe_.InitBuffer(inRelu_, BUFFER_NUM, bufBytes);
         pipe_.InitBuffer(inX_, BUFFER_NUM, bufBytes);
         pipe_.InitBuffer(tmpBuf_, bufBytes);
-        pipe_.InitBuffer(accDyBuf_, bufBytes);
-        pipe_.InitBuffer(accXBuf_, bufBytes);
+        pipe_.InitBuffer(accPairBuf_, static_cast<uint32_t>(2 * accPairStride_) * sizeof(float));
         pipe_.InitBuffer(reduceWorkBuf_, bufBytes);
         pipe_.InitBuffer(maskBuf_, static_cast<uint32_t>(tileElems_ / 8 + 64));
         pipe_.InitBuffer(paramBuf_, static_cast<uint32_t>(3 * PARAM_WIN * sizeof(float)));
@@ -190,8 +201,8 @@ class RelugradBatchnormgradKernel {
         }
 
         tmpT_ = tmpBuf_.Get<float>();
-        accDyT_ = accDyBuf_.Get<float>();
-        accXT_ = accXBuf_.Get<float>();
+        accDyT_ = accPairBuf_.Get<float>();
+        accXT_ = accDyT_[accPairStride_];   // P1c：连续 [2, accPairStride_] 的第二行
         reduceWorkT_ = reduceWorkBuf_.Get<float>();
         reduceWorkU8T_ = reduceWorkBuf_.Get<uint8_t>();
         maskT_ = maskBuf_.Get<uint8_t>();
@@ -566,13 +577,16 @@ class RelugradBatchnormgradKernel {
 
     // 把本任务的累加器归约成 2 个标量并暂存到 partialT_（每 8 个任务批量落盘一次）
     __aicore__ inline void StoreTaskSums(int64_t localIdx, float rstd) {
-        ReduceSum(scalarT_, accDyT_, reduceWorkT_, static_cast<int32_t>(tileCount_));
-        PipeBarrier<PIPE_V>();
-        ReduceSum(scalarT_[CMP_ALIGN], accXT_, reduceWorkT_, static_cast<int32_t>(tileCount_));
+        // P1c：双 1D ReduceSum 合并为单次 2D ReduceSum(AR, srcInnerPad=false)。
+        //   accDyT_/accXT_ 已连续排布为 [2, tileCount_]，单次归约得到 [sumDy, sumXhat]。
+        //   [需上板 A/B] 950 上 AR 多行归约 bug 仅 srcInnerPad=true + aBundle>1 触发；
+        //   本处 srcInnerPad=false（route2 同款安全路径）且 aBundle=2，理论 bitwise 等价。
+        uint32_t srcShape[2] = {2, static_cast<uint32_t>(tileCount_)};
+        ReduceSum<float, Pattern::Reduce::AR, true>(scalarT_, accDyT_, reduceWorkU8T_, srcShape, false);
         PipeBarrier<PIPE_V>();
         SyncEvent<HardEvent::V_S>();
         float sumDy = scalarT_.GetValue(0);
-        float sumXhat = scalarT_.GetValue(CMP_ALIGN) * rstd;
+        float sumXhat = scalarT_.GetValue(1) * rstd;
 
         partialT_.SetValue(localIdx * WS_SLOT, sumDy);
         partialT_.SetValue(localIdx * WS_SLOT + 1, sumXhat);
@@ -937,9 +951,14 @@ class RelugradBatchnormgradKernel {
         inX_.FreeTensor(xLocal);
     }
 
-    // acc 的语义是 [ctgRows, C, bDim] 的位置和；按行归约得到 ctgRows*C 个部分和
+    // acc 的语义是 [ctgRows, C, bDim] 的位置和。用 AR 沿 bDim 归约得到 ctgRows*C 个
+    // (row, channel) 部分和，再按 row 标量累加成每通道 [C] 总和。
+    // [fix] P1c 曾改为 RA(跨行)+AR 两段归约，但点云大 m 用例（如 (1000,32,48)）dx 精度异常
+    //       （~4% 系统偏差），根因为 RA 多行归约在 dav_c220 上的行为未验证；回退到与算子
+    //       同时引入、测试基线验证过的 AR+标量实现。标量开销仅 ctgRows*C（≤480）可忽略。
     __aicore__ inline void ReduceContigSums() {
         uint32_t srcShape[2] = {static_cast<uint32_t>(ctgRows_ * cDim_), static_cast<uint32_t>(bDim_)};
+
         PipeBarrier<PIPE_V>();
         ReduceSum<float, Pattern::Reduce::AR, true>(redT_, accDyT_, reduceWorkU8T_, srcShape, false);
         PipeBarrier<PIPE_V>();
@@ -947,6 +966,8 @@ class RelugradBatchnormgradKernel {
         PipeBarrier<PIPE_V>();
         SyncEvent<HardEvent::V_S>();
 
+        // scalarT_ 布局：a1 在 [0,C)，a2 在 [cDimAlign_, cDimAlign_+C)；padding 清零以便整体落盘
+        Duplicate(scalarT_, 0.0f, static_cast<int32_t>(2 * cDimAlign_));
         for (int64_t c = 0; c < cDim_; ++c) {
             float sumDy = 0.0f;
             float sumXhat = 0.0f;
@@ -955,15 +976,17 @@ class RelugradBatchnormgradKernel {
                 sumXhat += redT_.GetValue(RED_HALF + r * cDim_ + c);
             }
             float rstd = paramT_.GetValue(2 * PARAM_WIN + c);
-            scalarT_.SetValue(c, sumDy);                    // a1
-            scalarT_.SetValue(cDim_ + c, sumXhat * rstd);   // a2（含 rstd，dweight 语义）
+            scalarT_.SetValue(c, sumDy);                              // a1 = sumDy
+            scalarT_.SetValue(cDimAlign_ + c, sumXhat * rstd);         // a2 = sumXhat*rstd
         }
         PipeBarrier<PIPE_ALL>();
     }
 
     // 写每核局部和 -> SyncAll -> 合并出全局每通道总数 -> 写 dweight/dbias 切片
+    // perCore=2*cDimAlign_，与 host partials=blocks*2*AlignUpI64(cDim,8) 及 scalarT_/totalT_
+    // 的 a2@cDimAlign_ 布局强耦合；跨核累加用标量（S 管线，perCore*usedCores 次，规模小）。
     __aicore__ inline void PublishContigSums() {
-        int64_t perCore = 2 * cDim_;
+        int64_t perCore = 2 * cDimAlign_;
         SyncEvent<HardEvent::S_MTE3>();
         DataCopyExtParams cpOut;
         Fill1DCopyParams(cpOut, static_cast<uint32_t>(perCore * sizeof(float)));
@@ -974,9 +997,10 @@ class RelugradBatchnormgradKernel {
         SyncAll();
         PipeBarrier<PIPE_ALL>();
 
-        for (int64_t c = 0; c < cDim_; ++c) {
-            totalT_.SetValue(c, 0.0f);
-            totalT_.SetValue(cDim_ + c, 0.0f);
+        // [fix] 回退为标量跨核累加：P1c 的向量 Add 在分块跨核折叠时缺少 V->MTE2 / V->S 同步，
+        //       大 m 点多云用例每核局部和会被下一块 DMA 覆盖或读到未完成的向量结果，导致总和错误。
+        for (int64_t k = 0; k < perCore; ++k) {
+            totalT_.SetValue(k, 0.0f);
         }
 
         int64_t chunkCores = MaxI64(1, RED_BUF_FLOATS / perCore);
@@ -990,10 +1014,8 @@ class RelugradBatchnormgradKernel {
             DataCopyPad(redT_, wsGm_[base * perCore], cpIn, pad);
             SyncEvent<HardEvent::MTE2_S>();
             for (int64_t j = 0; j < n; ++j) {
-                for (int64_t c = 0; c < cDim_; ++c) {
-                    totalT_.SetValue(c, totalT_.GetValue(c) + redT_.GetValue(j * perCore + c));
-                    totalT_.SetValue(cDim_ + c,
-                        totalT_.GetValue(cDim_ + c) + redT_.GetValue(j * perCore + cDim_ + c));
+                for (int64_t k = 0; k < perCore; ++k) {
+                    totalT_.SetValue(k, totalT_.GetValue(k) + redT_.GetValue(j * perCore + k));
                 }
             }
             base += n;
@@ -1004,8 +1026,8 @@ class RelugradBatchnormgradKernel {
         int64_t count = cEnd - cBegin;
         if (count > 0) {
             for (int64_t i = 0; i < count; ++i) {
-                scalarT_.SetValue(i, totalT_.GetValue(cBegin + i));                            // dbias
-                scalarT_.SetValue(PARAM_WIN + i, totalT_.GetValue(cDim_ + cBegin + i));        // dweight
+                scalarT_.SetValue(i, totalT_.GetValue(cBegin + i));                              // dbias
+                scalarT_.SetValue(PARAM_WIN + i, totalT_.GetValue(cDimAlign_ + cBegin + i));     // dweight
             }
             SyncEvent<HardEvent::S_MTE3>();
             DataCopyExtParams cp;
@@ -1027,7 +1049,7 @@ class RelugradBatchnormgradKernel {
                 float mean = paramT_.GetValue(PARAM_WIN + c);
                 float rstd = paramT_.GetValue(2 * PARAM_WIN + c);
                 float meanDy = totalT_.GetValue(c) * invM_;
-                float xhatScale = rstd * (totalT_.GetValue(cDim_ + c) * invM_);
+                float xhatScale = rstd * (totalT_.GetValue(cDimAlign_ + c) * invM_);
                 float a = rstd * weight;
                 float b = a * (mean * xhatScale - meanDy);
                 float cc = -a * xhatScale;
@@ -1291,13 +1313,15 @@ class RelugradBatchnormgradKernel {
             pos += len;
         }
 
-        ReduceSum(scalarT_, accDyT_, reduceWorkT_, static_cast<int32_t>(accLen_));
-        PipeBarrier<PIPE_V>();
-        ReduceSum(scalarT_[CMP_ALIGN], accXT_, reduceWorkT_, static_cast<int32_t>(accLen_));
+        // P1c：双 1D ReduceSum 合并为单次 2D ReduceSum(AR, srcInnerPad=false)。
+        //   accDyT_/accXT_ 连续排布为 [2, accLen_]，单次归约得到 [sumDy, sumXmu]。
+        //   [需上板 A/B] 与 StoreTaskSums 同款安全路径（srcInnerPad=false，aBundle=2）。
+        uint32_t srcShape[2] = {2, static_cast<uint32_t>(accLen_)};
+        ReduceSum<float, Pattern::Reduce::AR, true>(scalarT_, accDyT_, reduceWorkU8T_, srcShape, false);
         PipeBarrier<PIPE_V>();
         SyncEvent<HardEvent::V_S>();
         float sumDy = scalarT_.GetValue(0);
-        float sumXmu = scalarT_.GetValue(CMP_ALIGN);          // Σ dyhat*(x-mean)
+        float sumXmu = scalarT_.GetValue(1);          // Σ dyhat*(x-mean)
         float meanDy = sumDy * invM_;
         float xhatScale = rstd * (rstd * sumXmu * invM_);
         float a = rstd * weight;                             // dxScale
@@ -1402,8 +1426,7 @@ class RelugradBatchnormgradKernel {
     TQue<TPosition::VECOUT, 2> outDx2_;
 
     TBuf<TPosition::VECCALC> tmpBuf_;
-    TBuf<TPosition::VECCALC> accDyBuf_;
-    TBuf<TPosition::VECCALC> accXBuf_;
+    TBuf<TPosition::VECCALC> accPairBuf_;   // P1c：accDy/accX 连续 [2, accPairStride_]
     TBuf<TPosition::VECCALC> reduceWorkBuf_;
     TBuf<TPosition::VECCALC> maskBuf_;
     TBuf<TPosition::VECCALC> paramBuf_;
@@ -1457,6 +1480,7 @@ class RelugradBatchnormgradKernel {
     int64_t tileElems_ = MIN_TILE_ELEMS;
     int64_t tileCount_ = MIN_TILE_ELEMS;
     int64_t accLen_ = MIN_TILE_ELEMS;
+    int64_t accPairStride_ = MIN_TILE_ELEMS;
     int64_t rowsPerTile_ = 1;
     int64_t rowStride_ = 0;
     bool rowMode_ = false;
@@ -1464,6 +1488,7 @@ class RelugradBatchnormgradKernel {
     int64_t ctgRows_ = 1;
     int64_t ctgTile_ = 0;
     int64_t ctgCnt_ = 0;
+    int64_t cDimAlign_ = ALIGN_FLOATS;
     int64_t cacheMode_ = 0;
     int64_t cacheElems_ = 0;
     int64_t maskMode_ = 0;
@@ -1484,7 +1509,14 @@ class RelugradBatchnormgradKernel {
 extern "C" __global__ __aicore__ void ad_driving_relugrad_batchnormgrad(GM_ADDR grad_relu_out, GM_ADDR relu_out, GM_ADDR x,
     GM_ADDR weight, GM_ADDR running_mean, GM_ADDR running_var, GM_ADDR save_mean, GM_ADDR save_rstd, GM_ADDR dx,
     GM_ADDR dweight, GM_ADDR dbias, GM_ADDR workspace, GM_ADDR tiling) {
+    // 只在 A5(310) 上声明纯 AIV_ONLY；910B/910_93(DAV_C220) 上必须留空，
+    // 否则构建走 _gen_non_mix_sub_json 分支（intercoreSync 硬编码 0、不注入 ffts_addr），
+    // 而 kernel 内的 AscendC::SyncAll() 会编译成 ffts_cross_core_sync + wait_flag_dev，
+    // 缺少 FFTS_BASE_ADDR 初始化 -> 全核 SyncAll 时 "scalar instruction accesses an invalid GM address"。
+    // 参考同仓库 batched_nms.cpp 的同款守卫写法。
+#if __CCE_AICORE__ == 310
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#endif
     (void)running_mean;
     (void)running_var;
     GET_TILING_DATA(tilingData, tiling);

@@ -492,6 +492,37 @@ class TestDiffGiouRotation(TestCase):
             out = diff_giou_rotation(pred.npu(), pred.npu(), mode="3D")
             self.assertEqual(tuple(out.shape), out_shape)
 
+    def test_forward_non_contiguous_view(self):
+        """现场故障回归（2026-11-30 DN IoU 分支）：slice→reshape 非连续视图直接入核。
+
+        复刻 futr3d_dino_pred_head_mo loss_patch 的张量形态：原始框预测
+        [L, K, W>7] → ``[:, :, :7]`` 切片 → ``reshape(-1, 7)`` 合并前两维，
+        得到行步长仍为 W 的非连续视图（PyTorch reshape 优先返回视图而非拷贝）。
+        门面应自动归一后入核，不再抛 "pred/target must be contiguous"。
+        """
+        layers, boxes, width = 6, 64, 10
+        base, _ = make_pred_target(layers * boxes, seed=99)
+        g = torch.Generator().manual_seed(7)
+        wide = torch.cat([base.reshape(layers, boxes, 7),
+                          torch.randn(layers, boxes, width - 7, generator=g)], dim=-1).npu()
+        pred_view = wide[:, :, :7].reshape(-1, 7)
+        self.assertFalse(pred_view.is_contiguous(), "前置自检：pred 应为非连续视图")
+
+        g2 = torch.Generator().manual_seed(8)
+        target_wide = torch.cat([base.reshape(layers, boxes, 7),
+                                 torch.randn(layers, boxes, width - 7, generator=g2)], dim=-1).npu()
+        target_view = target_wide[:, :, :7].reshape(-1, 7)  # 双侧非连续，覆盖 C++ 两个检查分支
+        self.assertFalse(target_view.is_contiguous(), "前置自检：target 应为非连续视图")
+
+        # .cpu() 会归一化布局，eager 按值计算，与视图布局无关
+        cpu_pred = pred_view.cpu()
+        cpu_target = target_view.cpu()
+        for mode in ("3D", "BEV"):
+            ref = diff_giou_rotation_eager(cpu_pred, cpu_target, mode=mode)
+            out = diff_giou_rotation(pred_view, target_view, mode=mode).cpu()
+            self.assertEqual(list(out.shape), list(ref.shape))
+            self.check_close(out, ref, ATOL, RTOL, f"non-contiguous view mode={mode}")
+
     # ------------------------------------------------------------------- 反向
     def test_backward_vs_eager(self):
         pred, target = make_pred_target(64, seed=21)
@@ -507,6 +538,34 @@ class TestDiffGiouRotation(TestCase):
             grad_cpu = torch.autograd.grad(giou_ref, p_cpu, grad_out)[0]
 
             self.check_close(grad_npu, grad_cpu, 1e-4, 1e-4, f"backward mode={mode}")
+
+    def test_backward_non_contiguous_view(self):
+        """非连续视图作为带梯度输入：grad 经视图正确回传到原叶子张量。
+
+        现场同类形态的 backward 侧回归：forward 门面保存的是归一副本，
+        梯度应沿视图链路无损回传（引擎处理视图布局），宽维度梯度为 0。
+        """
+        layers, boxes, width = 2, 64, 10
+        base, _ = make_pred_target(layers * boxes, seed=77)
+        g = torch.Generator().manual_seed(9)
+        wide = torch.cat([base.reshape(layers, boxes, 7),
+                          torch.randn(layers, boxes, width - 7, generator=g)],
+                         dim=-1).npu().requires_grad_(True)
+        pred_view = wide[:, :, :7].reshape(-1, 7)            # 非连续、带梯度
+        self.assertFalse(pred_view.is_contiguous(), "前置自检：pred 应为非连续视图")
+        _, target = make_pred_target(layers * boxes, seed=78)
+        t_npu = target.npu()
+
+        giou = diff_giou_rotation(pred_view, t_npu, mode="3D")
+        grad_out = (torch.rand(layers * boxes) * 2 - 1).npu()
+        giou.backward(grad_out)
+
+        self.assertIsNotNone(wide.grad, "梯度应回传到原叶子张量")
+        p_cpu = base.clone().requires_grad_(True)
+        giou_ref = diff_giou_rotation_eager(p_cpu, target, mode="3D")
+        ref_grad = torch.autograd.grad(giou_ref, p_cpu, grad_out.cpu())[0].reshape(layers, boxes, 7)
+        self.check_close(wide.grad[:, :, :7].cpu(), ref_grad, 1e-4, 1e-4, "backward non-contiguous view")
+        self.assertTrue(bool((wide.grad[:, :, 7:] == 0).all()), "框编码之外的宽维度梯度应为 0")
 
     def test_backward_reduction_loss(self):
         pred, target = make_pred_target(32, seed=23)
