@@ -74,6 +74,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
 at::Tensor npu_cloud_solve_inv(const at::Tensor& x);
 
+void sigmoid_focal_loss(const at::Tensor &input, const at::Tensor &target, const at::Tensor &weight, const at::Tensor &output, double gamma, double alpha);
+void sigmoid_focal_loss_backward(const at::Tensor &input, const at::Tensor &target, const at::Tensor &weight, const at::Tensor &grad_input, double gamma, double alpha);
 at::Tensor batch_norm_elemt_backward(
     const at::Tensor& grad_out, const at::Tensor& input, const at::Tensor& mean,
     const at::Tensor& invstd, const c10::optional<at::Tensor>& weight,

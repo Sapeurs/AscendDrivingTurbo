@@ -45,6 +45,7 @@ from .furthestsampling import FurthestSampling, furthestsampling  # noqa: F401
 from .max_pool2d import npu_max_pool2d, npu_lmax, npu_lmin, npu_local_max_min  # noqa: F401
 from .npu_roi_align_rotated import NpuRoIAlignRotatedFunction, npu_roi_align_rotated  # noqa: F401
 from .batch_norm_elemt_backward import batch_norm_elemt_backward  # noqa: F401
+from .sigmoid_focal_loss import sigmoid_focal_loss, SigmoidFocalLossFunction  # noqa: F401
 from .batchnorm_addrelu import batchnorm_addrelu, BatchnormAddreluFunction  # noqa: F401
 from .batchnorm_relu import batchnorm_relu, BatchnormReluFunction  # noqa: F401
 from .diff_giou_rotation import diff_giou_rotation, rotated_iou_loss, DiffGiouRotationFunction  # noqa: F401
