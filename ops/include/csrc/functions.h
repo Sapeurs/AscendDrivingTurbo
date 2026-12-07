@@ -44,6 +44,12 @@ std::tuple<at::Tensor, at::Tensor> npu_bbox_overlaps_backward(
 std::tuple<at::Tensor, at::Tensor> npu_rotate(const at::Tensor &x, const at::Tensor &y, float angle);
 
 std::tuple<int32_t, at::Tensor, at::Tensor, at::Tensor, at::Tensor> unique_voxel(const at::Tensor &voxels);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> dynamic_scatter_zyx(
+    const at::Tensor &feats, const at::Tensor &coors, const char *reduce_type);
+void dynamic_scatter_zyx_grad(at::Tensor &grad_point_feats, const at::Tensor &grad_voxel_feats,
+    const at::Tensor &prefix_sum_point_per_voxel, const at::Tensor &argsort_coor, const at::Tensor &compare_mask,
+    const char *reduce_type);
  
 at::Tensor npu_sparse_max(const at::Tensor &features, const at::Tensor &unique_indices_offset,
     const at::Tensor &sorted_idx_to_former_indices, at::IntArrayRef kernel_size);

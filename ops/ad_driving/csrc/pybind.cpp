@@ -47,6 +47,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // npu_sparse_max
     m.def("npu_sparse_max", &npu_sparse_max);
     m.def("unique_voxel", &unique_voxel);
+    // dynamic_scatter_zyx（(z, y, x) 体素坐标 DynamicScatter；fwd 返回 5 元组，bwd 原地写 grad_point_feats）
+    m.def("dynamic_scatter_zyx", &dynamic_scatter_zyx);
+    m.def("dynamic_scatter_zyx_grad", &dynamic_scatter_zyx_grad);
     m.def("point_to_voxel", [](const at::Tensor &coords, py::list, py::list, const std::string &order) {
         return point_to_voxel(coords, order);
     });
