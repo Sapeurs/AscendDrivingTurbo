@@ -64,6 +64,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gru_backward", &gru_backward);
     m.def("npu_cloud_solve_inv", &npu_cloud_solve_inv, "npu_cloud_solve_inv NPU version");
     m.def("batch_norm_elemt_backward", &batch_norm_elemt_backward, "batch_norm_elemt_backward NPU version");
+    m.def("sigmoid_focal_loss", &sigmoid_focal_loss, "sigmoid_focal_loss NPU version");
+    m.def("sigmoid_focal_loss_backward", &sigmoid_focal_loss_backward, "sigmoid_focal_loss backward NPU version");
     m.def("solve_triangular", &solve_triangular, "solve_triangular NPU version");
     m.def("npu_sine_positional_encoding", &npu_sine_positional_encoding);
     // npu_pos2posemb2d（MV2D pos2posemb2d；num_pos_feats/temperature 默认值与参考实现一致）
