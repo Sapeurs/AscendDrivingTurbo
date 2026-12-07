@@ -3,6 +3,7 @@ __all__ = [
     "dvr_render",
     "npu_bbox_overlaps",
     "npu_rotate",
+    "sigmoid_focal_loss",
     "SparseConv3d",
     "SparseMaxPool3d",
     "unique_voxel",
@@ -81,6 +82,7 @@ from .ops.dvr import dvr
 from .ops.dvr_render import dvr_render
 from .ops.npu_bbox_overlaps import npu_bbox_overlaps
 from .ops.npu_rotate import npu_rotate
+from .ops.sigmoid_focal_loss import sigmoid_focal_loss
 from .modules.sparse_pool import SparseMaxPool3d
 from .modules.sparse_modules import SparseConvTensor, SparseModule, SparseSequential
 from .modules.sparse_conv import SparseConv3d
