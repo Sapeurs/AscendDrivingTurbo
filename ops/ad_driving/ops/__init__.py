@@ -69,3 +69,4 @@ from .max_freespace_cal import (  # noqa: F401
     set_torch_fallback,
 )
 from .nms_rotated import nms_rotated  # noqa: F401
+from .dynamic_scatter_zyx import dynamic_scatter_zyx  # noqa: F401
