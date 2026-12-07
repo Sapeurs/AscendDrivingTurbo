@@ -78,11 +78,13 @@ def _boxes(inst) -> torch.Tensor:
 
 
 def _labels(inst) -> torch.Tensor:
+    # 兼容只带 bboxes、没有 labels 的 ignore 实例（neg_roi 场景常见）：返回空 labels，
+    # 使 _split_neg_rois 走 "labels.numel() != #bboxes -> 视为普通 ignore、不做 neg_roi"。
     if inst is None:
         return torch.zeros((0,), dtype=torch.long)
     if isinstance(inst, dict):
-        return inst["labels"]
-    return inst.labels
+        return inst.get("labels", torch.zeros((0,), dtype=torch.long))
+    return getattr(inst, "labels", torch.zeros((0,), dtype=torch.long))
 
 
 def _stride_pair(s) -> Tuple[float, float]:
@@ -119,7 +121,9 @@ def _apply_neg_roi_focus(px, py, sw, sh, obj_t, neg_rois, cfg: LossByFeatOpConfi
     if neg_rois is None:
         return obj_t
     zero = torch.zeros((), dtype=obj_t.dtype, device=obj_t.device)
-    ign = torch.full((), float(cfg.ignore_index), dtype=obj_t.dtype, device=obj_t.device)
+    has_ignore = cfg.ignore_index is not None
+    ign = (torch.full((), float(cfg.ignore_index), dtype=obj_t.dtype, device=obj_t.device)
+           if has_ignore else None)
     out = obj_t.clone()
     # grid centres use the same offset convention as the reference (px + 0.5*sw)
     cx = (px + sw * 0.5).view(-1)
@@ -133,7 +137,8 @@ def _apply_neg_roi_focus(px, py, sw, sh, obj_t, neg_rois, cfg: LossByFeatOpConfi
                   ).any(dim=-1).view(-1)
         is_pos = out[i] == 1
         out[i] = torch.where(inside & ~is_pos, zero, out[i])
-        out[i] = torch.where(~inside & ~is_pos, ign, out[i])
+        if has_ignore:
+            out[i] = torch.where(~inside & ~is_pos, ign, out[i])
     return out
 
 
@@ -305,11 +310,14 @@ def _select_targets(cost, iou, ign_mask, valid_mask, arg_gt, arg_iou, gidx, gt_v
     img_has_gt = gt_valid.any(dim=1, keepdim=True)
     ign = (ign_mask > 0.5) & img_has_gt
     gt_inds = torch.where(fg, assigned + 1.0, torch.zeros((), device=dev))
-    gt_inds = torch.where(ign & (~fg), torch.full((), float(cfg.ignore_index), device=dev), gt_inds)
+    # ignore_index=None 表示“不打 ignore”（与模型参考实现一致），不能用 float(None)。
+    if cfg.ignore_index is not None:
+        gt_inds = torch.where(ign & (~fg), torch.full((), float(cfg.ignore_index), device=dev), gt_inds)
     max_ov = torch.where(fg, assigned_iou, torch.full((), -1e5, device=dev))
     obj_t = torch.where(fg, torch.ones((), device=dev), torch.zeros((), device=dev))
     # reference order: fg wins over ignore (gt_inds -100 is overwritten by gt+1)
-    obj_t = torch.where(ign & (~fg), torch.full((), float(cfg.ignore_index), device=dev), obj_t)
+    if cfg.ignore_index is not None:
+        obj_t = torch.where(ign & (~fg), torch.full((), float(cfg.ignore_index), device=dev), obj_t)
     return fg, gt_inds, max_ov, obj_t
 
 
